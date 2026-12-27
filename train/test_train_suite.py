@@ -26605,5 +26605,719 @@ class TestBatch8NearMissAndProseQA(unittest.TestCase):
         self.assertIn("'I cannot' vs 'I do' 2nd-token IDs", src)
 
 
+class TestBatch9FourAIPanelFixes(unittest.TestCase):
+    """Batch 9 (`#1138`): unanimous 4-AI panel fixes (21-199w anti-EOS, prose-only & compound
+    loss scoping, merged-init -> fresh GlobalOnly + freeze-MLP, diverse spans + HotpotQA-free
+    2-hop bridge prose-QA unlocking Lever #4).
+    """
+
+    def test_stage1_anti_eos_scoping_compound_guard_merged_init_and_freeze_mlp(self) -> None:
+        import argparse as _ap
+        import random as _rnd
+
+        ns = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "_LEADING_MEM_CITES_STRIP_RE",
+                "CONCISE_PROSE_LOSS_SOURCES",
+                "_PURE_NUMERAL_OR_BRACKET_RE",
+                "_COMPOUND_PUNCT_CHARS",
+                "_MLP_LORA_PROJ_NAMES",
+            },
+            {
+                "is_compound_or_multisymbol_answer_body",
+                "is_pure_numeral_or_bracket_body",
+                "should_apply_w20_direct_eos",
+                "should_apply_w20_onset_ce",
+                "should_apply_long_ans_anti_eos",
+                "validate_merge_init_global_only_args",
+                "_freeze_mlp_lora_params",
+                "strip_mlp_modules_from_lora_targets",
+                "build_stratified_nearmiss_prose_qa_pool",
+                "_build_same_path_rag_kl_labels",
+                "should_strip_same_path_rag_kl_eos",
+                "_extract_gold_factual_tokens",
+                "_gold_factual_spans_retained",
+                "build_arg_parser",
+            },
+            extra_ns={
+                "argparse": _ap,
+                "Path": Path,
+                "DEFAULT_PRIMARY_MODEL": "bolt",
+                "SCOPE_LAYERS": {"fa_5_11_17_23": [5, 11, 17, 23], "fa_plus_22": [5, 11, 17, 22, 23]},
+            },
+        )
+
+        # 1. Close the anti-EOS hole (supports min_words=21 AND min_words=9 per #1138/#1148)!
+        fn_long = ns["should_apply_long_ans_anti_eos"]
+        self.assertFalse(fn_long(long_ans_anti_eos_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=50, min_words=200))
+        self.assertTrue(fn_long(long_ans_anti_eos_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=21, min_words=21))
+        self.assertTrue(fn_long(long_ans_anti_eos_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=85, min_words=21))
+        self.assertFalse(fn_long(long_ans_anti_eos_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=20, min_words=21))
+        self.assertTrue(fn_long(long_ans_anti_eos_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=9, min_words=9))
+        self.assertFalse(fn_long(long_ans_anti_eos_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=8, min_words=9))
+        self.assertFalse(fn_long(long_ans_anti_eos_weight=0.1, has_doc=True, is_abstain_ex=True, gold_words=85, min_words=9))
+
+        # 1b. `#1148` P1: same_path_rag_kl retains final EOS on long/retention rows and strips ONLY on concise rows!
+        fn_sp_strip = ns["should_strip_same_path_rag_kl_eos"]
+        fn_sp_lbl = ns["_build_same_path_rag_kl_labels"]
+        self.assertTrue(fn_sp_strip(source="squad2_prose_qa", gold_words=4))
+        self.assertTrue(fn_sp_strip(source="bridge2hop_prose_qa", gold_words=4))
+        self.assertTrue(fn_sp_strip(source="commercial_concise_prose_qa", gold_words=5))
+        self.assertTrue(fn_sp_strip(source="commercial_bridge2hop_prose_qa", gold_words=5))
+        self.assertTrue(fn_sp_strip(source="sft", gold_words=6))
+        self.assertFalse(fn_sp_strip(source="sft", gold_words=15))
+        self.assertFalse(fn_sp_strip(source="v4_sft", gold_words=40))
+        self.assertEqual(fn_sp_lbl(2, [11, 12, 1], [1, 50], strip_final_eos=True), [-100, -100, 11, 12, -100])
+        self.assertEqual(fn_sp_lbl(2, [11, 12, 1], [1, 50], strip_final_eos=False), [-100, -100, 11, 12, 1])
+
+        # 1c. `#1148` P1: _gold_factual_spans_retained catches missing short <3-char literals ("42", "NY") with word boundaries!
+        fn_ret = ns["_gold_factual_spans_retained"]
+        self.assertTrue(fn_ret("[mem:1] port is 42 in NY [/mem:1]", [{"content": "port is 42 in NY"}], "[mem:1] 42 NY"))
+        self.assertFalse(fn_ret("[mem:1] port is 420 in anywhere [/mem:1]", [{"content": "port is 42 in NY"}], "[mem:1] 42 NY"))
+        self.assertFalse(fn_ret("[mem:1] port is 42 [/mem:1]", [{"content": "port is 42 in NY"}], "[mem:1] 42 NY"))
+
+        # 2. Scope direct_eos & onset_ce to prose sources + skip compound/multi-symbol & pure-numeral/bracket!
+        fn_deos = ns["should_apply_w20_direct_eos"]
+        fn_onset = ns["should_apply_w20_onset_ce"]
+
+        # prose_only=True allows ONLY squad2_prose_qa and bridge2hop_prose_qa (blocks v4_sft / sft!)
+        self.assertTrue(
+            fn_deos(
+                w20_direct_eos_margin_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=3,
+                max_body_words=8, source="squad2_prose_qa", prose_only=True, skip_compound=True,
+                answer_text="[mem:7] Elena Vance", copied_symbols=["Elena"],
+            )
+        )
+        self.assertTrue(
+            fn_deos(
+                w20_direct_eos_margin_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=2,
+                max_body_words=8, source="bridge2hop_prose_qa", prose_only=True, skip_compound=True,
+                answer_text="[mem:5] [mem:7] Bergen", copied_symbols=["Bergen"],
+            )
+        )
+        self.assertFalse(
+            fn_deos(
+                w20_direct_eos_margin_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=3,
+                max_body_words=8, source="sft", prose_only=True, skip_compound=False,
+                answer_text="[mem:7] Elena Vance",
+            )
+        )
+        # skip_compound blocks ',', ';', '[', ']', and >=2 copied symbols (never truncates code_01 [4, 16] or L120!)
+        for bad_ans, bad_syms in (
+            ("[mem:7] [4, 16]", []),
+            ("[mem:7] Oslo, Norway", []),
+            ("[mem:7] a; b", []),
+            ("[mem:7] FooBar and BazQux", ["FooBar", "BazQux"]),
+        ):
+            self.assertFalse(
+                fn_deos(
+                    w20_direct_eos_margin_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=3,
+                    max_body_words=8, source="squad2_prose_qa", prose_only=True, skip_compound=True,
+                    answer_text=bad_ans, copied_symbols=bad_syms,
+                ),
+                f"direct_eos must skip compound/multi-symbol answer {bad_ans!r}",
+            )
+        # max_body_words cap enforced!
+        self.assertFalse(
+            fn_deos(
+                w20_direct_eos_margin_weight=0.1, has_doc=True, is_abstain_ex=False, gold_words=9,
+                max_body_words=8, source="squad2_prose_qa", prose_only=True,
+                answer_text="[mem:7] one two three four five six seven eight nine",
+            )
+        )
+
+        # onset_ce scoped to prose_only AND skips pure-numeral/bracket bodies (`1984`, `[4, 16]`)!
+        self.assertTrue(
+            fn_onset(
+                w20_first_factual_onset_ce_weight=0.25, has_doc=True, is_abstain_ex=False,
+                has_pre_reorder_doc=True, source="bridge2hop_prose_qa", prose_only=True,
+                answer_text="[mem:5] [mem:7] Elena Vance",
+            )
+        )
+        self.assertFalse(
+            fn_onset(
+                w20_first_factual_onset_ce_weight=0.25, has_doc=True, is_abstain_ex=False,
+                has_pre_reorder_doc=True, source="sft", prose_only=True,
+                answer_text="[mem:7] Elena Vance",
+            )
+        )
+        for num_ans in ("[mem:7] 1984", "[mem:7] [4, 16]", "[mem:5] [mem:7] 42"):
+            self.assertFalse(
+                fn_onset(
+                    w20_first_factual_onset_ce_weight=0.25, has_doc=True, is_abstain_ex=False,
+                    has_pre_reorder_doc=True, source="squad2_prose_qa", prose_only=True,
+                    answer_text=num_ans,
+                ),
+                f"onset_ce must skip pure-numeral/bracket answer {num_ans!r}",
+            )
+
+        # 3. Merged-init -> fresh GlobalOnly validation & teacher isolation + freeze-MLP!
+        fn_val_mg = ns["validate_merge_init_global_only_args"]
+        self.assertFalse(
+            fn_val_mg(merge_init_before_global_only=False, global_only_lora=False, init_adapter="")
+        )
+        self.assertTrue(
+            fn_val_mg(
+                merge_init_before_global_only=True, global_only_lora=True,
+                init_adapter="/tmp/ckpt30", teacher_adapter="",
+            )
+        )
+        # Same path as init_adapter is accepted cleanly (maps to merged base disable_adapter, no double-stack!)
+        self.assertTrue(
+            fn_val_mg(
+                merge_init_before_global_only=True, global_only_lora=True,
+                init_adapter="/tmp/ckpt30", teacher_adapter="/tmp/ckpt30",
+            )
+        )
+        # Missing global_only_lora, missing init_adapter, or distinct teacher_adapter all fail closed!
+        with self.assertRaises(ValueError):
+            fn_val_mg(merge_init_before_global_only=True, global_only_lora=False, init_adapter="/tmp/ckpt30")
+        with self.assertRaises(ValueError):
+            fn_val_mg(merge_init_before_global_only=True, global_only_lora=True, init_adapter="")
+        with self.assertRaises(ValueError):
+            fn_val_mg(
+                merge_init_before_global_only=True, global_only_lora=True,
+                init_adapter="/tmp/ckpt30", teacher_adapter="/tmp/other_teacher",
+            )
+        # Explicitly requesting unmerged stock "base" teacher fails closed when init_adapter is merged in-memory!
+        with self.assertRaises(ValueError):
+            fn_val_mg(
+                merge_init_before_global_only=True, global_only_lora=True,
+                init_adapter="/tmp/ckpt30", p10b_distill_active=True, p10b_distill_teacher="base",
+            )
+        with self.assertRaises(ValueError):
+            fn_val_mg(
+                merge_init_before_global_only=True, global_only_lora=True,
+                init_adapter="/tmp/ckpt30", plain_anchor_weight=0.1, plain_anchor_teacher="base",
+            )
+        with self.assertRaises(ValueError):
+            fn_val_mg(
+                merge_init_before_global_only=True, global_only_lora=True,
+                init_adapter="/tmp/ckpt30", empty_or_irrel_anchor_active=True, empty_anchor_base_teacher=True,
+            )
+
+        # `_freeze_mlp_lora_params` freezes gate/up/down LoRA tensors while keeping attn LoRA trainable
+        class _FakeParam:
+            def __init__(self) -> None:
+                self.requires_grad = True
+
+            def requires_grad_(self, v: bool) -> "_FakeParam":
+                self.requires_grad = bool(v)
+                return self
+
+        class _FakePeftModel:
+            def __init__(self) -> None:
+                self._p = {
+                    "base_model.model.layers.5.self_attn.q_proj.lora_A.default.weight": _FakeParam(),
+                    "base_model.model.layers.5.mlp.gate_proj.lora_A.default.weight": _FakeParam(),
+                    "base_model.model.layers.5.mlp.up_proj.lora_B.default.weight": _FakeParam(),
+                    "base_model.model.layers.5.mlp.down_proj.lora_A.default.weight": _FakeParam(),
+                }
+
+            def named_parameters(self):
+                return list(self._p.items())
+
+        fake_m = _FakePeftModel()
+        self.assertEqual(ns["_freeze_mlp_lora_params"](fake_m), 3)
+        self.assertTrue(fake_m._p["base_model.model.layers.5.self_attn.q_proj.lora_A.default.weight"].requires_grad)
+        self.assertFalse(fake_m._p["base_model.model.layers.5.mlp.gate_proj.lora_A.default.weight"].requires_grad)
+        self.assertFalse(fake_m._p["base_model.model.layers.5.mlp.up_proj.lora_B.default.weight"].requires_grad)
+        self.assertFalse(fake_m._p["base_model.model.layers.5.mlp.down_proj.lora_A.default.weight"].requires_grad)
+
+        fn_strip_mlp = ns["strip_mlp_modules_from_lora_targets"]
+        self.assertEqual(
+            fn_strip_mlp(["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]),
+            ["q_proj", "k_proj", "v_proj", "o_proj"],
+        )
+        stripped_rx = fn_strip_mlp(r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$")
+        self.assertEqual(stripped_rx, r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj)$")
+        with self.assertRaises(ValueError):
+            fn_strip_mlp(["gate_proj", "up_proj", "down_proj"])
+
+        # 4. bridge2hop_prose_qa prioritized in build_stratified_nearmiss_prose_qa_pool & CLI flags parse!
+        pool_b9 = ns["build_stratified_nearmiss_prose_qa_pool"](
+            [
+                {"id": "b1", "source": "bridge2hop_prose_qa"},
+                {"id": "s1", "source": "squad2_prose_qa"},
+                {"id": "a1", "source": "nearmiss_abs_twin"},
+            ],
+            rng=_rnd.Random(3),
+        )
+        self.assertEqual(pool_b9[0]["source"], "bridge2hop_prose_qa")
+
+        p = ns["build_arg_parser"]()
+        a_def = p.parse_args(["--output-dir", "/tmp/b9"])
+        self.assertEqual(a_def.long_ans_anti_eos_min_words, 200)
+        self.assertFalse(a_def.w20_concise_losses_prose_only)
+        self.assertEqual(a_def.w20_direct_eos_max_body_words, 20)
+        self.assertFalse(a_def.w20_direct_eos_skip_compound)
+        self.assertEqual(a_def.w20_onset_max_body_words, 8)
+        self.assertFalse(a_def.merge_init_adapter_before_global_only)
+        self.assertFalse(a_def.freeze_mlp_lora)
+
+        a_on = p.parse_args(
+            [
+                "--output-dir", "/tmp/b9",
+                "--long-ans-anti-eos-min-words", "21",
+                "--w20-concise-losses-prose-only",
+                "--w20-direct-eos-max-body-words", "8",
+                "--w20-direct-eos-skip-compound",
+                "--w20-onset-max-body-words", "4",
+                "--global-only-lora",
+                "--merge-init-adapter-before-global-only",
+                "--freeze-mlp-lora",
+            ]
+        )
+        self.assertEqual(a_on.long_ans_anti_eos_min_words, 21)
+        self.assertTrue(a_on.w20_concise_losses_prose_only)
+        self.assertEqual(a_on.w20_direct_eos_max_body_words, 8)
+        self.assertTrue(a_on.w20_direct_eos_skip_compound)
+        self.assertEqual(a_on.w20_onset_max_body_words, 4)
+        self.assertTrue(a_on.merge_init_adapter_before_global_only)
+        self.assertTrue(a_on.freeze_mlp_lora)
+
+        src = (TRAIN_DIR / "train_approach2_mongrel_kv_lora.py").read_text(encoding="utf-8")
+        self.assertIn("merge_global_task_arithmetic_dirs(", src)
+        self.assertIn("compose_merged_init_adapter_dir=merged_init_adapter_path", src)
+        self.assertIn("merged_init_base_disable_adapter", src)
+        self.assertIn("def _restore_default_adapter_after_teacher()", src)
+
+    def test_diverse_spans_and_hotpot_free_bridge2hop_lever4_and_zero_leakage(self) -> None:
+        import json as _json
+        import tempfile as _tf
+        from pathlib import Path as _P
+        import build_nearmiss_and_prose_qa_sft as bnm
+        import run_onpolicy_boundary_dpo as bdpo
+
+        # Load extract_multihop_bridge_doc_pair from Stage-1 trainer (zero torch needed!)
+        ns_l4 = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "_MEM_CITE_ID_RE",
+                "_MEM_TAG_RE",
+                "_MEM_LINE_ATTR_OPEN_RE",
+                "_MEM_LINE_CLOSE_RE",
+                "_MEM_FENCE_RE",
+            },
+            {
+                "_split_mem_result_blocks",
+                "extract_multihop_bridge_doc_pair",
+            },
+        )
+        fn_l4 = ns_l4["extract_multihop_bridge_doc_pair"]
+
+        # 1. Diverse vs shortest span selection
+        ctx_span = "The observatory stands near Northern Alpine Ridge in Switzerland."
+        self.assertEqual(
+            bnm._select_squad2_answer_span(
+                ["Ridge", "Northern Alpine Ridge"], ctx_span, max_answer_words=6, span_selection="shortest"
+            ),
+            "Ridge",
+        )
+        self.assertEqual(
+            bnm._select_squad2_answer_span(
+                ["Ridge", "Northern Alpine Ridge"], ctx_span, max_answer_words=6, span_selection="diverse"
+            ),
+            "Northern Alpine Ridge",
+        )
+
+        # 2. Build HotpotQA-free 2-hop bridge rows from SQuAD v2 train ONLY (both Pattern 1 & Pattern 2!)
+        sq_rows = []
+        for idx in range(6):
+            bridge_ent = f"Elena Vance {idx}"
+            city = f"Bergen Harbor {idx}"
+            # Hop-1 article: indices 0..2 use Pattern 1 (Q answer IS bridge_ent);
+            # indices 3..5 use Pattern 2 (sentence mentions bridge_ent, Q asks something unrelated).
+            sq_rows.append(
+                {
+                    "id": f"h1_{idx}",
+                    "title": f"GuildHall {idx}",
+                    "context": (
+                        f"GuildHall {idx} was commissioned in 182{idx} by chief architect {bridge_ent} "
+                        f"along the eastern maritime quarter."
+                    ),
+                    "question": (
+                        f"Who was the chief architect of GuildHall {idx}?"
+                        if idx < 3
+                        else f"In what year was GuildHall {idx} commissioned?"
+                    ),
+                    "answers": {"text": [bridge_ent] if idx < 3 else [f"182{idx}"]},
+                    "is_impossible": False,
+                    "split": "train",
+                }
+            )
+            # Hop-2 article: title IS bridge_ent, question mentions bridge_ent, answer is city!
+            sq_rows.append(
+                {
+                    "id": f"h2_{idx}",
+                    "title": bridge_ent,
+                    "context": (
+                        f"{bridge_ent} completed formal structural design training in {city} before "
+                        f"designing civic monuments across northern Europe."
+                    ),
+                    "question": f"Where did {bridge_ent} complete formal structural design training?",
+                    "answers": {"text": [city]},
+                    "is_impossible": False,
+                    "split": "train",
+                }
+            )
+        # Add 10 unrelated distractor articles for 8-chunk packs
+        for d in range(10):
+            sq_rows.append(
+                {
+                    "id": f"dist_{d}",
+                    "title": f"Geology {d}",
+                    "context": f"Basalt strata {d} formed along volcanic plateaus during early Miocene eruptions.",
+                    "question": f"When did basalt strata {d} form?",
+                    "answers": {"text": ["early Miocene"]},
+                    "is_impossible": False,
+                    "split": "train",
+                }
+            )
+
+        with _tf.TemporaryDirectory() as tmp:
+            td = _P(tmp)
+            sq_p = td / "squad2_train.jsonl"
+            sq_p.write_text("\n".join(_json.dumps(r) for r in sq_rows) + "\n", encoding="utf-8")
+            eval_p = td / "hotpotqa_500_eval.jsonl"
+            eval_p.write_text(
+                _json.dumps({"question_id": "hp1", "question": "Unrelated eval Q?", "chunks": []}) + "\n",
+                encoding="utf-8",
+            )
+            out_p = td / "b9_slice.jsonl"
+            manifest = bnm.build_nearmiss_and_prose_qa_dataset(
+                output_path=out_p,
+                squad2_input=sq_p,
+                eval_manifest_paths=[eval_p],
+                n_v4_twin_pairs=0,
+                n_squad2_answerable=4,
+                n_squad2_unanswerable=0,
+                n_bridge2hop=4,
+                chunks_per_row=8,
+                max_squad_answer_words=6,
+                span_selection="diverse",
+                seed=19,
+            )
+            self.assertEqual(manifest["counts_by_source"]["bridge2hop_prose_qa"], 4)
+            self.assertEqual(manifest["counts_by_source"]["squad2_prose_qa"], 4)
+            rows = [_json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            b_rows = [r for r in rows if r["source"] == "bridge2hop_prose_qa"]
+            self.assertEqual(len(b_rows), 4)
+            for br in b_rows:
+                bdpo.assert_disjoint_train_row(br, context="b9_bridge")
+                # Exact 8 chunks, 2 distinct bridge_doc_ids & required_chunk_ids, 2 leading cites in answer!
+                blks = bnm._parse_mem_blocks_with_unclosed(br["doc_txt"])
+                self.assertEqual(len(blks), 8)
+                self.assertEqual(len(br["bridge_doc_ids"]), 2)
+                self.assertEqual(br["required_chunk_ids"], br["bridge_doc_ids"])
+                b_id, a_id = br["bridge_doc_ids"]
+                self.assertTrue(br["answer"].startswith(f"[mem:{b_id}] [mem:{a_id}] "))
+                # Bridge entity must NOT appear directly in the rewritten 2-hop question!
+                self.assertNotIn("Elena Vance ", br["question"])
+                # Unlocks Stage-1 Lever #4 extract_multihop_bridge_doc_pair!
+                l4_res = fn_l4(br["doc_txt"], br["answer"], bridge_doc_ids=br["bridge_doc_ids"])
+                self.assertIsNotNone(l4_res)
+                _doc_ab, _doc_a, _doc_b, pair_ids = l4_res
+                self.assertEqual(pair_ids, (b_id, a_id))
+
+            # Verify both Pattern 1 (qa_answer_bridge) AND Pattern 2 (sentence_mention_bridge) fired!
+            self.assertTrue(any(br["question"].startswith("Regarding ") for br in b_rows))
+            self.assertTrue(any(br["question"].startswith("Using the context for ") for br in b_rows))
+
+        # CLI parser accepts --bridge2hop-max-pos & --span-selection with expected defaults.
+        b9_def = bnm.build_arg_parser().parse_args(["--out", "/tmp/o.jsonl"])
+        self.assertEqual(b9_def.bridge2hop_max_pos, 0)
+        self.assertEqual(b9_def.span_selection, "diverse")
+        self.assertEqual(b9_def.max_squad_answer_words, 6)
+        self.assertFalse(b9_def.commercial_clean_only)
+        b9_on = bnm.build_arg_parser().parse_args(
+            [
+                "--out", "/tmp/o.jsonl",
+                "--commercial-clean-only",
+                "--squad2-max-pos", "0",
+                "--squad2-max-abs", "0",
+                "--bridge2hop-max-pos", "0",
+                "--commercial-concise-max-pos", "400",
+                "--commercial-bridge2hop-max-pos", "300",
+                "--commercial-nearmiss-max-abs", "200",
+                "--span-selection", "shortest",
+            ]
+        )
+        self.assertTrue(b9_on.commercial_clean_only)
+        self.assertEqual(b9_on.n_squad2_answerable, 0)
+        self.assertEqual(b9_on.n_squad2_unanswerable, 0)
+        self.assertEqual(b9_on.commercial_concise_max_pos, 400)
+        self.assertEqual(b9_on.commercial_bridge2hop_max_pos, 300)
+        self.assertEqual(b9_on.commercial_nearmiss_max_abs, 200)
+        self.assertEqual(b9_on.span_selection, "shortest")
+
+    def test_p0_1_min_id_uniformity_matched_titles_and_p0_2_commercial_clean_only(self) -> None:
+        """Batch 9 (`#1143`/`#1148`/`#1151`):
+        - P0-1: min-ID gold rate ~ 1/k (< 0.35 on k=8) across squad2, bridge2hop, v4 twins, and
+          commercial-clean prose/bridge builders; identical IDs + slot order on D+/D- v4 twins;
+          zero repeated Title: chunks per pack!
+        - P0-2: --commercial-clean-only fails closed on SQuAD v2 / CC-BY-SA-4.0 / CC-BY-NC, stamps
+          license_tier on every row & manifest, and produces rich Title: 1-hop + 2-hop (Lever #4) +
+          matched near-miss abstention packs with 100% commercial_clean provenance!
+        """
+        import json as _json
+        import re as _re
+        import tempfile as _tf
+        from pathlib import Path as _P
+        import build_nearmiss_and_prose_qa_sft as bnm
+        import run_onpolicy_boundary_dpo as bdpo
+
+        ns_l4 = TestHotfix756PureStdlib._load_lora_helpers(
+            {
+                "_MEM_CITE_ID_RE",
+                "_MEM_TAG_RE",
+                "_MEM_LINE_ATTR_OPEN_RE",
+                "_MEM_LINE_CLOSE_RE",
+                "_MEM_FENCE_RE",
+            },
+            {
+                "_split_mem_result_blocks",
+                "extract_multihop_bridge_doc_pair",
+            },
+        )
+        fn_l4 = ns_l4["extract_multihop_bridge_doc_pair"]
+
+        def _min_id_hit_rate(rows_list: list[dict]) -> float:
+            hits = 0
+            for r in rows_list:
+                blks = bnm._parse_mem_blocks_with_unclosed(r["doc_txt"])
+                all_ids = [int(b[0]) for b in blks]
+                min_id_s = str(min(all_ids))
+                if min_id_s in set(r.get("required_chunk_ids") or ()):
+                    hits += 1
+            return float(hits) / float(max(1, len(rows_list)))
+
+        def _assert_unique_titles(rows_list: list[dict], expected_k: int) -> None:
+            for r in rows_list:
+                blks = bnm._parse_mem_blocks_with_unclosed(r["doc_txt"])
+                self.assertEqual(len(blks), expected_k)
+                titles = []
+                for _bid, _attrs, body in blks:
+                    m = _re.match(r"^\s*Title:\s*(.+)", body)
+                    self.assertIsNotNone(m, f"expected Title: header in {r['id']}")
+                    titles.append(bnm.normalize_leakage_text(m.group(1)))
+                self.assertEqual(len(set(titles)), expected_k, f"duplicate Title: found in {r['id']}: {titles}")
+
+        with _tf.TemporaryDirectory() as tmp:
+            td = _P(tmp)
+            eval_p = td / "eval_manifest.jsonl"
+            eval_p.write_text(
+                _json.dumps({"question_id": "eval_0", "question": "Unrelated eval question?", "chunks": []}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. Fail-closed commercial-clean guard rejects SQuAD v2 (CC-BY-SA-4.0) & CC-BY-NC!
+            with self.assertRaises(ValueError):
+                bnm.build_nearmiss_and_prose_qa_dataset(
+                    output_path=td / "bad_comm.jsonl",
+                    commercial_clean_only=True,
+                    include_squad2=True,
+                    n_v4_twin_pairs=0,
+                    n_squad2_answerable=10,
+                    n_squad2_unanswerable=0,
+                )
+            bad_comm_jsonl = td / "bad_prose.jsonl"
+            bad_comm_jsonl.write_text(
+                _json.dumps(
+                    {
+                        "id": "b1",
+                        "title": "Test",
+                        "context": "Alpha beta gamma.",
+                        "question": "What is alpha?",
+                        "answers": ["beta"],
+                        "license": "CC-BY-SA-4.0",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                bnm.build_nearmiss_and_prose_qa_dataset(
+                    output_path=td / "bad_comm2.jsonl",
+                    commercial_prose_paths=[bad_comm_jsonl],
+                    commercial_clean_only=True,
+                    include_squad2=False,
+                    n_v4_twin_pairs=0,
+                    n_commercial_concise=1,
+                )
+            # P1-2 (#1157): Parent-directory path markers (e.g. "/tmp/squad_v2/train.jsonl") fail closed!
+            with self.assertRaises(ValueError):
+                bnm.assert_commercial_clean_row(path_str="/tmp/squad_v2/train.jsonl")
+            with self.assertRaises(ValueError):
+                bnm.assert_commercial_clean_row(path_str="/data/hotpotqa_cache/rows.jsonl")
+
+            # 2. Build a 100% commercial-clean dataset: v4 twins + Title: 1-hop + 2-hop + near-miss abs!
+            v4_rows = []
+            for i in range(48):
+                doc_s = (
+                    '<mem_result op="query" mode="hybrid" count="3">\n'
+                    f'[mem:{1000 + i * 10} kind="note" state="active"]\n'
+                    f"Lab record {i}: calibration target for sensor_{i:02d} is val_{i:02d}.\n"
+                    f"[/mem:{1000 + i * 10}]\n"
+                    f'[mem:{1001 + i * 10} kind="note" state="active"]\n'
+                    f"Sibling lab record {i}: sensor_{i:02d} chassis inspection passed.\n"
+                    f"[/mem:{1001 + i * 10}]\n"
+                    f'[mem:{1002 + i * 10} kind="note" state="active"]\n'
+                    f"Maintenance schedule {i} for calibration rack power rails.\n"
+                    f"[/mem:{1002 + i * 10}]\n"
+                    "</mem_result>"
+                )
+                v4_rows.append(
+                    {
+                        "id": f"v4_comm_{i}",
+                        "domain": "personamem_dev",
+                        "question": f"What is the calibration target for sensor_{i:02d}?",
+                        "doc_txt": doc_s,
+                        "answer": f"[mem:{1000 + i * 10}] val_{i:02d}",
+                    }
+                )
+            v4_p = td / "v4_sft_clean.jsonl"
+            v4_p.write_text("\n".join(_json.dumps(r) for r in v4_rows) + "\n", encoding="utf-8")
+
+            comm_out = td / "commercial_clean_slice.jsonl"
+            comm_manifest = bnm.build_nearmiss_and_prose_qa_dataset(
+                output_path=comm_out,
+                v4_sft_paths=[v4_p],
+                include_squad2=False,
+                commercial_clean_only=True,
+                eval_manifest_paths=[eval_p],
+                n_v4_twin_pairs=36,
+                n_squad2_answerable=0,
+                n_squad2_unanswerable=0,
+                n_bridge2hop=0,
+                n_commercial_concise=60,
+                n_commercial_bridge2hop=48,
+                n_commercial_nearmiss_abs=36,
+                chunks_per_row=8,
+                max_squad_answer_words=6,
+                seed=42,
+            )
+            self.assertTrue(comm_manifest["commercial_clean_only"])
+            self.assertEqual(comm_manifest["license_tier"], bnm.LICENSE_TIER_COMMERCIAL_CLEAN)
+            self.assertEqual(comm_manifest["counts_by_source"]["nearmiss_pos_twin"], 36)
+            self.assertEqual(comm_manifest["counts_by_source"]["nearmiss_abs_twin"], 36)
+            self.assertEqual(comm_manifest["counts_by_source"]["commercial_concise_prose_qa"], 60)
+            self.assertEqual(comm_manifest["counts_by_source"]["commercial_bridge2hop_prose_qa"], 48)
+            self.assertEqual(comm_manifest["counts_by_source"]["commercial_nearmiss_abs"], 36)
+
+            comm_rows = [_json.loads(ln) for ln in comm_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            for r in comm_rows:
+                self.assertEqual(r["license_tier"], bnm.LICENSE_TIER_COMMERCIAL_CLEAN)
+                bdpo.assert_disjoint_train_row(r, context="comm_clean_audit")
+
+            # Verify D+ / D- v4 twins share IDENTICAL [mem:ID] sequence & slot order + uniform min-ID gold rate!
+            v4_pos = [r for r in comm_rows if r["source"] == "nearmiss_pos_twin"]
+            v4_abs_by_pair = {r["minimal_pair_id"]: r for r in comm_rows if r["source"] == "nearmiss_abs_twin"}
+            for rp in v4_pos:
+                ra = v4_abs_by_pair[rp["minimal_pair_id"]]
+                ids_p = [b[0] for b in bnm._parse_mem_blocks_with_unclosed(rp["doc_txt"])]
+                ids_a = [b[0] for b in bnm._parse_mem_blocks_with_unclosed(ra["doc_txt"])]
+                self.assertEqual(ids_p, ids_a, "D+ and D- twins must share exact ID sequence & slot order")
+            self.assertLess(_min_id_hit_rate(v4_pos), 0.35, "v4 twins must not have a min-ID gold shortcut")
+
+            # Verify commercial-clean Title: 1-hop, 2-hop, and near-miss abs packs!
+            c_1hop = [r for r in comm_rows if r["source"] == "commercial_concise_prose_qa"]
+            c_2hop = [r for r in comm_rows if r["source"] == "commercial_bridge2hop_prose_qa"]
+            c_abs = [r for r in comm_rows if r["source"] == "commercial_nearmiss_abs"]
+            self.assertLess(_min_id_hit_rate(c_1hop), 0.35, "commercial 1-hop min-ID gold rate must be ~1/k")
+            self.assertLess(_min_id_hit_rate(c_2hop), 0.45, "commercial 2-hop min-ID support rate must be ~2/k")
+            # Check 100% of commercial-clean 1-hop, 2-hop, and near-miss abs rows have 8 unique Title: chunks!
+            self.assertEqual(len(c_1hop), 60)
+            _assert_unique_titles(c_1hop, 8)
+            _assert_unique_titles(c_2hop, 8)
+            _assert_unique_titles(c_abs, 8)
+            # P1-1 (#1157): Zero question-text abstention shortcut — EVERY commercial_nearmiss_abs
+            # question skeleton (masking proper-noun entities) must match an exact positive template!
+            def _q_skeleton(q_txt: str) -> str:
+                toks = q_txt.split()
+                if len(toks) <= 1:
+                    return q_txt
+                tail = " ".join(toks[1:])
+                tail_masked = _re.sub(
+                    r"\b[A-Z][A-Za-z.]*(?:\s+(?:(?:of|on|to)\s+)?[A-Z][A-Za-z.]*)*\b",
+                    "<ENT>",
+                    tail,
+                )
+                return f"{toks[0]} {tail_masked}"
+
+            pos_q_skeletons = {_q_skeleton(r["question"]) for r in (c_1hop + c_2hop)}
+            abs_q_skeletons = {_q_skeleton(r["question"]) for r in c_abs}
+            self.assertGreaterEqual(len(abs_q_skeletons), 10)
+            self.assertEqual(
+                abs_q_skeletons - pos_q_skeletons,
+                set(),
+                f"abstention-only question template detected (shortcut!): {abs_q_skeletons - pos_q_skeletons}",
+            )
+            # P1 (#1163): Pre-expanded entity pools prevent any cycle-prefix word from being abs-exclusive!
+            for pfx_w in ("North ", "Old ", "Royal ", "Central ", "Concise ", "Revised "):
+                n_pos_p = sum(1 for r in (c_1hop + c_2hop) if pfx_w in r["question"])
+                n_abs_p = sum(1 for r in c_abs if pfx_w in r["question"])
+                if n_abs_p >= 2:
+                    self.assertGreater(
+                        n_pos_p,
+                        0,
+                        f"cycle-prefix {pfx_w!r} leaked exclusively into abs ({n_abs_p} abs, 0 pos)",
+                    )
+            # Check diverse 1..5w answer spans across 1-hop rows
+            ans_lens = {
+                len(bnm._norm_word_list(bnm._LEAD_CITES_RE.sub("", r["answer"]).strip()))
+                for r in c_1hop
+            }
+            self.assertGreaterEqual(len(ans_lens), 3, f"expected diverse span lengths, got {ans_lens}")
+            b_lt_a = 0
+            for r2 in c_2hop:
+                b_id, a_id = r2["bridge_doc_ids"]
+                if int(b_id) < int(a_id):
+                    b_lt_a += 1
+                l4 = fn_l4(r2["doc_txt"], r2["answer"], bridge_doc_ids=r2["bridge_doc_ids"])
+                self.assertIsNotNone(l4)
+                self.assertEqual(l4[3], (b_id, a_id))
+            # Bridge ID must not always be < Answer ID (expected ~50%)!
+            self.assertGreater(b_lt_a, 4)
+            self.assertLess(b_lt_a, len(c_2hop) - 4)
+
+            # 3. Verify SQuAD v2 research-only path ALSO has uniform min-ID rate (< 0.35), unique titles,
+            #    and stamps license_tier == research_only_cc_by_sa!
+            sq_many = []
+            for idx in range(50):
+                sq_many.append(
+                    {
+                        "id": f"sq_m_{idx}",
+                        "title": f"Monograph {idx}",
+                        "context": f"Monograph {idx} was compiled in {1800 + idx} by scholar Arlen Pike {idx} in Nordvik.",
+                        "question": f"Who compiled Monograph {idx}?",
+                        "answers": {"text": [f"Arlen Pike {idx}"]},
+                        "is_impossible": False,
+                        "split": "train",
+                    }
+                )
+            sq_p = td / "sq_many_train.jsonl"
+            sq_p.write_text("\n".join(_json.dumps(r) for r in sq_many) + "\n", encoding="utf-8")
+            sq_out = td / "sq_res_only.jsonl"
+            sq_manifest = bnm.build_nearmiss_and_prose_qa_dataset(
+                output_path=sq_out,
+                squad2_input=sq_p,
+                include_squad2=True,
+                commercial_clean_only=False,
+                n_v4_twin_pairs=0,
+                n_squad2_answerable=40,
+                n_squad2_unanswerable=0,
+                n_bridge2hop=0,
+                chunks_per_row=8,
+                seed=29,
+            )
+            self.assertEqual(sq_manifest["license_tier"], bnm.LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA)
+            sq_emitted = [_json.loads(ln) for ln in sq_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(sq_emitted), 40)
+            for r in sq_emitted:
+                self.assertEqual(r["license_tier"], bnm.LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA)
+            self.assertLess(_min_id_hit_rate(sq_emitted), 0.35, "squad2_prose_qa min-ID gold rate must be ~1/k")
+            _assert_unique_titles(sq_emitted, 8)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -90,6 +90,123 @@ _STOPWORDS: Set[str] = {
     "title", "session", "user", "assistant",
 }
 _NON_TRAIN_SPLIT_MARKERS: Tuple[str, ...] = ("dev", "val", "valid", "validation", "test", "eval")
+LICENSE_TIER_COMMERCIAL_CLEAN = "commercial_clean"
+LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA = "research_only_cc_by_sa"
+COMMERCIAL_CLEAN_LICENSES: Set[str] = {
+    "mit",
+    "apache-2.0",
+    "apache_2.0",
+    "apache 2.0",
+    "apache2",
+    "bsd-2-clause",
+    "bsd-3-clause",
+    "cc-by-4.0",
+    "cc_by_4.0",
+    "cc-by-3.0",
+    "cc_by_3.0",
+    "cc0-1.0",
+    "cc0",
+    "public_domain",
+    "public-domain",
+    "unlicense",
+    "proprietary_first_party",
+    "commercial_clean",
+}
+_FORBIDDEN_COMMERCIAL_LICENSE_MARKERS: Tuple[str, ...] = (
+    "cc-by-sa",
+    "cc_by_sa",
+    "sharealike",
+    "share-alike",
+    "cc-by-nc",
+    "cc_by_nc",
+    "noncommercial",
+    "non-commercial",
+    "research_only",
+    "research-only",
+    "gpl",
+    "agpl",
+)
+_FORBIDDEN_COMMERCIAL_DATASET_MARKERS: Tuple[str, ...] = (
+    "squad",
+    "hotpot",
+)
+
+
+def assert_commercial_clean_row(
+    row: Optional[Mapping[str, Any]] = None,
+    *,
+    context: str = "",
+    path_str: str = "",
+    require_explicit_license: bool = False,
+) -> None:
+    """Batch 9 (`#1143`/`#1148` P0-2): Fail closed on ShareAlike (`CC-BY-SA-4.0`), NC, or
+    SQuAD/HotpotQA provenance whenever building commercial-clean slices.
+    """
+    if path_str:
+        p_low = str(path_str).lower()
+        for bad in _FORBIDDEN_COMMERCIAL_DATASET_MARKERS + _FORBIDDEN_COMMERCIAL_LICENSE_MARKERS:
+            if bad in p_low:
+                raise ValueError(
+                    f"Commercial-clean guard rejected input path {path_str!r} (matched forbidden marker {bad!r})"
+                )
+    if row is None:
+        return
+    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+    lic_fields = [
+        str(row.get("license") or "").strip(),
+        str(row.get("license_tier") or "").strip(),
+        str(meta.get("license") or "").strip(),
+        str(meta.get("license_tier") or "").strip(),
+    ]
+    non_empty_lics = [lf for lf in lic_fields if lf]
+    for lf in non_empty_lics:
+        low = lf.lower()
+        for bad in _FORBIDDEN_COMMERCIAL_LICENSE_MARKERS:
+            if bad in low:
+                raise ValueError(
+                    f"Commercial-clean guard rejected row ({context or row.get('id', '?')}): "
+                    f"forbidden license/tier {lf!r}"
+                )
+        if low not in COMMERCIAL_CLEAN_LICENSES:
+            raise ValueError(
+                f"Commercial-clean guard rejected row ({context or row.get('id', '?')}): "
+                f"license {lf!r} is not in COMMERCIAL_CLEAN_LICENSES"
+            )
+    if require_explicit_license and not non_empty_lics:
+        raise ValueError(
+            f"Commercial-clean guard rejected row ({context or row.get('id', '?')}): "
+            "missing explicit commercial-clean `license` field"
+        )
+    ds_fields = [
+        str(row.get("source") or ""),
+        str(row.get("dataset") or ""),
+        str(row.get("domain") or ""),
+        str(meta.get("source") or ""),
+        str(meta.get("dataset") or ""),
+    ]
+    joined_ds = " ".join(ds_fields).lower()
+    for bad in _FORBIDDEN_COMMERCIAL_DATASET_MARKERS:
+        if bad in joined_ds:
+            raise ValueError(
+                f"Commercial-clean guard rejected row ({context or row.get('id', '?')}): "
+                f"forbidden dataset marker {bad!r} in {joined_ds!r}"
+            )
+
+
+def _assign_permuted_mem_ids(
+    id_cursor: int,
+    count: int,
+    rng: random.Random,
+) -> Tuple[List[int], int]:
+    """Batch 9 (`#1143`/`#1148` P0-1): Allocate `count` fresh numeric IDs and return a uniform
+    random permutation so support/gold blocks NEVER correlate with min/max `[mem:ID]`.
+    """
+    n = int(count)
+    if n <= 0:
+        return [], int(id_cursor)
+    ids = [int(id_cursor) + 1 + j for j in range(n)]
+    rng.shuffle(ids)
+    return ids, int(id_cursor) + n
 
 
 def normalize_leakage_text(text: str) -> str:
@@ -518,6 +635,7 @@ def build_v4_nearmiss_abstention_twins(
     seed: int = 20261227,
     eval_q_hashes: Optional[Set[str]] = None,
     eval_p_hashes: Optional[Set[str]] = None,
+    commercial_clean_only: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """Part A: Build 1:1 minimal-deletion near-miss `(D+, D-)` twins from disjoint `v4_sft` rows.
 
@@ -542,6 +660,8 @@ def build_v4_nearmiss_abstention_twins(
     filtered_p = 0
 
     for raw in v4_rows:
+        if commercial_clean_only:
+            assert_commercial_clean_row(raw, context="v4_twin")
         ex = _extract_v4_row_fields(raw)
         if ex is None:
             continue
@@ -746,22 +866,24 @@ def build_v4_nearmiss_abstention_twins(
         if any(_block_leaks_answer(body_s, pr["ans_norm"], pr["ans_symbols"]) for _, _, body_s in d_minus_raw):
             continue
 
-        # Assign fresh deterministic numeric IDs so D+ and D- have identical ID distributions
-        # and rewrite D+ gold citation IDs cleanly to match!
+        # Assign fresh deterministic permuted numeric IDs INDEPENDENT of gold/support status
+        # AND reuse the EXACT SAME IDs + slot order across D+ and D- (`#1143`/`#1148` P0-1)!
         pair_id = f"nm_v4_{pair_count:04d}"
+        k_len = len(d_plus_raw)
+        permuted_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, k_len, rng)
         pos_id_map: Dict[str, int] = {}
-        d_plus_blocks: List[Tuple[int, str, str]] = []
-        for orig_bid, attrs, body_s in d_plus_raw:
-            id_cursor += 1
-            if orig_bid:
-                pos_id_map[orig_bid] = id_cursor
-            d_plus_blocks.append((id_cursor, attrs, body_s))
-        d_minus_blocks: List[Tuple[int, str, str]] = []
-        for _orig_bid, attrs, body_s in d_minus_raw:
-            id_cursor += 1
-            d_minus_blocks.append((id_cursor, attrs, body_s))
+        d_plus_unshuffled: List[Tuple[int, str, str]] = []
+        d_minus_unshuffled: List[Tuple[int, str, str]] = []
+        for slot_i in range(k_len):
+            assigned_id = permuted_ids[slot_i]
+            orig_bid_p, attrs_p, body_p = d_plus_raw[slot_i]
+            _orig_bid_m, attrs_m, body_m = d_minus_raw[slot_i]
+            if orig_bid_p:
+                pos_id_map[orig_bid_p] = assigned_id
+            d_plus_unshuffled.append((assigned_id, attrs_p, body_p))
+            d_minus_unshuffled.append((assigned_id, attrs_m, body_m))
 
-        # Rewrite `[mem:<old>]` in D+ answer to the assigned fresh numeric IDs.
+        # Rewrite `[mem:<old>]` in D+ answer to the assigned permuted numeric IDs AFTER ID assignment.
         def _remap_cite(m: re.Match) -> str:
             old_id = m.group(1)
             new_id = pos_id_map.get(old_id)
@@ -772,8 +894,10 @@ def build_v4_nearmiss_abstention_twins(
         if not req_ids_pos:
             continue
 
-        rng.shuffle(d_plus_blocks)
-        rng.shuffle(d_minus_blocks)
+        slot_order = list(range(k_len))
+        rng.shuffle(slot_order)
+        d_plus_blocks = [d_plus_unshuffled[idx] for idx in slot_order]
+        d_minus_blocks = [d_minus_unshuffled[idx] for idx in slot_order]
 
         out_rows.append(
             {
@@ -783,6 +907,7 @@ def build_v4_nearmiss_abstention_twins(
                 "answer": remapped_ans,
                 "source": "nearmiss_pos_twin",
                 "domain": "nearmiss_v4_twin",
+                "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
                 "is_abstain": False,
                 "abstain": False,
                 "required_chunk_ids": req_ids_pos,
@@ -798,6 +923,7 @@ def build_v4_nearmiss_abstention_twins(
                 "answer": CANONICAL_ABSTENTION_TEXT,
                 "source": "nearmiss_abs_twin",
                 "domain": "nearmiss_v4_twin",
+                "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
                 "is_abstain": True,
                 "abstain": True,
                 "required_chunk_ids": [],
@@ -917,31 +1043,103 @@ def load_squad2_train_rows(squad2_input: Optional[Path] = None) -> List[Dict[str
     return flat
 
 
+def _select_squad2_answer_span(
+    ans_list: Sequence[str],
+    ctx: str,
+    *,
+    max_answer_words: int,
+    span_selection: str = "diverse",
+) -> Optional[str]:
+    """Select an extractive answer span present in `ctx` within `1..=max_answer_words`.
+
+    - `"shortest"`: historical shortest `(len(aw), len(a))` span.
+    - `"diverse"` (`#1138` Batch 9): prefers informative multi-word spans (`2..=max_answer_words`)
+      over 1-word truncations whenever multiple verified spans exist in `ctx`.
+    """
+    mode = str(span_selection or "diverse").strip().lower()
+    if mode not in ("shortest", "diverse"):
+        raise ValueError(f"span_selection must be 'shortest' or 'diverse' (got {span_selection!r})")
+    valid: List[Tuple[int, int, str]] = []
+    for a in ans_list:
+        s = str(a or "").strip()
+        if not s or s not in ctx:
+            continue
+        aw = _norm_word_list(s)
+        if 1 <= len(aw) <= int(max_answer_words):
+            valid.append((len(aw), len(s), s))
+    if not valid:
+        return None
+    if mode == "shortest":
+        valid.sort(key=lambda t: (t[0], t[1], t[2]))
+        return valid[0][2]
+    # Diverse: prefer multi-word (2..=max_answer_words) informative spans over single-word fragments.
+    multi = [t for t in valid if t[0] >= 2]
+    if multi:
+        multi.sort(key=lambda t: (-t[0], -t[1], t[2]))
+        return multi[0][2]
+    valid.sort(key=lambda t: (-t[1], t[2]))
+    return valid[0][2]
+
+
+def _extract_masked_bridge_sentence(bridge_ctx: str, entity: str) -> Optional[str]:
+    """Extract the shortest clean sentence in `bridge_ctx` mentioning `entity`, masking `entity` with `____`."""
+    pat = re.compile(rf"(?<!\w){re.escape(entity)}(?!\w)", re.IGNORECASE)
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", str(bridge_ctx or "").strip()) if s.strip()]
+    hits: List[Tuple[int, str]] = []
+    for s in sents:
+        if 20 <= len(s) <= 240 and pat.search(s):
+            masked = pat.sub("____", s, count=1)
+            if "____" in masked and not pat.search(masked):
+                hits.append((len(masked), masked))
+    if not hits:
+        return None
+    hits.sort(key=lambda t: t[0])
+    return hits[0][1]
+
+
 def build_squad2_prose_qa_and_nearmiss_rows(
     squad_rows: Sequence[Mapping[str, Any]],
     *,
     n_answerable: int = 400,
     n_unanswerable: int = 200,
+    n_bridge2hop: int = 0,
     chunks_per_row: int = 8,
-    max_answer_words: int = 4,
+    max_answer_words: int = 6,
+    span_selection: str = "diverse",
     max_per_title: int = 3,
     seed: int = 20261227,
     eval_q_hashes: Optional[Set[str]] = None,
     eval_p_hashes: Optional[Set[str]] = None,
-) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """Part B: Build multi-chunk `Title:` `squad2_prose_qa` (`1–4w` entity spans) +
-    `squad2_nearmiss_abs` (human-written adversarial unanswerable paragraphs) strictly from
-    `SQuAD v2 train`.
+    license_tier: str = LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA,
+    pos_source_name: str = "squad2_prose_qa",
+    abs_source_name: str = "squad2_nearmiss_abs",
+    bridge_source_name: str = "bridge2hop_prose_qa",
+    id_prefix: str = "squad2",
+    id_cursor_start: int = 860_000,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Part B & Part C: Build multi-chunk `Title:` prose-QA (`1..max_answer_words` spans),
+    adversarial unanswerable near-miss rows, and 2-hop bridge concise prose-QA pairs.
+
+    Enforces `#1143`/`#1148` P0-1 invariants:
+      - Uniform random `[mem:ID]` permutation independent of gold/bridge status (`P(min ID is gold) = 1/k`).
+      - Matched cross-title distractor rules across pos, abs, and 2-hop (`allow_same_title_siblings=False`,
+        unique distractor titles) so repeated `Title:` headers never act as an answerability shortcut.
     """
-    if int(n_answerable) <= 0 and int(n_unanswerable) <= 0:
+    span_mode = str(span_selection or "diverse").strip().lower()
+    if span_mode not in ("shortest", "diverse"):
+        raise ValueError(f"span_selection must be 'shortest' or 'diverse' (got {span_selection!r})")
+    if int(n_answerable) <= 0 and int(n_unanswerable) <= 0 and int(n_bridge2hop) <= 0:
         return [], {
-            "squad2_prose_qa": 0,
-            "squad2_nearmiss_abs": 0,
+            pos_source_name: 0,
+            abs_source_name: 0,
+            bridge_source_name: 0,
             "filtered_eval_q": 0,
             "filtered_eval_p": 0,
         }
     if int(chunks_per_row) < 2:
         raise ValueError(f"chunks_per_row must be >= 2 (got {chunks_per_row!r})")
+    if int(n_bridge2hop) > 0 and int(chunks_per_row) < 3:
+        raise ValueError(f"chunks_per_row must be >= 3 when n_bridge2hop > 0 (got {chunks_per_row!r})")
 
     eq_h = eval_q_hashes or set()
     ep_h = eval_p_hashes or set()
@@ -995,16 +1193,14 @@ def build_squad2_prose_qa_and_nearmiss_rows(
         if is_imp or not ans_list:
             abs_cands.append({"title": title, "p_idx": p_idx, "question": q, "q_toks": _content_tokens(q)})
         else:
-            # Pick shortest clean extractive span present in context within 1..=max_answer_words.
-            short_cands = []
-            for a in ans_list:
-                aw = _norm_word_list(a)
-                if 1 <= len(aw) <= int(max_answer_words) and a in ctx:
-                    short_cands.append((len(aw), len(a), a))
-            if not short_cands:
+            best_ans = _select_squad2_answer_span(
+                ans_list,
+                ctx,
+                max_answer_words=int(max_answer_words),
+                span_selection=span_mode,
+            )
+            if best_ans is None:
                 continue
-            short_cands.sort()
-            best_ans = short_cands[0][2]
             pos_cands.append(
                 {
                     "title": title,
@@ -1012,6 +1208,7 @@ def build_squad2_prose_qa_and_nearmiss_rows(
                     "question": q,
                     "q_toks": _content_tokens(q),
                     "answer": best_ans,
+                    "ans_words": len(_norm_word_list(best_ans)),
                     "ans_norm": normalize_leakage_text(best_ans),
                     "ans_symbols": sorted(set(_SYMBOL_RE.findall(best_ans))),
                 }
@@ -1019,8 +1216,9 @@ def build_squad2_prose_qa_and_nearmiss_rows(
 
     if len(para_pool) < int(chunks_per_row):
         return [], {
-            "squad2_prose_qa": 0,
-            "squad2_nearmiss_abs": 0,
+            pos_source_name: 0,
+            abs_source_name: 0,
+            bridge_source_name: 0,
             "filtered_eval_q": filtered_q,
             "filtered_eval_p": filtered_p,
         }
@@ -1031,19 +1229,30 @@ def build_squad2_prose_qa_and_nearmiss_rows(
         q_toks: Set[str],
         need: int,
         *,
-        allow_same_title_siblings: bool = True,
+        allow_same_title_siblings: bool = False,
         use_inv_idx_overlap: bool = True,
+        max_overlap_distractors: Optional[int] = 2,
+        unique_distractor_titles: bool = True,
+        forbid_p_indices: Optional[Set[int]] = None,
+        forbid_titles: Optional[Set[str]] = None,
         forbid_ans_norm: str = "",
         forbid_ans_syms: Sequence[str] = (),
     ) -> List[int]:
         picked: List[int] = []
-        used: Set[int] = {primary_p_idx}
+        used: Set[int] = {primary_p_idx} | set(forbid_p_indices or ())
+        forbid_t_norm: Set[str] = {normalize_leakage_text(title)} | {
+            normalize_leakage_text(t) for t in (forbid_titles or ()) if t
+        }
+        used_titles_norm: Set[str] = set(forbid_t_norm)
 
-        def _ok(pi: int) -> bool:
+        def _ok(pi: int, *, enforce_unique_title: bool = True) -> bool:
             if pi in used:
                 return False
             t_i, c_txt, _toks, _ph, b_hs = para_pool[pi]
-            if not allow_same_title_siblings and t_i == title:
+            t_norm = normalize_leakage_text(t_i)
+            if not allow_same_title_siblings and t_norm in forbid_t_norm:
+                return False
+            if enforce_unique_title and unique_distractor_titles and t_norm in used_titles_norm:
                 return False
             if b_hs & ep_h:
                 return False
@@ -1051,65 +1260,129 @@ def build_squad2_prose_qa_and_nearmiss_rows(
                 return False
             return True
 
-        # 1. Up to 3 sibling paragraphs from the SAME Wikipedia article (answerable rows only;
-        #    for unanswerable rows, avoid other same-article paragraphs that might answer the question!)
+        def _accept(pi: int) -> None:
+            used.add(pi)
+            used_titles_norm.add(normalize_leakage_text(para_pool[pi][0]))
+            picked.append(pi)
+
+        # 1. Optional same-title siblings (disabled by default per `#1143`/`#1148` P0-1 so
+        #    repeated titles never create a pos-vs-neg answerability shortcut; 495/500 HotpotQA packs have 0 repeats).
         if allow_same_title_siblings:
             sibs = [pi for pi in paras_by_title.get(title, ()) if pi != primary_p_idx]
             rng.shuffle(sibs)
             for pi in sibs:
                 if len(picked) >= min(3, need):
                     break
-                if _ok(pi):
-                    used.add(pi)
-                    picked.append(pi)
+                if _ok(pi, enforce_unique_title=False):
+                    _accept(pi)
 
-        # 2. High-lexical-overlap paragraphs (answerable rows ONLY — disabled on squad2_nearmiss_abs
-        #    so entity-swapped adversarial questions never pull the swapped entity's real article!)
+        # 2. Capped cross-title lexical-overlap distractors (disabled on unanswerable rows so
+        #    entity-swapped adversarial questions never pull the swapped entity's real article;
+        #    capped to `max_overlap_distractors` on positives to match HotpotQA & avoid overlap shortcuts).
         if use_inv_idx_overlap and len(picked) < need:
-            scores: Counter = Counter()
-            for tok in q_toks:
-                for pi in inv_idx.get(tok, ()):
-                    if pi not in used:
-                        scores[pi] += 1
-            for pi, _ in scores.most_common(max(48, need * 8)):
-                if len(picked) >= need:
-                    break
-                if _ok(pi):
-                    used.add(pi)
-                    picked.append(pi)
+            ov_cap = need if max_overlap_distractors is None else min(need, max(0, int(max_overlap_distractors)))
+            if ov_cap > 0:
+                scores: Counter = Counter()
+                for tok in q_toks:
+                    for pi in inv_idx.get(tok, ()):
+                        if pi not in used:
+                            scores[pi] += 1
+                for pi, _ in scores.most_common(max(48, ov_cap * 12)):
+                    if len(picked) >= ov_cap:
+                        break
+                    if _ok(pi, enforce_unique_title=True):
+                        _accept(pi)
 
-        # 3. For unanswerable rows (use_inv_idx_overlap=False), sample random cross-article paragraphs
+        # 3. For unanswerable rows (use_inv_idx_overlap=False), sample random cross-title paragraphs
         #    strictly preferring ZERO question-token overlap (fallback lowest overlap).
         if not use_inv_idx_overlap and len(picked) < need:
             sample_n = min(len(para_pool), max(64, need * 16))
             cands_pool = rng.sample(range(len(para_pool)), sample_n)
             scored_low: List[Tuple[int, int]] = []
             for pi in cands_pool:
-                if _ok(pi):
+                if _ok(pi, enforce_unique_title=True):
                     ov = len(q_toks & para_pool[pi][2])
                     scored_low.append((ov, pi))
             scored_low.sort(key=lambda t: t[0])
             for _ov, pi in scored_low:
                 if len(picked) >= need:
                     break
-                if pi not in used:
-                    used.add(pi)
-                    picked.append(pi)
+                if _ok(pi, enforce_unique_title=True):
+                    _accept(pi)
 
-        # 4. Random non-colliding fallback to reach exact `chunks_per_row`
-        attempts = 0
-        while len(picked) < need and attempts < 80:
-            attempts += 1
-            pi = rng.randrange(len(para_pool))
-            if _ok(pi):
-                used.add(pi)
-                picked.append(pi)
+        # 4. Random cross-title fill to reach exact `chunks_per_row` (unique titles first, relaxing
+        #    only if a tiny synthetic corpus has fewer distinct titles than `chunks_per_row`).
+        for enforce_u in (True, False):
+            attempts = 0
+            while len(picked) < need and attempts < 120:
+                attempts += 1
+                pi = rng.randrange(len(para_pool))
+                if _ok(pi, enforce_unique_title=enforce_u):
+                    _accept(pi)
+            if len(picked) >= need:
+                break
         return picked
 
-    def _diverse_pick(cands: List[Dict[str, Any]], target: int) -> List[Dict[str, Any]]:
+    def _diverse_pick(
+        cands: List[Dict[str, Any]],
+        target: int,
+        *,
+        stratify_ans_len: bool = False,
+    ) -> List[Dict[str, Any]]:
         if target <= 0 or not cands:
             return []
         rng.shuffle(cands)
+        if stratify_ans_len:
+            # Stratify across answer word-length buckets (1w, 2w, 3w, 4+w) while preserving title diversity!
+            by_len: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+            for c in cands:
+                lb = min(4, max(1, int(c.get("ans_words") or 1)))
+                by_len[lb].append(c)
+            len_order = [lb for lb in (2, 3, 4, 1) if lb in by_len]
+            # Within each length bucket, reorder by round-robin across titles.
+            per_lb_ordered: Dict[int, List[Dict[str, Any]]] = {}
+            for lb in len_order:
+                by_t_lb: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+                for c in by_len[lb]:
+                    by_t_lb[c["title"]].append(c)
+                tk_lb = sorted(by_t_lb.keys())
+                rng.shuffle(tk_lb)
+                cur_t = {tk: 0 for tk in tk_lb}
+                rr_lb: List[Dict[str, Any]] = []
+                while len(rr_lb) < len(by_len[lb]):
+                    prog = False
+                    for tk in tk_lb:
+                        if cur_t[tk] < len(by_t_lb[tk]):
+                            rr_lb.append(by_t_lb[tk][cur_t[tk]])
+                            cur_t[tk] += 1
+                            prog = True
+                    if not prog:
+                        break
+                per_lb_ordered[lb] = rr_lb
+            picked_l: List[Dict[str, Any]] = []
+            cur_lb = {lb: 0 for lb in len_order}
+            per_t_l: Counter = Counter()
+            for pass_cap in (int(max_per_title), 10**9):
+                while len(picked_l) < target:
+                    prog = False
+                    for lb in len_order:
+                        if len(picked_l) >= target:
+                            break
+                        lst = per_lb_ordered[lb]
+                        while cur_lb[lb] < len(lst):
+                            cand_c = lst[cur_lb[lb]]
+                            cur_lb[lb] += 1
+                            if per_t_l[cand_c["title"]] < pass_cap:
+                                picked_l.append(cand_c)
+                                per_t_l[cand_c["title"]] += 1
+                                prog = True
+                                break
+                    if not prog:
+                        break
+                if len(picked_l) >= target:
+                    break
+            return picked_l
+
         by_t: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for c in cands:
             by_t[c["title"]].append(c)
@@ -1137,39 +1410,47 @@ def build_squad2_prose_qa_and_nearmiss_rows(
         return picked
 
     out_rows: List[Dict[str, Any]] = []
-    id_cursor = 860_000
+    id_cursor = int(id_cursor_start)
     n_pos_emitted = 0
     n_abs_emitted = 0
+    n_bridge_emitted = 0
     need_dists = int(chunks_per_row) - 1
 
-    for c in _diverse_pick(pos_cands, int(n_answerable)):
+    for c in _diverse_pick(pos_cands, int(n_answerable), stratify_ans_len=(span_mode == "diverse")):
         dists = _select_distractor_para_indices(
             c["p_idx"],
             c["title"],
             c["q_toks"],
             need_dists,
+            allow_same_title_siblings=False,
+            use_inv_idx_overlap=True,
+            max_overlap_distractors=2,
+            unique_distractor_titles=True,
             forbid_ans_norm=c["ans_norm"],
             forbid_ans_syms=c["ans_symbols"],
         )
         if len(dists) < need_dists:
             continue
-        id_cursor += 1
-        gold_id = id_cursor
+        # `#1143`/`#1148` P0-1: Permute all `k` IDs BEFORE assigning gold_id so P(gold == min ID) = 1/k!
+        row_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, 1 + len(dists), rng)
+        gold_id = row_ids[0]
         g_title, g_ctx, _, _, _ = para_pool[c["p_idx"]]
-        blocks: List[Tuple[int, str, str]] = [(gold_id, 'kind="passage" state="active"', f"Title: {g_title}\n{g_ctx}")]
-        for dpi in dists:
-            id_cursor += 1
+        blocks: List[Tuple[int, str, str]] = [
+            (gold_id, 'kind="passage" state="active"', f"Title: {g_title}\n{g_ctx}")
+        ]
+        for dpi, did in zip(dists, row_ids[1:]):
             d_title, d_ctx, _, _, _ = para_pool[dpi]
-            blocks.append((id_cursor, 'kind="passage" state="active"', f"Title: {d_title}\n{d_ctx}"))
+            blocks.append((did, 'kind="passage" state="active"', f"Title: {d_title}\n{d_ctx}"))
         rng.shuffle(blocks)
         out_rows.append(
             {
-                "id": f"squad2_qa_{n_pos_emitted:04d}",
+                "id": f"{id_prefix}_qa_{n_pos_emitted:04d}",
                 "question": c["question"],
                 "doc_txt": _format_mem_result_blocks(blocks),
                 "answer": f"[mem:{gold_id}] {c['answer']}",
-                "source": "squad2_prose_qa",
-                "domain": "squad2_prose_qa",
+                "source": pos_source_name,
+                "domain": pos_source_name,
+                "license_tier": license_tier,
                 "is_abstain": False,
                 "abstain": False,
                 "required_chunk_ids": [str(gold_id)],
@@ -1185,26 +1466,27 @@ def build_squad2_prose_qa_and_nearmiss_rows(
             need_dists,
             allow_same_title_siblings=False,
             use_inv_idx_overlap=False,
+            unique_distractor_titles=True,
         )
         if len(dists) < need_dists:
             continue
-        id_cursor += 1
-        adv_id = id_cursor
+        row_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, 1 + len(dists), rng)
+        adv_id = row_ids[0]
         a_title, a_ctx, _, _, _ = para_pool[c["p_idx"]]
         blocks = [(adv_id, 'kind="passage" state="active"', f"Title: {a_title}\n{a_ctx}")]
-        for dpi in dists:
-            id_cursor += 1
+        for dpi, did in zip(dists, row_ids[1:]):
             d_title, d_ctx, _, _, _ = para_pool[dpi]
-            blocks.append((id_cursor, 'kind="passage" state="active"', f"Title: {d_title}\n{d_ctx}"))
+            blocks.append((did, 'kind="passage" state="active"', f"Title: {d_title}\n{d_ctx}"))
         rng.shuffle(blocks)
         out_rows.append(
             {
-                "id": f"squad2_abs_{n_abs_emitted:04d}",
+                "id": f"{id_prefix}_abs_{n_abs_emitted:04d}",
                 "question": c["question"],
                 "doc_txt": _format_mem_result_blocks(blocks),
                 "answer": CANONICAL_ABSTENTION_TEXT,
-                "source": "squad2_nearmiss_abs",
-                "domain": "squad2_nearmiss_abs",
+                "source": abs_source_name,
+                "domain": abs_source_name,
+                "license_tier": license_tier,
                 "is_abstain": True,
                 "abstain": True,
                 "required_chunk_ids": [],
@@ -1212,9 +1494,1155 @@ def build_squad2_prose_qa_and_nearmiss_rows(
         )
         n_abs_emitted += 1
 
+    # Part C (`#1138` Batch 9): Strictly HotpotQA-free 2-hop bridge concise prose-QA pairs
+    # constructed ONLY from disjoint `SQuAD v2 train` paragraphs!
+    if int(n_bridge2hop) > 0:
+        # Index hop-2 candidates where the article title `E` appears cleanly inside `question`
+        # (and `E` is distinct from the answer span `A`).
+        hop2_by_norm_title: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for c in pos_cands:
+            e_title = str(c["title"] or "").strip()
+            e_norm = normalize_leakage_text(e_title)
+            e_words = _norm_word_list(e_title)
+            if (
+                len(e_title) < 4
+                or not (1 <= len(e_words) <= 5)
+                or e_norm in _STOPWORDS
+                or e_norm == c["ans_norm"]
+            ):
+                continue
+            if re.search(rf"(?<!\w){re.escape(e_title)}(?!\w)", c["question"], flags=re.IGNORECASE):
+                hop2_by_norm_title[e_norm].append(c)
+
+        # Pattern 1 (highest quality): Hop-1 SQuAD v2 question whose ANSWER equals hop-2 title `E`!
+        bridge_pairs_cands: List[Dict[str, Any]] = []
+        seen_bridge_keys: Set[Tuple[int, int, str]] = set()
+        for h1 in pos_cands:
+            e_norm = h1["ans_norm"]
+            if e_norm not in hop2_by_norm_title:
+                continue
+            b_title, b_ctx, _, _, _ = para_pool[h1["p_idx"]]
+            h1_q = str(h1["question"]).strip()
+            if not h1_q:
+                continue
+            ref_phrase = "the person" if h1_q.lower().startswith("who ") else "the entity"
+            for h2 in hop2_by_norm_title[e_norm]:
+                if h2["p_idx"] == h1["p_idx"] or normalize_leakage_text(h2["title"]) == normalize_leakage_text(b_title):
+                    continue
+                if _block_leaks_answer(b_ctx, h2["ans_norm"], h2["ans_symbols"]) or _block_leaks_answer(
+                    b_title, h2["ans_norm"], h2["ans_symbols"]
+                ):
+                    continue
+                e_title = h2["title"]
+                e_pat = re.compile(rf"(?<!\w){re.escape(e_title)}(?!\w)", re.IGNORECASE)
+                # Ensure hop-1 question neither reveals the bridge entity E nor leaks hop-2 answer A!
+                if e_pat.search(h1_q) or _block_leaks_answer(h1_q, h2["ans_norm"], h2["ans_symbols"]):
+                    continue
+                rewritten_h2 = e_pat.sub(ref_phrase, h2["question"], count=1)
+                if rewritten_h2 == h2["question"] or e_pat.search(rewritten_h2):
+                    continue
+                q_2hop = f"Regarding {ref_phrase} referenced by '{h1_q}' — {rewritten_h2}"
+                if hash_leakage_text(q_2hop) in eq_h:
+                    filtered_q += 1
+                    continue
+                bkey = (h1["p_idx"], h2["p_idx"], h2["ans_norm"])
+                if bkey in seen_bridge_keys:
+                    continue
+                seen_bridge_keys.add(bkey)
+                bridge_pairs_cands.append(
+                    {
+                        "title": h2["title"],
+                        "bridge_p_idx": h1["p_idx"],
+                        "ans_p_idx": h2["p_idx"],
+                        "question": q_2hop,
+                        "q_toks": _content_tokens(q_2hop),
+                        "answer": h2["answer"],
+                        "ans_words": h2["ans_words"],
+                        "ans_norm": h2["ans_norm"],
+                        "ans_symbols": h2["ans_symbols"],
+                        "pattern": "qa_answer_bridge",
+                    }
+                )
+                break  # 1 clean hop-2 per hop-1 question to preserve diversity
+
+        # Pattern 2 (fallback sentence-mention bridge when Pattern 1 yields fewer than target)
+        if len(bridge_pairs_cands) < int(n_bridge2hop):
+            h2_norm_titles = list(hop2_by_norm_title.keys())
+            rng.shuffle(h2_norm_titles)
+            for e_norm in h2_norm_titles:
+                if len(bridge_pairs_cands) >= int(n_bridge2hop) * 3:
+                    break
+                h2_list = hop2_by_norm_title[e_norm]
+                e_title = h2_list[0]["title"]
+                e_toks = _content_tokens(e_title)
+                if not e_toks:
+                    continue
+                cand_pi_sets = [set(inv_idx.get(t, ())) for t in e_toks if t in inv_idx]
+                if not cand_pi_sets:
+                    continue
+                cand_pis = sorted(set.intersection(*cand_pi_sets))
+                rng.shuffle(cand_pis)
+                e_pat = re.compile(rf"(?<!\w){re.escape(e_title)}(?!\w)", re.IGNORECASE)
+                for b_pi in cand_pis[:16]:
+                    b_title, b_ctx, _, _, _ = para_pool[b_pi]
+                    if normalize_leakage_text(b_title) == e_norm or e_pat.search(b_title):
+                        continue
+                    clue_sent = _extract_masked_bridge_sentence(b_ctx, e_title)
+                    if clue_sent is None:
+                        continue
+                    for h2 in h2_list:
+                        if h2["p_idx"] == b_pi or normalize_leakage_text(h2["title"]) == normalize_leakage_text(b_title):
+                            continue
+                        if _block_leaks_answer(b_ctx, h2["ans_norm"], h2["ans_symbols"]) or _block_leaks_answer(
+                            b_title, h2["ans_norm"], h2["ans_symbols"]
+                        ):
+                            continue
+                        rewritten_h2 = e_pat.sub("that subject", h2["question"], count=1)
+                        if rewritten_h2 == h2["question"] or e_pat.search(rewritten_h2):
+                            continue
+                        q_2hop = (
+                            f"Using the context for {b_title} (where '{clue_sent}' names the subject) — "
+                            f"{rewritten_h2}"
+                        )
+                        if hash_leakage_text(q_2hop) in eq_h:
+                            filtered_q += 1
+                            continue
+                        bkey = (b_pi, h2["p_idx"], h2["ans_norm"])
+                        if bkey in seen_bridge_keys:
+                            continue
+                        seen_bridge_keys.add(bkey)
+                        bridge_pairs_cands.append(
+                            {
+                                "title": h2["title"],
+                                "bridge_p_idx": b_pi,
+                                "ans_p_idx": h2["p_idx"],
+                                "question": q_2hop,
+                                "q_toks": _content_tokens(q_2hop),
+                                "answer": h2["answer"],
+                                "ans_words": h2["ans_words"],
+                                "ans_norm": h2["ans_norm"],
+                                "ans_symbols": h2["ans_symbols"],
+                                "pattern": "sentence_mention_bridge",
+                            }
+                        )
+                        break
+
+        need_bridge_dists = int(chunks_per_row) - 2
+        for bc in _diverse_pick(
+            bridge_pairs_cands,
+            int(n_bridge2hop),
+            stratify_ans_len=(span_mode == "diverse"),
+        ):
+            b_pi = bc["bridge_p_idx"]
+            a_pi = bc["ans_p_idx"]
+            b_title, b_ctx, _, _, _ = para_pool[b_pi]
+            a_title, a_ctx, _, _, _ = para_pool[a_pi]
+            dists = _select_distractor_para_indices(
+                a_pi,
+                a_title,
+                bc["q_toks"],
+                need_bridge_dists,
+                allow_same_title_siblings=False,
+                use_inv_idx_overlap=True,
+                max_overlap_distractors=2,
+                unique_distractor_titles=True,
+                forbid_p_indices={b_pi, a_pi},
+                forbid_titles={b_title, a_title},
+                forbid_ans_norm=bc["ans_norm"],
+                forbid_ans_syms=bc["ans_symbols"],
+            )
+            if len(dists) < need_bridge_dists:
+                continue
+            # `#1143`/`#1148` P0-1: Permute all `k` IDs BEFORE assigning bridge_id & ans_id!
+            row_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, 2 + len(dists), rng)
+            bridge_id = row_ids[0]
+            ans_id = row_ids[1]
+            blocks = [
+                (bridge_id, 'kind="passage" state="active"', f"Title: {b_title}\n{b_ctx}"),
+                (ans_id, 'kind="passage" state="active"', f"Title: {a_title}\n{a_ctx}"),
+            ]
+            for dpi, did in zip(dists, row_ids[2:]):
+                d_title, d_ctx, _, _, _ = para_pool[dpi]
+                blocks.append((did, 'kind="passage" state="active"', f"Title: {d_title}\n{d_ctx}"))
+            rng.shuffle(blocks)
+            out_rows.append(
+                {
+                    "id": f"{id_prefix}_bridge2hop_qa_{n_bridge_emitted:04d}",
+                    "question": bc["question"],
+                    "doc_txt": _format_mem_result_blocks(blocks),
+                    "answer": f"[mem:{bridge_id}] [mem:{ans_id}] {bc['answer']}",
+                    "source": bridge_source_name,
+                    "domain": bridge_source_name,
+                    "license_tier": license_tier,
+                    "is_abstain": False,
+                    "abstain": False,
+                    "required_chunk_ids": [str(bridge_id), str(ans_id)],
+                    "bridge_doc_ids": [str(bridge_id), str(ans_id)],
+                }
+            )
+            n_bridge_emitted += 1
+
     return out_rows, {
-        "squad2_prose_qa": n_pos_emitted,
-        "squad2_nearmiss_abs": n_abs_emitted,
+        pos_source_name: n_pos_emitted,
+        abs_source_name: n_abs_emitted,
+        bridge_source_name: n_bridge_emitted,
+        "span_selection": span_mode,
+        "license_tier": license_tier,
+        "filtered_eval_q": filtered_q,
+        "filtered_eval_p": filtered_p,
+    }
+
+
+def build_synthetic_commercial_clean_prose_qa_pack(
+    *,
+    n_concise_pos: int = 0,
+    n_bridge2hop_pos: int = 0,
+    n_nearmiss_abs: int = 0,
+    chunks_per_row: int = 8,
+    max_answer_words: int = 6,
+    seed: int = 20261227,
+    eval_q_hashes: Optional[Set[str]] = None,
+    eval_p_hashes: Optional[Set[str]] = None,
+    id_cursor_start: int = 960_000,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Batch 9 (`#1148`/`#1151` P0-2): 100% first-party commercial-clean programmatic `Title:`
+    1-hop concise prose-QA (`commercial_concise_prose_qa`), 2-hop bridge concise prose-QA
+    (`commercial_bridge2hop_prose_qa`), and matched near-miss abstention (`commercial_nearmiss_abs`)
+    generator (ZERO `squad_v2` / ZERO `CC-BY-SA-4.0`, ZERO `HotpotQA`).
+
+    Enforces ALL `#1143`/`#1148`/`#1151` invariants:
+      - Varied multi-sentence `Title:` prose templates across diverse domains.
+      - Diverse `1–5w` answer spans stratified across names, dates, places, organizations, works, and quantities.
+      - Uniform random `[mem:ID]` permutation independent of gold/bridge status (`P(min ID is gold) = 1/k` / `2/k`).
+      - Strictly matched cross-title distractor signature across pos, 2-hop, and abs (`0` repeated titles,
+        same-domain hard distractors + cross-domain fill, verified zero answer leakage).
+      - `bridge_doc_ids` + `required_chunk_ids` set on every 2-hop row to unlock Stage-1 Lever #4.
+    """
+    n_pos = max(0, int(n_concise_pos))
+    n_2h = max(0, int(n_bridge2hop_pos))
+    n_abs = max(0, int(n_nearmiss_abs))
+    if n_pos <= 0 and n_2h <= 0 and n_abs <= 0:
+        return [], {
+            "synthetic_commercial_concise_prose_qa": 0,
+            "synthetic_commercial_bridge2hop_prose_qa": 0,
+            "synthetic_commercial_nearmiss_abs": 0,
+            "filtered_eval_q": 0,
+            "filtered_eval_p": 0,
+        }
+    k = int(chunks_per_row)
+    if k < 2 or (n_2h > 0 and k < 3):
+        raise ValueError(f"chunks_per_row={k} too small for commercial-clean prose pack (need >=2, >=3 for 2-hop)")
+
+    eq_h = eval_q_hashes or set()
+    ep_h = eval_p_hashes or set()
+    rng = random.Random(int(seed) + 4099)
+
+    first_names = (
+        "Henrik", "Maren", "Tarek", "Soraia", "Kazuo", "Anika", "Dario", "Freja",
+        "Yusuf", "Nadia", "Bram", "Elina", "Mateo", "Leila", "Soren", "Camila",
+        "Rohan", "Ingrid", "Tomas", "Zara", "Kenji", "Paloma", "Oskar", "Farah",
+        "Lukas", "Amina", "Rafael", "Signe", "Viktor", "Meera", "Jonas", "Salma",
+        "Elias", "Klara", "Nils", "Hana", "Milo", "Astrid", "Idris", "Celine",
+        "Gideon", "Linnea", "Tariq", "Sylvie", "Callum", "Rina",
+    )
+    last_names = (
+        "Lindholm", "Solberg", "Mansouri", "Mendes", "Fujimoto", "Lindstrom", "Castellano", "Halvorsen",
+        "Demirci", "Kowalski", "Vermeer", "Saarinen", "Ortega", "Haddad", "Nystrom", "Delgado",
+        "Kulkarni", "Bergstrom", "Novak", "Alvarez", "Takahashi", "Varela", "Holm", "Barakat",
+        "Richter", "Okafor", "Santoro", "Ekman", "Petrov", "Desai", "Bauer", "Nassar",
+        "Keller", "Strand", "Varga", "Morita", "Sorensen", "Valenti", "Hargreaves", "Kaminski",
+        "Bennani", "Larson", "Ferreira", "Olsen", "Moreau", "Nakamura",
+    )
+    city_roots = (
+        "Halden", "Vestervik", "Valdora", "Kestrel", "Osterlund", "Calderis", "Bramwell", "Nordhaven",
+        "Miravel", "Cairnford", "Alverston", "Tarnholm", "Solvik", "Dravik", "Lindenau", "Marisburg",
+        "Fiorano", "Korsholm", "Rivenport", "Belmont", "Sandvik", "Thornbury", "Orvieto", "Ashford",
+        "Glenmoor", "Valken", "Harborview", "Cedarton", "Waverly", "Alderbrook", "Montero", "Brinley",
+    )
+    city_suffixes = ("", " Harbor", " Reach", " Vale", " Crossing", " Landing")
+    region_names = (
+        "Northern Tyrol", "Eastern Peloponnese", "Upper Moravia", "Lower Carinthia", "Western Jutland",
+        "Southern Cumbria", "Central Aragon", "Coastal Galicia", "Inner Piedmont", "Highland Cantabria",
+        "Old Franconia", "Maritime Friesland", "Eastern Styria", "Westphalian Basin", "Alpine Tessin",
+        "Upper Pomerania", "Southern Dalmatia", "Central Navarre", "Western Bohemia", "Coastal Istria",
+        "Northern Umbria", "Lower Saxony", "Inner Alentejo", "Highland Auvergne",
+    )
+    river_names = (
+        "Kestrel River", "Tarnwater River", "Solvik River", "Calder River", "Alder River",
+        "Bramwell River", "Marenza River", "Oster River", "Valdora River", "Norder River",
+        "Linden River", "Corvo River", "Vester River", "Drava Creek", "Riven River", "Fior River",
+    )
+    org_adjs = (
+        "Meridian", "Boreal", "Cairnfield", "Helios", "Pelagic", "Solstice", "Nordic", "Cascadia",
+        "Vesper", "Tidal", "Alpine", "Aurelia", "Equinox", "Veridian", "Canton", "Maritime",
+        "Strata", "Lumen", "Hesperia", "Polaris", "Arcadian", "Sylvan", "Sovereign", "Corinthian",
+    )
+    org_nouns = (
+        "Cartographic Institute", "Acoustic Society", "Maritime Archive", "Botanical Foundation",
+        "Geodetic Council", "Astronomical Bureau", "Hydrographic Trust", "Seismic Observatory",
+        "Metallurgical Guild", "Climatology Center", "Optical Consortium", "Mineralogical Survey",
+        "Oceanographic Institute", "Archival Commission", "Forestry Directorate", "Glaciology Laboratory",
+    )
+    landmark_adjs = (
+        "Lantern", "Sable", "Amber", "Granite", "Cedar", "Basalt", "Cobalt", "Ochre",
+        "Quartz", "Silver", "Redwood", "Limestone", "Copper", "Velvet", "Harbor", "Beacon",
+        "Windward", "Juniper", "Terrace", "Citadel", "Summit", "Gable", "Spire", "Cloister",
+    )
+    landmark_nouns = (
+        "Observatory", "Viaduct", "Pavilion", "Conservatory", "Aqueduct", "Rotunda", "Lighthouse",
+        "Athenaeum", "Breakwater", "Bell Tower", "Granary", "Planetarium", "Archway", "Exchange",
+        "Maritime Hall", "Clockhouse",
+    )
+    work_prefixes = (
+        "Atlas of", "Chronicles of", "Elements of", "Treatise on", "Survey of", "Compendium of",
+        "Notes on", "Annals of", "Harmonics of", "Manual of", "Field Guide to", "Memoirs of",
+    )
+    work_topics = (
+        "Tidal Harmonics", "Coastal Currents", "Alpine Glaciers", "Northern Orchards", "Barometric Winds",
+        "Estuary Cartography", "Seismic Waves", "Solar Eclipses", "Timber Joinery", "Fossil Strata",
+        "Magnetic Declination", "Acoustic Resonance", "Botanical Taxonomy", "Celestial Navigation",
+        "Volcanic Basalts", "River Hydrology", "Deep Reefs", "Boreal Mosses", "Granite Masonry",
+        "Lunar Tides", "Polar Auroras", "Thermal Springs", "Crystalline Quartz", "Atmospheric Optics",
+    )
+    months = (
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    )
+    languages = (
+        "Catalan", "Estonian", "Slovene", "Basque", "Icelandic", "Croatian",
+        "Lithuanian", "Galician", "Welsh", "Maltese", "Breton", "Faroese",
+    )
+    materials = (
+        "dressed basalt", "blue limestone", "seasoned larch", "weathered sandstone",
+        "forged bronze", "local granite", "quarried slate", "kiln brick",
+    )
+    instruments = (
+        "brass transit theodolite", "mercury barograph", "pendulum seismograph", "split-beam photometer",
+        "harmonic tide gauge", "quartz chronometer", "prismatic astrolabe", "torsion magnetometer",
+    )
+    awards = (
+        "Gold Compass Medal", "Silver Meridian Prize", "Laurel Cartography Award", "Boreal Science Prize",
+        "Pelagic Research Medal", "Alpine Survey Award", "Solstice Engineering Prize", "Harbor Civic Medal",
+    )
+
+    # Pre-expand & uniformly shuffle ALL entity pools up front (`#1163` P1) so `bg_pool`,
+    # `1-hop pos`, `2-hop pos`, and `abs` draw from the EXACT SAME prefix distribution with
+    # zero sequential cycle-prefix leakage across splits!
+    city_prefixes = ("", "New ", "Port ", "Old ", "Upper ", "Lower ", "North ")
+    org_prefixes = ("", "Central ", "Royal ", "Coastal ", "Northern ", "Southern ")
+    landmark_prefixes = ("", "Old ", "North ", "South ", "Upper ", "Lower ")
+    work_prefixes_ext = ("", "Revised ", "New ", "Concise ", "General ", "Modern ")
+
+    all_people = [f"{fn} {ln}" for fn in first_names for ln in last_names]
+    rng.shuffle(all_people)
+    all_cities = [
+        f"{cp}{cr}{cs}".strip()
+        for cp in city_prefixes
+        for cr in city_roots
+        for cs in city_suffixes
+    ]
+    rng.shuffle(all_cities)
+    all_orgs = [f"{op}{oa} {on}" for op in org_prefixes for oa in org_adjs for on in org_nouns]
+    rng.shuffle(all_orgs)
+    all_landmarks = [
+        f"{lp}{la} {ln}" for lp in landmark_prefixes for la in landmark_adjs for ln in landmark_nouns
+    ]
+    rng.shuffle(all_landmarks)
+    all_works = [
+        f"{wp_e}{wp} {wt}" for wp_e in work_prefixes_ext for wp in work_prefixes for wt in work_topics
+    ]
+    rng.shuffle(all_works)
+
+    p_cur = 0
+    c_cur = 0
+    o_cur = 0
+    l_cur = 0
+    w_cur = 0
+
+    def _next_person() -> str:
+        nonlocal p_cur
+        val = all_people[p_cur % len(all_people)]
+        p_cur += 1
+        return val
+
+    def _next_city() -> str:
+        nonlocal c_cur
+        val = all_cities[c_cur % len(all_cities)]
+        c_cur += 1
+        return val
+
+    def _next_org() -> str:
+        nonlocal o_cur
+        val = all_orgs[o_cur % len(all_orgs)]
+        o_cur += 1
+        return val
+
+    def _next_landmark() -> str:
+        nonlocal l_cur
+        val = all_landmarks[l_cur % len(all_landmarks)]
+        l_cur += 1
+        return val
+
+    def _next_work() -> str:
+        nonlocal w_cur
+        val = all_works[w_cur % len(all_works)]
+        w_cur += 1
+        return val
+
+    # Generate a rich background corpus of commercial-clean `Title:` articles for realistic cross-title distractors!
+    # Entry: (domain_tag, title, body, toks, body_hs)
+    bg_pool: List[Tuple[str, str, str, Set[str], Set[str]]] = []
+    used_bg_titles: Set[str] = set()
+
+    def _add_bg(domain_tag: str, title: str, ctx: str) -> None:
+        t_norm = normalize_leakage_text(title)
+        if t_norm in used_bg_titles:
+            return
+        full_body = f"Title: {title}\n{ctx}"
+        b_hs = _body_passage_hashes(full_body)
+        if b_hs & ep_h:
+            return
+        used_bg_titles.add(t_norm)
+        bg_pool.append((domain_tag, title, full_body, _content_tokens(full_body), b_hs))
+
+    bg_target = max(48, min(180, (n_pos + n_2h + n_abs) // 2 + 40))
+    for i in range(bg_target):
+        dom = ("architecture", "biography", "organization", "publication", "expedition", "geography")[i % 6]
+        yr = 1825 + ((i * 7 + rng.randrange(11)) % 185)
+        mon = months[(i * 5 + rng.randrange(12)) % 12]
+        day = 1 + ((i * 3 + rng.randrange(27)) % 28)
+        person = _next_person()
+        city = _next_city()
+        reg = region_names[i % len(region_names)]
+        org = _next_org()
+        mat = materials[i % len(materials)]
+        inst = instruments[i % len(instruments)]
+        if dom == "architecture":
+            title = _next_landmark()
+            ht = 24 + ((i * 13) % 95)
+            ctx = (
+                f"{title} is a civic landmark in {city}, {reg}, completed in {yr} from {mat}. "
+                f"Chief engineer {person} oversaw construction of the {ht}-meter central span for {org}. "
+                f"Its archive wing opened to regional scholars on {day} {mon} {yr + 6}."
+            )
+        elif dom == "biography":
+            title = person
+            work = _next_work()
+            lang = languages[i % len(languages)]
+            ctx = (
+                f"{title} (born {day} {mon} {yr} in {city}) was a surveyor and essayist working in {reg}. "
+                f"Writing primarily in {lang}, {title} published {work} while affiliated with {org}. "
+                f"Later notebooks describe field calibration using a {inst}."
+            )
+        elif dom == "organization":
+            title = org
+            award = awards[i % len(awards)]
+            vols = 180 + ((i * 37) % 720)
+            ctx = (
+                f"{title} was founded in {mon} {yr} with headquarters in {city} to coordinate field surveys across {reg}. "
+                f"Director {person} expanded its reference collection to {vols} volumes and established the annual {award}."
+            )
+        elif dom == "publication":
+            title = _next_work()
+            ch = 8 + ((i * 5) % 24)
+            ctx = (
+                f"{title} is a {ch}-chapter monograph authored by {person} and first issued in {yr} by {org}. "
+                f"Compiled from coastal stations near {city}, the treatise catalogues instruments including the {inst}."
+            )
+        elif dom == "expedition":
+            title = f"{org_adjs[i % len(org_adjs)]} {river_names[i % len(river_names)].split()[0]} Survey {yr}"
+            km = 35 + ((i * 19) % 240)
+            ctx = (
+                f"The {title} departed from {city} in {mon} {yr} under expedition leader {person} with backing from {org}. "
+                f"Over {km} kilometers of ridge transects in {reg}, the party tested a portable {inst}."
+            )
+        else:
+            title = f"{city} Basin"
+            riv = river_names[i % len(river_names)]
+            elev = 310 + ((i * 43) % 1400)
+            ctx = (
+                f"The {title} lies in {reg} at a mean elevation of {elev} meters along the {riv}. "
+                f"Municipal charters recorded in {yr} note trade links maintained by {org} and mapmaker {person}."
+            )
+        _add_bg(dom, title, ctx)
+
+    if len(bg_pool) < k:
+        return [], {
+            "synthetic_commercial_concise_prose_qa": 0,
+            "synthetic_commercial_bridge2hop_prose_qa": 0,
+            "synthetic_commercial_nearmiss_abs": 0,
+            "filtered_eval_q": 0,
+            "filtered_eval_p": 0,
+        }
+
+    def _pick_matched_bg_distractors(
+        domain_tag: str,
+        forbid_titles_norm: Set[str],
+        need: int,
+        *,
+        forbid_ans_norm: str = "",
+        forbid_ans_syms: Sequence[str] = (),
+        same_domain_cap: int = 2,
+    ) -> List[str]:
+        """Pick `need` cross-title distractors (up to `same_domain_cap` same-domain hard distractors
+        + cross-domain fill) with identical structure across pos, 2-hop, and abs!
+        """
+        picked: List[str] = []
+        used_t = set(forbid_titles_norm)
+        same_dom_cands = [item for item in bg_pool if item[0] == domain_tag]
+        other_dom_cands = [item for item in bg_pool if item[0] != domain_tag]
+        rng.shuffle(same_dom_cands)
+        rng.shuffle(other_dom_cands)
+
+        def _try_add(item: Tuple[str, str, str, Set[str], Set[str]]) -> bool:
+            _d, t, full_body, _toks, _bhs = item
+            tn = normalize_leakage_text(t)
+            if tn in used_t:
+                return False
+            if forbid_ans_norm and _block_leaks_answer(full_body, forbid_ans_norm, forbid_ans_syms):
+                return False
+            used_t.add(tn)
+            picked.append(full_body)
+            return True
+
+        for item in same_dom_cands:
+            if len(picked) >= min(same_domain_cap, need):
+                break
+            _try_add(item)
+        for item in other_dom_cands:
+            if len(picked) >= need:
+                break
+            _try_add(item)
+        for item in same_dom_cands:
+            if len(picked) >= need:
+                break
+            _try_add(item)
+        return picked
+
+    out_rows: List[Dict[str, Any]] = []
+    id_cursor = int(id_cursor_start)
+    filtered_q = 0
+    filtered_p = 0
+    emitted_pos = 0
+    emitted_2h = 0
+    emitted_abs = 0
+    used_questions: Set[str] = set()
+
+    # 1. Commercial-clean 1-hop concise prose-QA (`commercial_concise_prose_qa`)
+    # Stratified across 6 answer categories (person, date, place, organization, work, quantity) & 1..5w spans!
+    for idx in range(n_pos * 2):
+        if emitted_pos >= n_pos:
+            break
+        cat = idx % 6
+        yr = 1830 + ((idx * 11 + rng.randrange(17)) % 180)
+        mon = months[(idx * 7 + rng.randrange(12)) % 12]
+        day = 2 + ((idx * 5 + rng.randrange(25)) % 26)
+        person = _next_person()
+        city = _next_city()
+        reg = region_names[(idx + 3) % len(region_names)]
+        org = _next_org()
+        landmark = _next_landmark()
+        work = _next_work()
+        mat = materials[idx % len(materials)]
+        inst = instruments[idx % len(instruments)]
+        lang = languages[idx % len(languages)]
+
+        if cat == 0:  # Person name (2w)
+            dom = "architecture"
+            title = landmark
+            ctx = (
+                f"{title} stands along the northern terrace of {city} in {reg}, constructed in {yr} from {mat}. "
+                f"The principal architect responsible for its vaulted hall was {person}, commissioned by {org}. "
+                f"Annual acoustic inspections continue to rely on a {inst}."
+            )
+            q = f"Who was the principal architect of {title}?"
+            ans = person
+        elif cat == 1:  # Date / Year (1w or 3w alternating)
+            dom = "organization"
+            title = org
+            date_str = f"{day} {mon} {yr}" if (idx // 6) % 2 == 0 else str(yr)
+            ctx = (
+                f"{title} is an independent survey body headquartered in {city}, {reg}. "
+                f"Chartered on {date_str} under founding chair {person}, it curates field reports including {work}."
+            )
+            q = f"When was {title} chartered?"
+            ans = date_str
+        elif cat == 2:  # Place / City or Region (1-3w)
+            dom = "biography"
+            title = person
+            place_ans = city if (idx // 6) % 2 == 0 else reg
+            ctx = (
+                f"{title} was a {lang}-language chronicler and surveyor born in {city} within {reg} in {yr}. "
+                f"Before joining {org}, {title} drafted {work} and calibrated coastal stations with a {inst}."
+            )
+            q = (
+                f"In which city was {title} born?"
+                if place_ans == city
+                else f"In which region was {title} born?"
+            )
+            ans = place_ans
+        elif cat == 3:  # Organization (3w)
+            dom = "expedition"
+            title = f"{landmark} Survey"
+            ctx = (
+                f"The {title} mapped alpine ridges outside {city} between {mon} {yr} and {mon} {yr + 1}. "
+                f"Led by field director {person}, the project was funded by {org} and documented in {work}."
+            )
+            q = f"Which organization funded the {title}?"
+            ans = org
+        elif cat == 4:  # Work / Publication (3-4w)
+            dom = "publication"
+            title = person
+            ctx = (
+                f"{title} served as senior curator at {landmark} in {city} from {yr} to {yr + 14}. "
+                f"During that tenure, {title} wrote the landmark study {work} for {org} in {lang}."
+            )
+            q = f"What landmark study did {title} write while curator at {landmark}?"
+            ans = work
+        else:  # Measurement / Quantity (2w)
+            dom = "geography"
+            title = landmark
+            qty = f"{48 + ((idx * 17) % 340)} meters" if (idx // 6) % 2 == 0 else f"{12 + ((idx * 5) % 44)} arches"
+            ctx = (
+                f"{title} crosses the upper gorge near {city} in {reg}, built of {mat} in {yr}. "
+                f"Engineered by {person} for {org}, the structure measures {qty} across its main gallery."
+            )
+            q = (
+                f"How wide is the main gallery of {title}?"
+                if "meters" in qty
+                else f"How many arches span the main gallery of {title}?"
+            )
+            ans = qty
+
+        if not (1 <= len(_norm_word_list(ans)) <= int(max_answer_words)):
+            continue
+        qh = hash_leakage_text(q)
+        if qh in eq_h or qh in used_questions:
+            filtered_q += 1
+            continue
+        gold_body = f"Title: {title}\n{ctx}"
+        if _body_passage_hashes(gold_body) & ep_h:
+            filtered_p += 1
+            continue
+        ans_norm = normalize_leakage_text(ans)
+        ans_syms = sorted(set(_SYMBOL_RE.findall(ans)))
+        dists = _pick_matched_bg_distractors(
+            dom,
+            {normalize_leakage_text(title)},
+            k - 1,
+            forbid_ans_norm=ans_norm,
+            forbid_ans_syms=ans_syms,
+            same_domain_cap=2,
+        )
+        if len(dists) < k - 1:
+            continue
+        row_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, k, rng)
+        gold_id = row_ids[0]
+        blocks: List[Tuple[int, str, str]] = [(gold_id, 'kind="passage" state="active"', gold_body)] + [
+            (did, 'kind="passage" state="active"', d_body) for d_body, did in zip(dists, row_ids[1:])
+        ]
+        rng.shuffle(blocks)
+        used_questions.add(qh)
+        out_rows.append(
+            {
+                "id": f"comm_synth_qa_{emitted_pos:04d}",
+                "question": q,
+                "doc_txt": _format_mem_result_blocks(blocks),
+                "answer": f"[mem:{gold_id}] {ans}",
+                "source": "commercial_concise_prose_qa",
+                "domain": "commercial_concise_prose_qa",
+                "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+                "is_abstain": False,
+                "abstain": False,
+                "required_chunk_ids": [str(gold_id)],
+            }
+        )
+        emitted_pos += 1
+
+    # 2. Commercial-clean 2-hop bridge concise prose-QA (`commercial_bridge2hop_prose_qa`)
+    # Natural multi-hop questions across 6 bridge archetypes; sets `bridge_doc_ids` -> unlocks Lever #4!
+    for idx in range(n_2h * 2):
+        if emitted_2h >= n_2h:
+            break
+        arch = idx % 6
+        yr1 = 1840 + ((idx * 9 + rng.randrange(13)) % 150)
+        yr2 = 1810 + ((idx * 13 + rng.randrange(19)) % 160)
+        mon = months[(idx * 5 + rng.randrange(12)) % 12]
+        person = _next_person()
+        city_a = _next_city()
+        city_b = _next_city()
+        while normalize_leakage_text(city_b) == normalize_leakage_text(city_a):
+            city_b = _next_city()
+        reg = region_names[(idx + 7) % len(region_names)]
+        org = _next_org()
+        landmark = _next_landmark()
+        work = _next_work()
+        riv = river_names[idx % len(river_names)]
+        lang = languages[idx % len(languages)]
+        award = awards[idx % len(awards)]
+        mat = materials[idx % len(materials)]
+
+        if arch == 0:  # Landmark -> Architect (Bridge) -> Birthplace City (Answer)
+            dom = "architecture"
+            b_title, a_title = landmark, person
+            b_ctx = (
+                f"{b_title} is a {mat} structure erected in {yr1} along the harbor ridge of {city_a}. "
+                f"Historical blueprints credit {person} as its chief architect under municipal charter."
+            )
+            a_ctx = (
+                f"{a_title} (born in {city_b} in {yr2}) trained as a structural engineer in {reg}. "
+                f"After completing civic commissions across the coast, {a_title} received the {award}."
+            )
+            q = f"In which city was the chief architect of {b_title} born?"
+            ans = city_b
+        elif arch == 1:  # Publication -> Sponsor Org (Bridge) -> Founding Year/Date (Answer)
+            dom = "organization"
+            b_title, a_title = work, org
+            ans_date = f"{mon} {yr2}" if (idx // 6) % 2 == 0 else str(yr2)
+            b_ctx = (
+                f"{b_title} is an illustrated technical survey compiled by {person} in {yr1}. "
+                f"Publication and field printing were underwritten by {org}."
+            )
+            a_ctx = (
+                f"{a_title} operates regional archives in {city_b}, {reg}. "
+                f"The institution was formally established in {ans_date} to preserve coastal records."
+            )
+            q = f"When was the organization that underwrote {b_title} formally established?"
+            ans = ans_date
+        elif arch == 2:  # Survey/Expedition -> Leader (Bridge) -> Native Language (Answer)
+            dom = "biography"
+            b_title, a_title = f"{landmark} Expedition", person
+            b_ctx = (
+                f"The {b_title} departed from {city_a} in {yr1} to measure alpine snowpack across {reg}. "
+                f"Field measurements were directed by senior surveyor {person}."
+            )
+            a_ctx = (
+                f"{a_title} grew up in {city_b} and wrote all original field journals in {lang}. "
+                f"Later in life {a_title} chaired advisory panels for {org}."
+            )
+            q = f"In what language did the senior surveyor who directed the {b_title} write original field journals?"
+            ans = lang
+        elif arch == 3:  # Organization -> Founder (Bridge) -> Major Work (Answer)
+            dom = "publication"
+            b_title, a_title = org, person
+            b_ctx = (
+                f"{b_title} maintains tidal observation posts near {city_a} since {yr1}. "
+                f"The society was originally founded by coastal hydrographer {person}."
+            )
+            a_ctx = (
+                f"{a_title} spent three decades cataloguing harbors in {reg} and authored {work} in {yr2}. "
+                f"Colleagues later honored {a_title} with the {award}."
+            )
+            q = f"What work was authored by the founder of {b_title}?"
+            ans = work
+        elif arch == 4:  # Landmark -> Operating Org (Bridge) -> Headquarters City (Answer)
+            dom = "organization"
+            b_title, a_title = landmark, org
+            b_ctx = (
+                f"{b_title} occupies a limestone bluff overlooking {reg} and opened in {yr1}. "
+                f"Day-to-day instrumentation and staffing are managed by {org}."
+            )
+            a_ctx = (
+                f"{a_title} maintains its central headquarters in {city_b} along the {riv}. "
+                f"Its board convenes each {mon} to review regional field budgets."
+            )
+            q = f"In which city does the organization managing {b_title} maintain its central headquarters?"
+            ans = city_b
+        else:  # Publication -> Author (Bridge) -> Award (Answer)
+            dom = "biography"
+            b_title, a_title = work, person
+            b_ctx = (
+                f"{b_title} was issued in {city_a} in {yr1} as a reference manual for alpine surveyors. "
+                f"Its sole author was cartographer {person}."
+            )
+            a_ctx = (
+                f"{a_title} taught geodesy in {reg} and led archive reforms for {org}. "
+                f"In {yr2}, {a_title} was awarded the {award} for lifetime contributions."
+            )
+            q = f"Which award was presented to the author of {b_title}?"
+            ans = award
+
+        if not (1 <= len(_norm_word_list(ans)) <= int(max_answer_words)):
+            continue
+        ans_norm = normalize_leakage_text(ans)
+        ans_syms = sorted(set(_SYMBOL_RE.findall(ans)))
+        # Strictly verify: bridge chunk NEVER leaks final answer, and question NEVER reveals bridge entity or answer!
+        if _block_leaks_answer(b_ctx, ans_norm, ans_syms) or _block_leaks_answer(q, ans_norm, ans_syms):
+            continue
+        if re.search(rf"(?<!\w){re.escape(a_title)}(?!\w)", q, flags=re.IGNORECASE):
+            continue
+        qh = hash_leakage_text(q)
+        if qh in eq_h or qh in used_questions:
+            filtered_q += 1
+            continue
+        b_body = f"Title: {b_title}\n{b_ctx}"
+        a_body = f"Title: {a_title}\n{a_ctx}"
+        if (_body_passage_hashes(b_body) | _body_passage_hashes(a_body)) & ep_h:
+            filtered_p += 1
+            continue
+        dists = _pick_matched_bg_distractors(
+            dom,
+            {normalize_leakage_text(b_title), normalize_leakage_text(a_title)},
+            k - 2,
+            forbid_ans_norm=ans_norm,
+            forbid_ans_syms=ans_syms,
+            same_domain_cap=2,
+        )
+        if len(dists) < k - 2:
+            continue
+        row_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, k, rng)
+        bridge_id, ans_id = row_ids[0], row_ids[1]
+        blocks = [
+            (bridge_id, 'kind="passage" state="active"', b_body),
+            (ans_id, 'kind="passage" state="active"', a_body),
+        ] + [(did, 'kind="passage" state="active"', d_body) for d_body, did in zip(dists, row_ids[2:])]
+        rng.shuffle(blocks)
+        used_questions.add(qh)
+        out_rows.append(
+            {
+                "id": f"comm_synth_bridge2hop_{emitted_2h:04d}",
+                "question": q,
+                "doc_txt": _format_mem_result_blocks(blocks),
+                "answer": f"[mem:{bridge_id}] [mem:{ans_id}] {ans}",
+                "source": "commercial_bridge2hop_prose_qa",
+                "domain": "commercial_bridge2hop_prose_qa",
+                "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+                "is_abstain": False,
+                "abstain": False,
+                "required_chunk_ids": [str(bridge_id), str(ans_id)],
+                "bridge_doc_ids": [str(bridge_id), str(ans_id)],
+            }
+        )
+        emitted_2h += 1
+
+    # 3. Matched Commercial-Clean Near-Miss Abstention Packs (`commercial_nearmiss_abs`)
+    # Reuses the EXACT SAME 12 question templates as `commercial_concise_prose_qa` (6 1-hop) and
+    # `commercial_bridge2hop_prose_qa` (6 broken-bridge 2-hop) with the target fact / hop-2 chunk
+    # omitted (and queried/bridge entities excluded from distractors) so a question-only classifier
+    # has ZERO abstention shortcut (`#1157` P1-1)!
+    for idx in range(n_abs * 2):
+        if emitted_abs >= n_abs:
+            break
+        mode = idx % 12
+        yr = 1845 + ((idx * 13 + rng.randrange(15)) % 150)
+        mon = months[(idx * 3 + rng.randrange(12)) % 12]
+        person = _next_person()
+        city = _next_city()
+        reg = region_names[(idx + 5) % len(region_names)]
+        org = _next_org()
+        landmark = _next_landmark()
+        work = _next_work()
+        mat = materials[idx % len(materials)]
+        inst = instruments[idx % len(instruments)]
+        lang = languages[idx % len(languages)]
+
+        forbid_extra_titles: Set[str] = set()
+        forbid_leak_entity = ""
+
+        if mode == 0:  # Exact 1-hop cat 0 template, architect omitted!
+            dom = "architecture"
+            title = landmark
+            ctx = (
+                f"{title} stands along the northern terrace of {city} in {reg}, constructed in {yr} from {mat}. "
+                f"Its vaulted hall was commissioned by {org}, and annual acoustic inspections rely on a {inst}."
+            )
+            q = f"Who was the principal architect of {title}?"
+            forbid_leak_entity = title
+        elif mode == 1:  # Exact 1-hop cat 1 template, charter date omitted!
+            dom = "organization"
+            title = org
+            ctx = (
+                f"{title} is an independent survey body headquartered in {city}, {reg}. "
+                f"Operating under founding chair {person}, it curates coastal field reports including {work}."
+            )
+            q = f"When was {title} chartered?"
+            forbid_leak_entity = title
+        elif mode == 2:  # Exact 1-hop cat 2 template, birthplace omitted!
+            dom = "biography"
+            title = person
+            ctx = (
+                f"{title} was a {lang}-language chronicler and surveyor affiliated with {org}. "
+                f"Throughout a long career, {title} drafted {work} and calibrated coastal stations with a {inst}."
+            )
+            q = (
+                f"In which city was {title} born?"
+                if (idx // 12) % 2 == 0
+                else f"In which region was {title} born?"
+            )
+            forbid_leak_entity = title
+        elif mode == 3:  # Exact 1-hop cat 3 template, funding org omitted!
+            dom = "expedition"
+            title = f"{landmark} Survey"
+            ctx = (
+                f"The {title} mapped alpine ridges outside {city} between {mon} {yr} and {mon} {yr + 1}. "
+                f"Led by field director {person}, its terrain measurements were documented in {work}."
+            )
+            q = f"Which organization funded the {title}?"
+            forbid_leak_entity = title
+        elif mode == 4:  # Exact 1-hop cat 4 template, landmark study title omitted!
+            dom = "publication"
+            title = person
+            ctx = (
+                f"{title} served as senior curator at {landmark} in {city} from {yr} to {yr + 14}. "
+                f"During that tenure, {title} coordinated regional specimen exchanges for {org} in {lang}."
+            )
+            q = f"What landmark study did {title} write while curator at {landmark}?"
+            forbid_leak_entity = title
+        elif mode == 5:  # Exact 1-hop cat 5 template, gallery width/arch count omitted!
+            dom = "geography"
+            title = landmark
+            ctx = (
+                f"{title} crosses the upper gorge near {city} in {reg}, built of {mat} in {yr}. "
+                f"Engineered by {person} for {org}, the structure carries pedestrian traffic above the valley floor."
+            )
+            q = (
+                f"How wide is the main gallery of {title}?"
+                if (idx // 12) % 2 == 0
+                else f"How many arches span the main gallery of {title}?"
+            )
+            forbid_leak_entity = title
+        elif mode == 6:  # Exact 2-hop arch 0 broken-bridge (hop-1 names chief architect; hop-2 bio omitted!)
+            dom = "architecture"
+            title = landmark
+            ctx = (
+                f"{title} is a {mat} structure erected in {yr} along the harbor ridge of {city}. "
+                f"Historical blueprints credit {person} as its chief architect under municipal charter."
+            )
+            q = f"In which city was the chief architect of {title} born?"
+            forbid_extra_titles.add(normalize_leakage_text(person))
+            forbid_leak_entity = person
+        elif mode == 7:  # Exact 2-hop arch 1 broken-bridge (hop-1 names underwriter; hop-2 org omitted!)
+            dom = "organization"
+            title = work
+            ctx = (
+                f"{title} is an illustrated technical survey compiled by {person} in {yr}. "
+                f"Publication and field printing were underwritten by {org}."
+            )
+            q = f"When was the organization that underwrote {title} formally established?"
+            forbid_extra_titles.add(normalize_leakage_text(org))
+            forbid_leak_entity = org
+        elif mode == 8:  # Exact 2-hop arch 2 broken-bridge (hop-1 names director; hop-2 bio omitted!)
+            dom = "biography"
+            title = f"{landmark} Expedition"
+            ctx = (
+                f"The {title} departed from {city} in {yr} to measure alpine snowpack across {reg}. "
+                f"Field measurements were directed by senior surveyor {person}."
+            )
+            q = f"In what language did the senior surveyor who directed the {title} write original field journals?"
+            forbid_extra_titles.add(normalize_leakage_text(person))
+            forbid_leak_entity = person
+        elif mode == 9:  # Exact 2-hop arch 3 broken-bridge (hop-1 names founder; hop-2 bio omitted!)
+            dom = "publication"
+            title = org
+            ctx = (
+                f"{title} maintains tidal observation posts near {city} since {yr}. "
+                f"The society was originally founded by coastal hydrographer {person}."
+            )
+            q = f"What work was authored by the founder of {title}?"
+            forbid_extra_titles.add(normalize_leakage_text(person))
+            forbid_leak_entity = person
+        elif mode == 10:  # Exact 2-hop arch 4 broken-bridge (hop-1 names manager org; hop-2 org omitted!)
+            dom = "organization"
+            title = landmark
+            ctx = (
+                f"{title} occupies a limestone bluff overlooking {reg} and opened in {yr}. "
+                f"Day-to-day instrumentation and staffing are managed by {org}."
+            )
+            q = f"In which city does the organization managing {title} maintain its central headquarters?"
+            forbid_extra_titles.add(normalize_leakage_text(org))
+            forbid_leak_entity = org
+        else:  # mode == 11: Exact 2-hop arch 5 broken-bridge (hop-1 names sole author; hop-2 bio omitted!)
+            dom = "biography"
+            title = work
+            ctx = (
+                f"{title} was issued in {city} in {yr} as a reference manual for alpine surveyors. "
+                f"Its sole author was cartographer {person}."
+            )
+            q = f"Which award was presented to the author of {title}?"
+            forbid_extra_titles.add(normalize_leakage_text(person))
+            forbid_leak_entity = person
+
+        qh = hash_leakage_text(q)
+        if qh in eq_h or qh in used_questions:
+            filtered_q += 1
+            continue
+        adv_body = f"Title: {title}\n{ctx}"
+        if _body_passage_hashes(adv_body) & ep_h:
+            filtered_p += 1
+            continue
+        forbid_titles_set = {normalize_leakage_text(title)} | forbid_extra_titles
+        dists = _pick_matched_bg_distractors(
+            dom,
+            forbid_titles_set,
+            k - 1,
+            forbid_ans_norm=normalize_leakage_text(forbid_leak_entity),
+            same_domain_cap=2,
+        )
+        if len(dists) < k - 1:
+            continue
+        row_ids, id_cursor = _assign_permuted_mem_ids(id_cursor, k, rng)
+        adv_id = row_ids[0]
+        blocks = [(adv_id, 'kind="passage" state="active"', adv_body)] + [
+            (did, 'kind="passage" state="active"', d_body) for d_body, did in zip(dists, row_ids[1:])
+        ]
+        rng.shuffle(blocks)
+        used_questions.add(qh)
+        out_rows.append(
+            {
+                "id": f"comm_synth_abs_{emitted_abs:04d}",
+                "question": q,
+                "doc_txt": _format_mem_result_blocks(blocks),
+                "answer": CANONICAL_ABSTENTION_TEXT,
+                "source": "commercial_nearmiss_abs",
+                "domain": "commercial_nearmiss_abs",
+                "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+                "is_abstain": True,
+                "abstain": True,
+                "required_chunk_ids": [],
+            }
+        )
+        emitted_abs += 1
+
+    return out_rows, {
+        "synthetic_commercial_concise_prose_qa": emitted_pos,
+        "synthetic_commercial_bridge2hop_prose_qa": emitted_2h,
+        "synthetic_commercial_nearmiss_abs": emitted_abs,
+        "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
+        "filtered_eval_q": filtered_q,
+        "filtered_eval_p": filtered_p,
+    }
+
+
+def build_commercial_clean_concise_and_bridge_rows(
+    *,
+    commercial_prose_rows: Sequence[Mapping[str, Any]] = (),
+    n_concise_pos: int = 0,
+    n_bridge2hop_pos: int = 0,
+    n_nearmiss_abs: int = 0,
+    chunks_per_row: int = 8,
+    max_answer_words: int = 6,
+    span_selection: str = "diverse",
+    seed: int = 20261227,
+    eval_q_hashes: Optional[Set[str]] = None,
+    eval_p_hashes: Optional[Set[str]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Batch 9 (`#1143`/`#1148`/`#1151` P0-2): Build 100% commercial-clean short-span 1-hop concise
+    prose-QA (`commercial_concise_prose_qa`), 2-hop bridge concise prose-QA
+    (`commercial_bridge2hop_prose_qa`), and matched near-miss abstention (`commercial_nearmiss_abs`)
+    packs strictly from verified MIT/Apache-2.0/CC-BY-4.0 `--commercial-prose-jsonl` and
+    deterministic programmatic `Title:` prose synthesis (ZERO `squad_v2` `CC-BY-SA-4.0`, ZERO `HotpotQA`).
+
+    Enforces `#1143`/`#1148` P0-1 invariants (permuted `[mem:ID]`s + matched cross-title
+    distractors) and stamps `"license_tier": "commercial_clean"` on every emitted row.
+    """
+    if int(n_concise_pos) <= 0 and int(n_bridge2hop_pos) <= 0 and int(n_nearmiss_abs) <= 0:
+        return [], {
+            "commercial_concise_prose_qa": 0,
+            "commercial_bridge2hop_prose_qa": 0,
+            "commercial_nearmiss_abs": 0,
+            "filtered_eval_q": 0,
+            "filtered_eval_p": 0,
+        }
+    if int(chunks_per_row) < 2:
+        raise ValueError(f"chunks_per_row must be >= 2 (got {chunks_per_row!r})")
+    if int(n_bridge2hop_pos) > 0 and int(chunks_per_row) < 3:
+        raise ValueError(f"chunks_per_row must be >= 3 when n_bridge2hop_pos > 0 (got {chunks_per_row!r})")
+
+    eq_h = eval_q_hashes or set()
+    ep_h = eval_p_hashes or set()
+    rng = random.Random(int(seed) + 313)
+    out_rows: List[Dict[str, Any]] = []
+    filtered_q = 0
+    filtered_p = 0
+
+    # 1. Optional external verified commercial-clean prose QA records (MIT / Apache-2.0 / CC-BY-4.0)
+    prose_norm_rows: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(commercial_prose_rows):
+        assert_disjoint_train_row(raw, context=f"commercial_prose:{idx}")
+        assert_commercial_clean_row(raw, context=f"commercial_prose:{idx}", require_explicit_license=True)
+        split_v = str(raw.get("split") or "train").strip().lower()
+        if split_v != "train":
+            raise ValueError(f"Refusing non-train commercial prose row (split={split_v!r})")
+        title = str(raw.get("title") or "Article").replace("_", " ").strip() or "Article"
+        ctx = str(raw.get("context") or "").strip()
+        q = str(raw.get("question") or "").strip()
+        raw_ans = raw.get("answers")
+        ans_list: List[str] = []
+        if isinstance(raw_ans, Mapping):
+            ans_list = [str(t).strip() for t in (raw_ans.get("text") or ()) if str(t).strip()]
+        elif isinstance(raw_ans, list):
+            for a in raw_ans:
+                if isinstance(a, Mapping) and str(a.get("text") or "").strip():
+                    ans_list.append(str(a["text"]).strip())
+                elif isinstance(a, str) and a.strip():
+                    ans_list.append(a.strip())
+        elif isinstance(raw_ans, str) and raw_ans.strip():
+            ans_list = [raw_ans.strip()]
+        elif str(raw.get("answer") or "").strip():
+            ans_list = [str(raw["answer"]).strip()]
+        if ctx and q and ans_list:
+            prose_norm_rows.append(
+                {
+                    "id": str(raw.get("id") or f"comm_prose_{idx}"),
+                    "title": title,
+                    "context": ctx,
+                    "question": q,
+                    "answers": ans_list,
+                    "is_impossible": False,
+                    "split": "train",
+                }
+            )
+
+    if prose_norm_rows:
+        cp_rows, cp_st = build_squad2_prose_qa_and_nearmiss_rows(
+            prose_norm_rows,
+            n_answerable=int(n_concise_pos),
+            n_unanswerable=0,
+            n_bridge2hop=int(n_bridge2hop_pos),
+            chunks_per_row=int(chunks_per_row),
+            max_answer_words=int(max_answer_words),
+            span_selection=str(span_selection),
+            seed=int(seed) + 701,
+            eval_q_hashes=eq_h,
+            eval_p_hashes=ep_h,
+            license_tier=LICENSE_TIER_COMMERCIAL_CLEAN,
+            pos_source_name="commercial_concise_prose_qa",
+            abs_source_name="commercial_nearmiss_abs",
+            bridge_source_name="commercial_bridge2hop_prose_qa",
+            id_prefix="comm",
+            id_cursor_start=910_000,
+        )
+        out_rows.extend(cp_rows)
+        filtered_q += int(cp_st.get("filtered_eval_q", 0))
+        filtered_p += int(cp_st.get("filtered_eval_p", 0))
+
+    # 2. Fill remaining commercial-clean 1-hop / 2-hop / near-miss abs quotas strictly with matched
+    #    programmatic `Title:` prose packs (`#1151`: guarantees 100% `Title:` format symmetry across
+    #    `commercial_concise_prose_qa`, `commercial_bridge2hop_prose_qa`, and `commercial_nearmiss_abs`
+    #    with zero `Title:`-vs-non-`Title:` pos/neg shortcut!).
+    rem_1hop = max(0, int(n_concise_pos) - sum(1 for r in out_rows if r["source"] == "commercial_concise_prose_qa"))
+    rem_2hop = max(0, int(n_bridge2hop_pos) - sum(1 for r in out_rows if r["source"] == "commercial_bridge2hop_prose_qa"))
+    rem_abs = max(0, int(n_nearmiss_abs) - sum(1 for r in out_rows if r["source"] == "commercial_nearmiss_abs"))
+    if rem_1hop > 0 or rem_2hop > 0 or rem_abs > 0:
+        synth_rows, synth_st = build_synthetic_commercial_clean_prose_qa_pack(
+            n_concise_pos=rem_1hop,
+            n_bridge2hop_pos=rem_2hop,
+            n_nearmiss_abs=rem_abs,
+            chunks_per_row=int(chunks_per_row),
+            max_answer_words=int(max_answer_words),
+            seed=int(seed),
+            eval_q_hashes=eq_h,
+            eval_p_hashes=ep_h,
+        )
+        out_rows.extend(synth_rows)
+        filtered_q += int(synth_st.get("filtered_eval_q", 0))
+        filtered_p += int(synth_st.get("filtered_eval_p", 0))
+
+    return out_rows, {
+        "commercial_concise_prose_qa": sum(1 for r in out_rows if r["source"] == "commercial_concise_prose_qa"),
+        "commercial_bridge2hop_prose_qa": sum(1 for r in out_rows if r["source"] == "commercial_bridge2hop_prose_qa"),
+        "commercial_nearmiss_abs": sum(1 for r in out_rows if r["source"] == "commercial_nearmiss_abs"),
+        "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
         "filtered_eval_q": filtered_q,
         "filtered_eval_p": filtered_p,
     }
@@ -1224,28 +2652,51 @@ def build_nearmiss_and_prose_qa_dataset(
     *,
     output_path: Path,
     v4_sft_paths: Sequence[Path] = (),
+    commercial_prose_paths: Sequence[Path] = (),
     squad2_input: Optional[Path] = None,
     include_squad2: bool = True,
+    commercial_clean_only: bool = False,
     eval_manifest_paths: Sequence[Path] = (),
     n_v4_twin_pairs: int = 200,
     n_squad2_answerable: int = 400,
     n_squad2_unanswerable: int = 200,
+    n_bridge2hop: int = 0,
+    n_commercial_concise: int = 0,
+    n_commercial_bridge2hop: int = 0,
+    n_commercial_nearmiss_abs: int = 0,
     chunks_per_row: int = 8,
-    max_squad_answer_words: int = 4,
+    max_squad_answer_words: int = 6,
+    span_selection: str = "diverse",
     max_v4_answer_words: int = 24,
     seed: int = 20261227,
 ) -> Dict[str, Any]:
-    """End-to-end deterministic builder + fail-closed zero-eval-leakage audit."""
+    """End-to-end deterministic builder + fail-closed commercial-clean & zero-eval-leakage audits."""
+    want_squad2 = bool(include_squad2) and (
+        int(n_squad2_answerable) > 0 or int(n_squad2_unanswerable) > 0 or int(n_bridge2hop) > 0
+    )
+    if bool(commercial_clean_only):
+        if squad2_input is not None or want_squad2:
+            raise ValueError(
+                "--commercial-clean-only forbids SQuAD v2 (CC-BY-SA-4.0 ShareAlike); pass --no-squad2 "
+                "or --squad2-max-pos 0 --squad2-max-abs 0 --bridge2hop-max-pos 0 without --squad2-input"
+            )
+        for vp in v4_sft_paths:
+            assert_commercial_clean_row(path_str=str(vp))
+        for cp in commercial_prose_paths:
+            assert_commercial_clean_row(path_str=str(cp))
+
     eval_q_hashes, eval_p_hashes, n_eval_rows = load_eval_leakage_hashes(eval_manifest_paths)
 
-    all_rows: List[Dict[str, Any]] = []
-    v4_stats: Dict[str, int] = {"v4_twin_pairs": 0, "v4_twin_rows": 0, "filtered_eval_q": 0, "filtered_eval_p": 0}
+    v4_raw: List[Dict[str, Any]] = []
     if v4_sft_paths and int(n_v4_twin_pairs) > 0:
-        v4_raw: List[Dict[str, Any]] = []
         for p in v4_sft_paths:
             if not p.is_file():
                 raise FileNotFoundError(f"--v4-sft file does not exist: {p}")
             v4_raw.extend(_iter_json_or_jsonl(p))
+
+    all_rows: List[Dict[str, Any]] = []
+    v4_stats: Dict[str, int] = {"v4_twin_pairs": 0, "v4_twin_rows": 0, "filtered_eval_q": 0, "filtered_eval_p": 0}
+    if v4_raw and int(n_v4_twin_pairs) > 0:
         v4_rows, v4_stats = build_v4_nearmiss_abstention_twins(
             v4_raw,
             n_pairs=int(n_v4_twin_pairs),
@@ -1254,31 +2705,74 @@ def build_nearmiss_and_prose_qa_dataset(
             seed=int(seed),
             eval_q_hashes=eval_q_hashes,
             eval_p_hashes=eval_p_hashes,
+            commercial_clean_only=bool(commercial_clean_only),
         )
         all_rows.extend(v4_rows)
 
-    sq_stats: Dict[str, int] = {
-        "squad2_prose_qa": 0,
-        "squad2_nearmiss_abs": 0,
+    comm_stats: Dict[str, Any] = {
+        "commercial_concise_prose_qa": 0,
+        "commercial_bridge2hop_prose_qa": 0,
+        "commercial_nearmiss_abs": 0,
+        "license_tier": LICENSE_TIER_COMMERCIAL_CLEAN,
         "filtered_eval_q": 0,
         "filtered_eval_p": 0,
     }
-    if include_squad2 and (int(n_squad2_answerable) > 0 or int(n_squad2_unanswerable) > 0):
+    if int(n_commercial_concise) > 0 or int(n_commercial_bridge2hop) > 0 or int(n_commercial_nearmiss_abs) > 0:
+        comm_prose_raw: List[Dict[str, Any]] = []
+        for cp in commercial_prose_paths:
+            if not cp.is_file():
+                raise FileNotFoundError(f"--commercial-prose-jsonl file does not exist: {cp}")
+            assert_commercial_clean_row(path_str=str(cp))
+            comm_prose_raw.extend(_iter_json_or_jsonl(cp))
+        comm_rows, comm_stats = build_commercial_clean_concise_and_bridge_rows(
+            commercial_prose_rows=comm_prose_raw,
+            n_concise_pos=int(n_commercial_concise),
+            n_bridge2hop_pos=int(n_commercial_bridge2hop),
+            n_nearmiss_abs=int(n_commercial_nearmiss_abs),
+            chunks_per_row=int(chunks_per_row),
+            max_answer_words=int(max_squad_answer_words),
+            span_selection=str(span_selection),
+            seed=int(seed),
+            eval_q_hashes=eval_q_hashes,
+            eval_p_hashes=eval_p_hashes,
+        )
+        all_rows.extend(comm_rows)
+
+    sq_stats: Dict[str, Any] = {
+        "squad2_prose_qa": 0,
+        "squad2_nearmiss_abs": 0,
+        "bridge2hop_prose_qa": 0,
+        "span_selection": str(span_selection),
+        "license_tier": LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA,
+        "filtered_eval_q": 0,
+        "filtered_eval_p": 0,
+    }
+    if want_squad2:
         sq_raw = load_squad2_train_rows(squad2_input=squad2_input)
         sq_rows, sq_stats = build_squad2_prose_qa_and_nearmiss_rows(
             sq_raw,
             n_answerable=int(n_squad2_answerable),
             n_unanswerable=int(n_squad2_unanswerable),
+            n_bridge2hop=int(n_bridge2hop),
             chunks_per_row=int(chunks_per_row),
             max_answer_words=int(max_squad_answer_words),
+            span_selection=str(span_selection),
             seed=int(seed),
             eval_q_hashes=eval_q_hashes,
             eval_p_hashes=eval_p_hashes,
+            license_tier=LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA,
         )
         all_rows.extend(sq_rows)
 
     if not all_rows:
-        raise RuntimeError("Builder produced 0 rows; check --v4-sft / --squad2-input inputs and counts.")
+        raise RuntimeError("Builder produced 0 rows; check --v4-sft / --commercial-prose-jsonl / --squad2-input inputs and counts.")
+
+    if bool(commercial_clean_only):
+        for r in all_rows:
+            if r.get("license_tier") != LICENSE_TIER_COMMERCIAL_CLEAN:
+                raise ValueError(
+                    f"--commercial-clean-only post-audit failed: row {r.get('id')!r} has license_tier={r.get('license_tier')!r}"
+                )
 
     rng = random.Random(int(seed) + 999)
     rng.shuffle(all_rows)
@@ -1295,10 +2789,19 @@ def build_nearmiss_and_prose_qa_dataset(
 
     out_sha = hashlib.sha256(output_path.read_bytes()).hexdigest()
     by_src = Counter(str(r.get("source") or "unknown") for r in all_rows)
+    by_lic = Counter(str(r.get("license_tier") or "unknown") for r in all_rows)
+    overall_lic = (
+        LICENSE_TIER_COMMERCIAL_CLEAN
+        if set(by_lic.keys()) == {LICENSE_TIER_COMMERCIAL_CLEAN}
+        else LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA
+    )
     n_abs = sum(1 for r in all_rows if bool(r.get("is_abstain")))
     manifest = {
-        "schema": "mindfall_nearmiss_and_prose_qa_sft_v1",
+        "schema": "mindfall_nearmiss_and_prose_qa_sft_v2",
         "split": "train",
+        "commercial_clean_only": bool(commercial_clean_only),
+        "license_tier": overall_lic,
+        "counts_by_license_tier": dict(sorted(by_lic.items())),
         "output_path": str(output_path),
         "output_sha256": out_sha,
         "seed": int(seed),
@@ -1308,6 +2811,7 @@ def build_nearmiss_and_prose_qa_dataset(
         "n_abstain": n_abs,
         "counts_by_source": dict(sorted(by_src.items())),
         "v4_twin_stats": v4_stats,
+        "commercial_stats": comm_stats,
         "squad2_stats": sq_stats,
         "eval_manifests_checked": [str(p) for p in eval_manifest_paths],
         "eval_rows_scanned": n_eval_rows,
@@ -1321,25 +2825,37 @@ def build_nearmiss_and_prose_qa_dataset(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Build zero-leakage v4_sft minimal-deletion near-miss twins + SQuAD v2 train prose-QA/unanswerable slice."
+        description="Build zero-leakage v4_sft minimal-deletion near-miss twins + commercial-clean / research-only prose-QA & 2-hop bridge slices."
     )
     p.add_argument("--out", required=True, help="Output JSONL path")
     p.add_argument(
         "--v4-sft",
         nargs="*",
         default=[],
-        help="Disjoint v4_sft JSONL(.gz) files for Part A minimal-deletion near-miss twins",
+        help="Disjoint commercial-clean v4_sft / multidoc_conflict_sft JSONL(.gz) files for Part A twins and commercial-clean 1-hop/2-hop builders",
+    )
+    p.add_argument(
+        "--commercial-prose-jsonl",
+        nargs="*",
+        default=[],
+        help="Batch 9 (#1148 P0-2): optional verified commercial-clean (MIT/Apache-2.0/CC-BY-4.0) prose QA JSONL files for commercial_concise_prose_qa & commercial_bridge2hop_prose_qa",
+    )
+    p.add_argument(
+        "--commercial-clean-only",
+        action="store_true",
+        default=False,
+        help="Batch 9 (#1148 P0-2): fail closed if any CC-BY-SA-4.0 (SQuAD v2) / ShareAlike / NC source is requested; guarantees 100%% commercial_clean rows",
     )
     p.add_argument(
         "--squad2-input",
         default="",
-        help="Optional local SQuAD v2 train JSON/JSONL file (defaults to HF rajpurkar/squad_v2 split='train')",
+        help="Optional local SQuAD v2 train JSON/JSONL file (RESEARCH-ONLY CC-BY-SA-4.0; defaults to HF rajpurkar/squad_v2 split='train')",
     )
     p.add_argument(
         "--no-squad2",
         action="store_true",
         default=False,
-        help="Skip Part B SQuAD v2 train rows (emit Part A v4_sft twins only)",
+        help="Skip Part B/C SQuAD v2 train rows (emit commercial-clean v4_sft twins / commercial prose-QA only)",
     )
     p.add_argument(
         "--eval-manifests",
@@ -1348,10 +2864,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Eval manifest JSON/JSONL(.gz) files (locked_120, HotpotQA, LongMemEval-S, 2Wiki, LoCoMo, LongBench) for mandatory fail-closed question+passage leakage check",
     )
     p.add_argument("--n-v4-twin-pairs", type=int, default=200, help="Number of 1:1 (D+, D-) v4_sft near-miss twin pairs (default 200 = 400 rows)")
-    p.add_argument("--n-squad2-answerable", type=int, default=400, help="Number of SQuAD v2 train 1-4w prose-QA rows (default 400)")
-    p.add_argument("--n-squad2-unanswerable", type=int, default=200, help="Number of SQuAD v2 train adversarial near-miss abstention rows (default 200)")
+    p.add_argument(
+        "--n-squad2-answerable",
+        "--squad2-max-pos",
+        dest="n_squad2_answerable",
+        type=int,
+        default=400,
+        help="Number of SQuAD v2 train prose-QA rows (RESEARCH-ONLY CC-BY-SA-4.0; default 400; pass 0 with --commercial-clean-only)",
+    )
+    p.add_argument(
+        "--n-squad2-unanswerable",
+        "--squad2-max-abs",
+        dest="n_squad2_unanswerable",
+        type=int,
+        default=200,
+        help="Number of SQuAD v2 train adversarial near-miss abstention rows (RESEARCH-ONLY CC-BY-SA-4.0; default 200; pass 0 with --commercial-clean-only)",
+    )
+    p.add_argument("--bridge2hop-max-pos", type=int, default=0, help="Batch 9 (#1138): number of HotpotQA-free 2-hop bridge concise prose-QA rows built from SQuAD v2 train (RESEARCH-ONLY CC-BY-SA-4.0; default 0)")
+    p.add_argument("--commercial-concise-max-pos", type=int, default=0, help="Batch 9 (#1148/#1151 P0-2): number of 100%% commercial-clean short-span 1-hop concise Title: prose-QA rows (default 0; e.g. 400)")
+    p.add_argument("--commercial-bridge2hop-max-pos", type=int, default=0, help="Batch 9 (#1148/#1151 P0-2): number of 100%% commercial-clean 2-hop bridge concise Title: prose-QA rows with bridge_doc_ids (default 0; e.g. 300)")
+    p.add_argument("--commercial-nearmiss-max-abs", type=int, default=0, help="Batch 9 (#1151 P0-2): number of 100%% commercial-clean matched Title: near-miss abstention rows (default 0; e.g. 200)")
+    p.add_argument("--span-selection", choices=("shortest", "diverse"), default="diverse", help="Batch 9 (#1138): answer span selection mode ('diverse' prefers informative multi-word spans within 1..max_squad_answer_words and stratifies length buckets; default 'diverse')")
     p.add_argument("--chunks-per-row", type=int, default=8, help="Uniform chunks per packed row (default 8)")
-    p.add_argument("--max-squad-answer-words", type=int, default=4, help="Max answer words for squad2_prose_qa (default 4)")
+    p.add_argument("--max-squad-answer-words", type=int, default=6, help="Max answer words for concise prose-QA & 2-hop bridge rows (default 6)")
     p.add_argument("--max-v4-answer-words", type=int, default=24, help="Max answer words for v4_sft twin rows (default 24)")
     p.add_argument("--seed", type=int, default=20261227)
     return p
@@ -1362,14 +2897,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     manifest = build_nearmiss_and_prose_qa_dataset(
         output_path=Path(args.out),
         v4_sft_paths=[Path(p) for p in (args.v4_sft or []) if str(p).strip()],
+        commercial_prose_paths=[Path(p) for p in (args.commercial_prose_jsonl or []) if str(p).strip()],
         squad2_input=Path(args.squad2_input) if str(args.squad2_input or "").strip() else None,
         include_squad2=not bool(args.no_squad2),
+        commercial_clean_only=bool(args.commercial_clean_only),
         eval_manifest_paths=[Path(p) for p in (args.eval_manifests or []) if str(p).strip()],
         n_v4_twin_pairs=int(args.n_v4_twin_pairs),
         n_squad2_answerable=int(args.n_squad2_answerable),
         n_squad2_unanswerable=int(args.n_squad2_unanswerable),
+        n_bridge2hop=int(args.bridge2hop_max_pos),
+        n_commercial_concise=int(args.commercial_concise_max_pos),
+        n_commercial_bridge2hop=int(args.commercial_bridge2hop_max_pos),
+        n_commercial_nearmiss_abs=int(args.commercial_nearmiss_max_abs),
         chunks_per_row=int(args.chunks_per_row),
         max_squad_answer_words=int(args.max_squad_answer_words),
+        span_selection=str(args.span_selection),
         max_v4_answer_words=int(args.max_v4_answer_words),
         seed=int(args.seed),
     )

@@ -769,7 +769,11 @@ def build_stratified_nearmiss_prose_qa_pool(
         src = str(item.get("source") or "nearmiss_prose_qa").strip() or "nearmiss_prose_qa"
         by_src.setdefault(src, []).append(dict(item))
     preferred_order = (
+        "commercial_bridge2hop_prose_qa",
+        "bridge2hop_prose_qa",
+        "commercial_concise_prose_qa",
         "squad2_prose_qa",
+        "commercial_nearmiss_abs",
         "nearmiss_abs_twin",
         "nearmiss_pos_twin",
         "squad2_nearmiss_abs",
@@ -1277,6 +1281,13 @@ def _extract_gold_factual_tokens(answer: str) -> List[str]:
         if low not in seen:
             seen.add(low)
             out.append(tok_s)
+    # Batch 9 (`#1143`/`#1148` P1): Also retain short standalone 1-2 digit numeric literals (e.g. "42")
+    # and 2-letter uppercase acronyms (e.g. "NY", "LA", "UK") so compaction checks never silently drop them.
+    for short_tok in re.findall(r"(?<![A-Za-z0-9_])(?:\d{1,2}|[A-Z]{2})(?![A-Za-z0-9_])", cleaned):
+        key = f"short:{short_tok}"
+        if key not in seen and short_tok.lower() not in seen:
+            seen.add(key)
+            out.append(short_tok)
     return out
 
 
@@ -1295,6 +1306,11 @@ def _gold_factual_spans_retained(
     req_low = req_body.lower()
     pack_low = packed_doc.lower()
     for tok in gold_toks:
+        if len(tok) < 3:
+            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])")
+            if pat.search(req_body) and not pat.search(packed_doc):
+                return False
+            continue
         t_low = tok.lower()
         is_code = ("_" in tok) or ("::" in tok) or ("-" in tok) or any(c.isdigit() for c in tok)
         if is_code:
@@ -3211,15 +3227,36 @@ def _build_same_path_rag_kl_labels(
     q_len: int,
     ans_ids: Sequence[int],
     eos_ids: Sequence[int],
+    *,
+    strip_final_eos: bool = True,
 ) -> List[int]:
-    """Build shifted label list for `same_path_rag_kl` with final EOS stripped (`#1003`/`#1006`)
-    so `same_path_rag_kl` preserves Text-RAG body semantics without anchoring verbose EOS.
+    """Build shifted label list for `same_path_rag_kl` (`#1003`/`#1006`, `#1143`/`#1148`).
+
+    - `strip_final_eos=True`: strips final EOS on concise extractive rows so verbose teacher EOS
+      does not fight concise stopping.
+    - `strip_final_eos=False`: retains terminal EOS on longer/retention rows (`gold_words > 8`
+      and non-prose-QA) so own-RAG terminal length does not drift.
     """
     eos_set = {int(e) for e in eos_ids if isinstance(e, int) and e >= 0}
     ans_list = [int(t) for t in ans_ids]
-    if ans_list and ans_list[-1] in eos_set:
+    if strip_final_eos and ans_list and ans_list[-1] in eos_set:
         ans_list[-1] = -100
     return [-100] * int(q_len) + ans_list
+
+
+def should_strip_same_path_rag_kl_eos(
+    *,
+    source: str,
+    gold_words: int,
+    concise_max_words: int = 8,
+) -> bool:
+    """Batch 9 (`#1143`/`#1148` P1): Strip final EOS in `same_path_rag_kl` ONLY on concise
+    extractive rows (`source in CONCISE_PROSE_LOSS_SOURCES` or `1 <= gold_words <= concise_max_words`);
+    keep terminal EOS anchored on all longer/retention rows!
+    """
+    if str(source or "").strip() in CONCISE_PROSE_LOSS_SOURCES:
+        return True
+    return 1 <= int(gold_words) <= max(1, int(concise_max_words))
 
 
 def _count_answer_body_words_without_leading_cites(answer: str) -> int:
@@ -5038,26 +5075,272 @@ def _resolve_and_sync_checkpoint_base_vo_fingerprint(
     return base_fp
 
 
+CONCISE_PROSE_LOSS_SOURCES: Tuple[str, ...] = (
+    "squad2_prose_qa",
+    "bridge2hop_prose_qa",
+    "commercial_concise_prose_qa",
+    "commercial_bridge2hop_prose_qa",
+)
+_PURE_NUMERAL_OR_BRACKET_RE = re.compile(r"^\[?\d[\d,\s\]]*\]?$")
+_COMPOUND_PUNCT_CHARS: Tuple[str, ...] = (",", ";", "[", "]")
+_MLP_LORA_PROJ_NAMES: Tuple[str, ...] = ("gate_proj", "up_proj", "down_proj")
+
+
+def is_compound_or_multisymbol_answer_body(
+    answer_text: str,
+    copied_symbols: Sequence[str] = (),
+) -> bool:
+    """Batch 9 (`#1138`): True when post-citation answer body contains compound/list punctuation
+    (`,`, `;`, `[`, `]`) OR >= 2 distinct copied symbols, so `direct_eos` does not truncate
+    multi-element lists (e.g. `code_01` `[4, 16]`) or multi-symbol `L120` answers.
+    """
+    body = _LEADING_MEM_CITES_STRIP_RE.sub("", str(answer_text or "")).strip()
+    if not body:
+        return False
+    if any(ch in body for ch in _COMPOUND_PUNCT_CHARS):
+        return True
+    return len({str(s) for s in (copied_symbols or ()) if str(s)}) >= 2
+
+
+def is_pure_numeral_or_bracket_body(answer_text: str) -> bool:
+    """Batch 9 (`#1138`): True when post-citation answer body is purely numeric/bracketed
+    (matching `^\\[?\\d[\\d,\\s\\]]*\\]?$`), guarding `onset_ce` from reinforcing `digit -> ]`.
+    """
+    body = _LEADING_MEM_CITES_STRIP_RE.sub("", str(answer_text or "")).strip()
+    if not body:
+        return False
+    return bool(_PURE_NUMERAL_OR_BRACKET_RE.fullmatch(body))
+
+
+def should_apply_w20_direct_eos(
+    *,
+    w20_direct_eos_margin_weight: float,
+    has_doc: bool,
+    is_abstain_ex: bool,
+    gold_words: int,
+    max_body_words: int = 20,
+    source: str = "",
+    prose_only: bool = False,
+    skip_compound: bool = False,
+    answer_text: str = "",
+    copied_symbols: Sequence[str] = (),
+) -> bool:
+    """Batch 9 (`#1138`) eligibility gate for `--w20-direct-eos-margin-weight`."""
+    if float(w20_direct_eos_margin_weight) <= 0.0 or not has_doc or is_abstain_ex:
+        return False
+    if not (1 <= int(gold_words) <= max(1, int(max_body_words))):
+        return False
+    if bool(prose_only) and str(source or "").strip() not in CONCISE_PROSE_LOSS_SOURCES:
+        return False
+    if bool(skip_compound) and is_compound_or_multisymbol_answer_body(answer_text, copied_symbols):
+        return False
+    return True
+
+
+def should_apply_w20_onset_ce(
+    *,
+    w20_first_factual_onset_ce_weight: float,
+    has_doc: bool,
+    is_abstain_ex: bool,
+    has_pre_reorder_doc: bool,
+    source: str = "",
+    prose_only: bool = False,
+    skip_compound: bool = False,
+    answer_text: str = "",
+) -> bool:
+    """Batch 9 (`#1138`) eligibility gate for `--w20-first-factual-onset-ce-weight`."""
+    if (
+        float(w20_first_factual_onset_ce_weight) <= 0.0
+        or not has_doc
+        or is_abstain_ex
+        or not has_pre_reorder_doc
+    ):
+        return False
+    if bool(prose_only) and str(source or "").strip() not in CONCISE_PROSE_LOSS_SOURCES:
+        return False
+    if (bool(prose_only) or bool(skip_compound)) and is_pure_numeral_or_bracket_body(answer_text):
+        return False
+    return True
+
+
+def should_apply_long_ans_anti_eos(
+    *,
+    long_ans_anti_eos_weight: float,
+    has_doc: bool,
+    is_abstain_ex: bool,
+    gold_words: int,
+    min_words: int = 200,
+) -> bool:
+    """Batch 9 (`#1138`) eligibility gate closing the `21–199w` anti-EOS hole."""
+    if float(long_ans_anti_eos_weight) <= 0.0 or not has_doc or is_abstain_ex:
+        return False
+    return int(gold_words) >= max(1, int(min_words))
+
+
+def validate_merge_init_global_only_args(
+    *,
+    merge_init_before_global_only: bool,
+    global_only_lora: bool,
+    init_adapter: str,
+    teacher_adapter: str = "",
+    p10b_distill_active: bool = False,
+    p10b_distill_teacher: str = "auto",
+    plain_anchor_weight: float = 0.0,
+    plain_anchor_teacher: str = "auto",
+    empty_or_irrel_anchor_active: bool = False,
+    empty_anchor_base_teacher: bool = False,
+) -> bool:
+    """Validate `--merge-init-adapter-before-global-only` (`#1138`) fail-closed.
+
+    Returns True when `init_adapter` should be merged in-memory into `base_model` before
+    attaching fresh `--global-only-lora`. Fails closed if:
+      - `--global-only-lora` or `--init-adapter` is missing, OR
+      - a distinct `--teacher-adapter` path is passed (which would double-stack on top of the
+        already-merged `init_adapter` weights; omit `--teacher-adapter` or pass the identical
+        `--init-adapter` path to anchor `same_path_rag_kl` / `teacher_kl` cleanly via `disable_adapter()`), OR
+      - any teacher option explicitly requests unmerged stock `"base"` (which is no longer
+        separately resident once `--init-adapter` is merged into `base_model` in-memory).
+    """
+    if not bool(merge_init_before_global_only):
+        return False
+    init_s = str(init_adapter or "").strip()
+    if not bool(global_only_lora):
+        raise ValueError("--merge-init-adapter-before-global-only requires --global-only-lora")
+    if not init_s:
+        raise ValueError("--merge-init-adapter-before-global-only requires --init-adapter")
+    teach_s = str(teacher_adapter or "").strip()
+    if teach_s:
+        try:
+            same_path = Path(teach_s).resolve() == Path(init_s).resolve()
+        except Exception:
+            same_path = teach_s == init_s
+        if not same_path:
+            raise ValueError(
+                "--merge-init-adapter-before-global-only merges --init-adapter into base_model in-memory; "
+                f"a distinct --teacher-adapter ({teach_s!r} != {init_s!r}) would stack onto merged weights. "
+                "Omit --teacher-adapter (or pass the same path as --init-adapter) to anchor teacher KL / "
+                "same_path_rag_kl to the merged init adapter via disable_adapter()."
+            )
+    if bool(p10b_distill_active) and str(p10b_distill_teacher or "auto").strip() == "base":
+        raise ValueError(
+            "--p10b-distill-teacher base is incompatible with --merge-init-adapter-before-global-only "
+            "because --init-adapter is merged into base_model in-memory (use auto, adapter, or self)"
+        )
+    if float(plain_anchor_weight or 0.0) > 0.0 and str(plain_anchor_teacher or "auto").strip() == "base":
+        raise ValueError(
+            "--plain-anchor-teacher base is incompatible with --merge-init-adapter-before-global-only "
+            "because --init-adapter is merged into base_model in-memory (use auto or adapter)"
+        )
+    if bool(empty_or_irrel_anchor_active) and bool(empty_anchor_base_teacher):
+        raise ValueError(
+            "--empty-anchor-base-teacher is incompatible with --merge-init-adapter-before-global-only "
+            "because --init-adapter is merged into base_model in-memory"
+        )
+    return True
+
+
+def _freeze_mlp_lora_params(peft_model: Any) -> int:
+    """Set `requires_grad=False` on all MLP LoRA parameters (`gate_proj`/`up_proj`/`down_proj`)."""
+    frozen = 0
+    for pname, param in peft_model.named_parameters():
+        if param.requires_grad and any(f".{m}." in pname for m in _MLP_LORA_PROJ_NAMES):
+            param.requires_grad_(False)
+            frozen += 1
+    return frozen
+
+
+def strip_mlp_modules_from_lora_targets(target_modules: Any) -> Any:
+    """Batch 9 (`#1138`): Strip `gate_proj`/`up_proj`/`down_proj` from PEFT `target_modules`
+    (list or regex string) for `--freeze-mlp-lora`. Fails closed if empty or if MLP names remain.
+    """
+    if isinstance(target_modules, list):
+        kept = [
+            m
+            for m in target_modules
+            if not any(
+                m == mlp or str(m).endswith(f".{mlp}") for mlp in _MLP_LORA_PROJ_NAMES
+            )
+        ]
+        if not kept:
+            raise ValueError("--freeze-mlp-lora left zero LoRA target modules")
+        return kept
+    if isinstance(target_modules, str):
+        updated = target_modules
+        for mlp in _MLP_LORA_PROJ_NAMES:
+            updated = re.sub(rf"\|{mlp}\b", "", updated)
+            updated = re.sub(rf"\b{mlp}\|", "", updated)
+            updated = re.sub(rf"\b{mlp}\b", "", updated)
+        if not updated or any(mlp in updated for mlp in _MLP_LORA_PROJ_NAMES) or "()" in updated:
+            raise ValueError(
+                f"--freeze-mlp-lora could not cleanly strip MLP modules from target_modules={target_modules!r}"
+            )
+        return updated
+    raise ValueError(f"--freeze-mlp-lora unsupported target_modules type: {type(target_modules).__name__}")
+
+
 def _save_adapter_checkpoint(
     peft_model: Any,
     tokenizer: Any,
     ckpt_dir: Path,
     meta: Dict[str, Any],
     summary_path: Path,
+    *,
+    compose_merged_init_adapter_dir: Optional[Path] = None,
+    compose_global_layers: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        peft_model.save_pretrained(str(ckpt_dir), selected_adapters=["default"])
-    except TypeError:
-        peft_model.save_pretrained(str(ckpt_dir))
-    if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
-        tokenizer.save_pretrained(str(ckpt_dir))
-    # P1-3 (#781/#783) + #919/#920: Always sync adapter_config.json & persist immutable V/O base
-    # fingerprint from the actual runtime model BEFORE hashing config_sha256.
-    try:
-        _resolve_and_sync_checkpoint_base_vo_fingerprint(ckpt_dir, meta)
-    except Exception:
-        pass
+    compose_report: Optional[Dict[str, Any]] = None
+    if compose_merged_init_adapter_dir is not None:
+        import shutil
+        from task_arithmetic_global_merge import merge_global_task_arithmetic_dirs
+
+        delta_dir = ckpt_dir / "_global_only_delta_tmp"
+        if delta_dir.exists():
+            shutil.rmtree(delta_dir)
+        delta_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            try:
+                peft_model.save_pretrained(str(delta_dir), selected_adapters=["default"])
+            except TypeError:
+                peft_model.save_pretrained(str(delta_dir))
+            try:
+                _resolve_and_sync_checkpoint_base_vo_fingerprint(delta_dir, meta)
+            except Exception:
+                pass
+            if not compose_global_layers:
+                raise ValueError("compose_global_layers must be non-empty when composing merged init adapter")
+            compose_report = merge_global_task_arithmetic_dirs(
+                clean_adapter_dir=Path(compose_merged_init_adapter_dir),
+                cand_adapter_dir=delta_dir,
+                output_dir=ckpt_dir,
+                alpha=1.0,
+                global_layers=compose_global_layers,
+                mode="exact",
+                residual=True,
+                allow_mismatched_base=False,
+            )
+        finally:
+            if delta_dir.exists():
+                shutil.rmtree(delta_dir)
+        if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+            tokenizer.save_pretrained(str(ckpt_dir))
+        try:
+            _resolve_and_sync_checkpoint_base_vo_fingerprint(ckpt_dir, meta)
+        except Exception:
+            pass
+    else:
+        try:
+            peft_model.save_pretrained(str(ckpt_dir), selected_adapters=["default"])
+        except TypeError:
+            peft_model.save_pretrained(str(ckpt_dir))
+        if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+            tokenizer.save_pretrained(str(ckpt_dir))
+        # P1-3 (#781/#783) + #919/#920: Always sync adapter_config.json & persist immutable V/O base
+        # fingerprint from the actual runtime model BEFORE hashing config_sha256.
+        try:
+            _resolve_and_sync_checkpoint_base_vo_fingerprint(ckpt_dir, meta)
+        except Exception:
+            pass
     _ap, weights_sha, cfg_sha = validate_and_hash_adapter_dir(str(ckpt_dir))
     summary = {
         **meta,
@@ -5065,6 +5348,8 @@ def _save_adapter_checkpoint(
         "weights_sha256": weights_sha,
         "config_sha256": cfg_sha,
     }
+    if compose_report is not None:
+        summary["merged_init_compose_report"] = compose_report
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -5330,6 +5615,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     )
     nearmiss_rows_loaded = len(nearmiss_examples)
     if nearmiss_examples and nearmiss_batch_fraction == 0.0:
+        print(
+            f"[mkv-lora] WARNING: --nearmiss-prose-qa-batch-fraction=0.0 with --nearmiss-prose-qa-jsonl "
+            f"merges {len(nearmiss_examples)} rows into base examples (proportional sampling; omit "
+            "--nearmiss-prose-qa-jsonl to disable).",
+            flush=True,
+        )
         examples.extend(nearmiss_examples)
         random.Random(int(args.seed) + 137).shuffle(examples)
         nearmiss_examples = []
@@ -5582,25 +5873,74 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                 flush=True,
             )
 
-    # Language-only LoRA targeting (or warm-start from --init-adapter).
+    # Language-only LoRA targeting (or warm-start / in-memory merge from --init-adapter).
     global_only_lora = bool(getattr(args, "global_only_lora", False))
+    merge_init_before_global_only = bool(getattr(args, "merge_init_adapter_before_global_only", False))
+    freeze_mlp_lora = bool(getattr(args, "freeze_mlp_lora", False))
+    effective_base_model_ref = str(folded_base_model_dir or args.model or "").strip()
+    if folded_base_vo_fingerprint is None and effective_base_model_ref:
+        from task_arithmetic_global_merge import compute_base_model_vo_fingerprint
+
+        folded_base_vo_fingerprint = compute_base_model_vo_fingerprint(effective_base_model_ref)
+    do_merge_init = validate_merge_init_global_only_args(
+        merge_init_before_global_only=merge_init_before_global_only,
+        global_only_lora=global_only_lora,
+        init_adapter=str(getattr(args, "init_adapter", "") or ""),
+        teacher_adapter=str(getattr(args, "teacher_adapter", "") or ""),
+    )
     init_adapter_meta: Dict[str, Any] = {}
+    merged_init_adapter_path: Optional[Path] = None
     if getattr(args, "init_adapter", ""):
-        if global_only_lora:
-            raise ValueError(
-                "--global-only-lora cannot be combined with --init-adapter; merge your clean adapter into base_model first"
-            )
         from peft import PeftModel
         from approach2_p57_dual_channel import validate_and_hash_adapter_dir
+        from task_arithmetic_global_merge import verify_adapter_base_compatibility
 
         ap, w_sha, c_sha = validate_and_hash_adapter_dir(args.init_adapter)
-        print(f"[mkv-lora] Warm-starting trainable LoRA from {ap} (weights_sha256={w_sha[:12]}...)")
-        peft_model = PeftModel.from_pretrained(base_model, str(ap), is_trainable=True)
-        init_adapter_meta = {
-            "init_adapter": str(ap),
-            "init_adapter_weights_sha256": w_sha,
-            "init_adapter_config_sha256": c_sha,
-        }
+        if global_only_lora and not do_merge_init:
+            raise ValueError(
+                "--global-only-lora cannot be combined with --init-adapter unless "
+                "--merge-init-adapter-before-global-only is passed (or merge your clean adapter into base_model first)"
+            )
+        if do_merge_init:
+            verify_adapter_base_compatibility(effective_base_model_ref, ap)
+            print(
+                f"[mkv-lora] Merging --init-adapter {ap} (weights_sha256={w_sha[:12]}...) "
+                "in-memory into base_model (zero 16 GB disk copy!) before attaching fresh --global-only-lora",
+                flush=True,
+            )
+            base_model = PeftModel.from_pretrained(base_model, str(ap), is_trainable=False).merge_and_unload()
+            base_layers_gl = _find_decoder_layers(base_model)
+            target_modules = resolve_global_only_lora_target_regex(
+                base_model, base_layers_gl, scope_layers
+            )
+            print(f"[mkv-lora] Global-only LoRA target regex: {target_modules}", flush=True)
+            lora_cfg = LoraConfig(
+                r=args.lora_r,
+                lora_alpha=args.lora_alpha,
+                lora_dropout=args.lora_dropout,
+                bias="none",
+                task_type="CAUSAL_LM",
+                target_modules=target_modules,
+            )
+            peft_model = get_peft_model(base_model, lora_cfg)
+            merged_init_adapter_path = ap
+            init_adapter_meta = {
+                "init_adapter": str(ap),
+                "init_adapter_merged_into_base": True,
+                "init_adapter_weights_sha256": w_sha,
+                "init_adapter_config_sha256": c_sha,
+            }
+        else:
+            print(f"[mkv-lora] Warm-starting trainable LoRA from {ap} (weights_sha256={w_sha[:12]}...)")
+            peft_model = PeftModel.from_pretrained(base_model, str(ap), is_trainable=True)
+            if freeze_mlp_lora:
+                frozen_mlp_n = _freeze_mlp_lora_params(peft_model)
+                print(f"[mkv-lora] --freeze-mlp-lora froze {frozen_mlp_n} MLP LoRA tensors", flush=True)
+            init_adapter_meta = {
+                "init_adapter": str(ap),
+                "init_adapter_weights_sha256": w_sha,
+                "init_adapter_config_sha256": c_sha,
+            }
     else:
         if global_only_lora:
             base_layers_gl = _find_decoder_layers(base_model)
@@ -5610,6 +5950,9 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             print(f"[mkv-lora] Global-only LoRA target regex: {target_modules}", flush=True)
         else:
             target_modules = resolve_lora_target_modules(base_model, MODEL_PRESETS["nemotron-bolt-e4b"])
+            if freeze_mlp_lora:
+                target_modules = strip_mlp_modules_from_lora_targets(target_modules)
+                print(f"[mkv-lora] --freeze-mlp-lora target_modules: {target_modules}", flush=True)
         lora_cfg = LoraConfig(
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
@@ -5619,13 +5962,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             target_modules=target_modules,
         )
         peft_model = get_peft_model(base_model, lora_cfg)
-    effective_base_model_ref = str(folded_base_model_dir or args.model or "").strip()
     if effective_base_model_ref and hasattr(peft_model, "peft_config") and "default" in peft_model.peft_config:
         peft_model.peft_config["default"].base_model_name_or_path = effective_base_model_ref
-    if folded_base_vo_fingerprint is None and effective_base_model_ref:
-        from task_arithmetic_global_merge import compute_base_model_vo_fingerprint
-
-        folded_base_vo_fingerprint = compute_base_model_vo_fingerprint(effective_base_model_ref)
     peft_model.print_trainable_parameters()
 
     q_bits_pool = _parse_quantize_kv_bits(getattr(args, "quantize_kv_bits", "8"))
@@ -5705,7 +6043,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         if getattr(args, "w20_first_factual_onset_ce_weight", None) is None
         else args.w20_first_factual_onset_ce_weight
     )
+    w20_concise_losses_prose_only = bool(getattr(args, "w20_concise_losses_prose_only", False))
+    w20_direct_eos_max_body_words = int(
+        20 if getattr(args, "w20_direct_eos_max_body_words", None) is None else args.w20_direct_eos_max_body_words
+    )
+    w20_direct_eos_skip_compound = bool(getattr(args, "w20_direct_eos_skip_compound", False))
+    w20_onset_max_body_words = int(
+        8 if getattr(args, "w20_onset_max_body_words", None) is None else args.w20_onset_max_body_words
+    )
     long_ans_anti_eos_weight = float(getattr(args, "long_ans_anti_eos_weight", 0.0) or 0.0)
+    long_ans_anti_eos_min_words = int(
+        200 if getattr(args, "long_ans_anti_eos_min_words", None) is None else args.long_ans_anti_eos_min_words
+    )
     slot0_distractor_ul_weight = float(getattr(args, "slot0_distractor_ul_weight", 0.0) or 0.0)
     slot0_cite_ul_weight = float(getattr(args, "slot0_cite_ul_weight", 0.0) or 0.0)
     within_gold_sibling_ul_weight = float(getattr(args, "within_gold_sibling_ul_weight", 0.0) or 0.0)
@@ -5965,6 +6314,18 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         )
     if not math.isfinite(long_ans_anti_eos_weight) or long_ans_anti_eos_weight < 0.0:
         raise ValueError(f"--long-ans-anti-eos-weight must be finite >= 0 (got {long_ans_anti_eos_weight!r})")
+    if long_ans_anti_eos_min_words < 1:
+        raise ValueError(
+            f"--long-ans-anti-eos-min-words must be >= 1 (got {long_ans_anti_eos_min_words!r})"
+        )
+    if w20_direct_eos_max_body_words < 1:
+        raise ValueError(
+            f"--w20-direct-eos-max-body-words must be >= 1 (got {w20_direct_eos_max_body_words!r})"
+        )
+    if w20_onset_max_body_words < 1:
+        raise ValueError(
+            f"--w20-onset-max-body-words must be >= 1 (got {w20_onset_max_body_words!r})"
+        )
     if not math.isfinite(slot0_distractor_ul_weight) or slot0_distractor_ul_weight < 0.0:
         raise ValueError(f"--slot0-distractor-ul-weight must be finite >= 0 (got {slot0_distractor_ul_weight!r})")
     if not math.isfinite(slot0_cite_ul_weight) or slot0_cite_ul_weight < 0.0:
@@ -6026,8 +6387,10 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         or irrel_anchor_weight > 0.0
         or plain_anchor_weight > 0.0
     )
-    teacher_src = (getattr(args, "teacher_adapter", "") or "").strip() or init_adapter_meta.get(
-        "init_adapter", ""
+    teacher_src = (
+        ""
+        if merged_init_adapter_path is not None
+        else ((getattr(args, "teacher_adapter", "") or "").strip() or init_adapter_meta.get("init_adapter", ""))
     )
     if need_teacher and teacher_src:
         from approach2_p57_dual_channel import validate_and_hash_adapter_dir
@@ -6039,6 +6402,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             if ".teacher." in pname and param.requires_grad:
                 param.requires_grad_(False)
         peft_model.set_adapter("default")
+        if freeze_mlp_lora:
+            _freeze_mlp_lora_params(peft_model)
         teacher_uses_adapter = True
         teacher_adapter_meta = {
             "teacher_adapter": str(t_ap),
@@ -6052,15 +6417,25 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
     elif need_teacher:
-        if same_path_rag_kl_weight > 0.0 and bool((getattr(args, "init_adapter", "") or "").strip()):
+        if (
+            same_path_rag_kl_weight > 0.0
+            and bool((getattr(args, "init_adapter", "") or "").strip())
+            and merged_init_adapter_path is None
+        ):
             raise ValueError(
                 "--same-path-rag-kl-weight > 0 with --init-adapter requires an adapter teacher "
                 "(teacher_uses_adapter=True); refusing silent fallback to disabled base model"
             )
+        if merged_init_adapter_path is not None:
+            teacher_adapter_meta = {
+                "teacher_source": "merged_init_base_disable_adapter",
+                "teacher_merged_init_adapter": str(merged_init_adapter_path),
+            }
         print(
-            f"[mkv-lora] Frozen teacher enabled (disabled_base_model): rag_kl={teacher_kl_weight}, "
-            f"empty_anchor={empty_anchor_weight}, irrel_anchor={irrel_anchor_weight}, "
-            f"anchor_prob={anchor_prob}, temp={teacher_kl_temp}",
+            f"[mkv-lora] Frozen teacher enabled "
+            f"({'merged_init_base_disable_adapter' if merged_init_adapter_path is not None else 'disabled_base_model'}): "
+            f"rag_kl={teacher_kl_weight}, empty_anchor={empty_anchor_weight}, "
+            f"irrel_anchor={irrel_anchor_weight}, anchor_prob={anchor_prob}, temp={teacher_kl_temp}",
             flush=True,
         )
 
@@ -6153,13 +6528,32 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         or w20_attn_gate_kl_weight > 0.0
         or w20_attn_pairwise_odds_weight > 0.0
     )
-    eff_p10b_teacher = (
-        ("adapter" if teacher_uses_adapter else "self")
-        if p10b_distill_teacher == "auto"
-        else p10b_distill_teacher
-    )
-    if p10b_distill_active and eff_p10b_teacher == "adapter" and not teacher_uses_adapter:
-        raise ValueError("--p10b-distill-teacher adapter requires --teacher-adapter or --init-adapter")
+    if merged_init_adapter_path is not None:
+        validate_merge_init_global_only_args(
+            merge_init_before_global_only=True,
+            global_only_lora=global_only_lora,
+            init_adapter=str(merged_init_adapter_path),
+            teacher_adapter=str(getattr(args, "teacher_adapter", "") or ""),
+            p10b_distill_active=p10b_distill_active,
+            p10b_distill_teacher=p10b_distill_teacher,
+            plain_anchor_weight=plain_anchor_weight,
+            plain_anchor_teacher=plain_anchor_teacher,
+            empty_or_irrel_anchor_active=(empty_anchor_weight > 0.0 or irrel_anchor_weight > 0.0),
+            empty_anchor_base_teacher=empty_anchor_base_teacher,
+        )
+        eff_p10b_teacher = (
+            "merged_init_base"
+            if p10b_distill_teacher in ("auto", "adapter")
+            else p10b_distill_teacher
+        )
+    else:
+        eff_p10b_teacher = (
+            ("adapter" if teacher_uses_adapter else "self")
+            if p10b_distill_teacher == "auto"
+            else p10b_distill_teacher
+        )
+        if p10b_distill_active and eff_p10b_teacher == "adapter" and not teacher_uses_adapter:
+            raise ValueError("--p10b-distill-teacher adapter requires --teacher-adapter or --init-adapter")
     global_attn_layers = controller.resolve_global_attention_layers(scope_layers)
     if (
         p10b_distill_attn_weight > 0.0
@@ -6194,10 +6588,26 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
 
+    if freeze_mlp_lora:
+        _freeze_mlp_lora_params(peft_model)
     named_trainable_params = [(n, p) for n, p in peft_model.named_parameters() if p.requires_grad]
+    if freeze_mlp_lora:
+        bad_mlp = [n for n, _ in named_trainable_params if any(f".{m}." in n for m in _MLP_LORA_PROJ_NAMES)]
+        if bad_mlp:
+            raise RuntimeError(f"--freeze-mlp-lora failed to freeze MLP LoRA parameters: {bad_mlp[:4]}")
     trainable_params = [p for _, p in named_trainable_params]
     if not trainable_params:
         raise RuntimeError("[mkv-lora] No trainable parameters found after PEFT/teacher adapter setup.")
+
+    def _restore_default_adapter_after_teacher() -> None:
+        peft_model.set_adapter("default")
+        for _p in trainable_params:
+            _p.requires_grad_(True)
+        for _pname, _param in peft_model.named_parameters():
+            if ".teacher." in _pname and _param.requires_grad:
+                _param.requires_grad_(False)
+        if freeze_mlp_lora:
+            _freeze_mlp_lora_params(peft_model)
     param_groups, global_attn_param_count, _other_param_count = split_global_attn_param_groups(
         named_trainable_params,
         global_attn_layers,
@@ -6291,13 +6701,16 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
     irrel_sample_hits = 0
     irrel_sample_misses = 0
     binding_applied_count = 0
-    eff_plain_teacher = (
-        ("adapter" if teacher_uses_adapter else "base")
-        if plain_anchor_teacher == "auto"
-        else plain_anchor_teacher
-    )
-    if eff_plain_teacher == "adapter" and not teacher_uses_adapter:
-        raise ValueError("--plain-anchor-teacher adapter requires --teacher-adapter or --init-adapter")
+    if merged_init_adapter_path is not None:
+        eff_plain_teacher = "merged_init_base" if plain_anchor_teacher in ("auto", "adapter") else plain_anchor_teacher
+    else:
+        eff_plain_teacher = (
+            ("adapter" if teacher_uses_adapter else "base")
+            if plain_anchor_teacher == "auto"
+            else plain_anchor_teacher
+        )
+        if eff_plain_teacher == "adapter" and not teacher_uses_adapter:
+            raise ValueError("--plain-anchor-teacher adapter requires --teacher-adapter or --init-adapter")
     plain_anchor_cache: List[Tuple[List[int], List[int]]] = []
     if plain_anchor_weight > 0.0:
         assert_plain_anchor_disjoint_from_gencap(BUILTIN_PLAIN_ANCHOR_PROMPTS)
@@ -6351,12 +6764,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         plain_anchor_cache.append((pa_ids, resp_ids))
         finally:
             if use_pa_adapter:
-                peft_model.set_adapter("default")
-                for p in trainable_params:
-                    p.requires_grad_(True)
-                for pname, param in peft_model.named_parameters():
-                    if ".teacher." in pname and param.requires_grad:
-                        param.requires_grad_(False)
+                _restore_default_adapter_after_teacher()
             peft_model.train()
             controller.set_off()
         print(
@@ -6457,7 +6865,12 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
 
             is_abstain_ex_pre = _is_abstention_example(ex)
             req_doc_ids = sorted(
-                _collect_required_doc_ids(ex["answer"], bridge_doc_ids=ex.get("bridge_doc_ids"))
+                _collect_required_doc_ids(
+                    ex["answer"],
+                    bridge_doc_ids=(
+                        list(ex.get("bridge_doc_ids") or ()) + list(ex.get("required_chunk_ids") or ())
+                    ),
+                )
             )
             try:
                 safe_doc = _pack_doc_txt_safely(
@@ -6776,7 +7189,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                         cache_position=cache_pos,
                                         use_cache=False,
                                     )
-                                elif eff_p10b_teacher == "base":
+                                elif eff_p10b_teacher in ("base", "merged_init_base"):
                                     with peft_model.disable_adapter():
                                         t_p10b_kv, _ = extract_doc_kv_pages_from_ids(
                                             peft_model, controller, d_ids, str(device), scope_layers
@@ -6828,12 +7241,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         finally:
                             controller.set_off()
                             if use_p10b_adapter:
-                                peft_model.set_adapter("default")
-                                for p in trainable_params:
-                                    p.requires_grad_(True)
-                                for pname, param in peft_model.named_parameters():
-                                    if ".teacher." in pname and param.requires_grad:
-                                        param.requires_grad_(False)
+                                _restore_default_adapter_after_teacher()
                             peft_model.train()
                             del t_p10b_out, t_p10b_kv, bias_mat, t_pos_ids
                         controller.set_concat_kv(
@@ -6921,12 +7329,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 for _hk in priv_hooks:
                                     _hk.remove()
                                 if teacher_uses_adapter:
-                                    peft_model.set_adapter("default")
-                                    for p in trainable_params:
-                                        p.requires_grad_(True)
-                                    for pname, param in peft_model.named_parameters():
-                                        if ".teacher." in pname and param.requires_grad:
-                                            param.requires_grad_(False)
+                                    _restore_default_adapter_after_teacher()
                                 peft_model.train()
                             controller.set_concat_kv(
                                 doc_kv,
@@ -6984,12 +7387,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         for _hk in t_v_hooks:
                             _hk.remove()
                         if teacher_uses_adapter:
-                            peft_model.set_adapter("default")
-                            for p in trainable_params:
-                                p.requires_grad_(True)
-                            for pname, param in peft_model.named_parameters():
-                                if ".teacher." in pname and param.requires_grad:
-                                    param.requires_grad_(False)
+                            _restore_default_adapter_after_teacher()
                         peft_model.train()
                     if not text_rag_only:
                         controller.set_concat_kv(
@@ -7236,11 +7634,17 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 if math.isfinite(float(ul_short.detach())):
                                     loss = loss + short_qa_eos_weight * ul_short
                                     short_qa_eos_applied += 1
-                if (
-                    w20_direct_eos_margin_weight > 0.0
-                    and d_ids
-                    and not is_abstain_ex
-                    and 1 <= gold_words <= 20
+                if should_apply_w20_direct_eos(
+                    w20_direct_eos_margin_weight=w20_direct_eos_margin_weight,
+                    has_doc=bool(d_ids),
+                    is_abstain_ex=is_abstain_ex,
+                    gold_words=gold_words,
+                    max_body_words=w20_direct_eos_max_body_words,
+                    source=str(ex.get("source") or ""),
+                    prose_only=w20_concise_losses_prose_only,
+                    skip_compound=w20_direct_eos_skip_compound,
+                    answer_text=ex["answer"],
+                    copied_symbols=copied_syms,
                 ):
                     eos_pred_pos = len(qa_ids) - 2
                     if eos_pred_pos >= len(q_ids) - 1 and eos_pred_pos < int(student_logits.shape[1]):
@@ -7254,11 +7658,15 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         if eos_m_loss is not None and eos_m_val is not None and math.isfinite(eos_m_val):
                             loss = loss + float(w20_direct_eos_margin_weight) * eos_m_loss.to(loss.dtype)
                             w20_direct_eos_margin_applied += 1
-                if (
-                    w20_first_factual_onset_ce_weight > 0.0
-                    and d_ids
-                    and not is_abstain_ex
-                    and pre_reorder_doc
+                if should_apply_w20_onset_ce(
+                    w20_first_factual_onset_ce_weight=w20_first_factual_onset_ce_weight,
+                    has_doc=bool(d_ids),
+                    is_abstain_ex=is_abstain_ex,
+                    has_pre_reorder_doc=bool(pre_reorder_doc),
+                    source=str(ex.get("source") or ""),
+                    prose_only=w20_concise_losses_prose_only,
+                    skip_compound=w20_direct_eos_skip_compound,
+                    answer_text=ex["answer"],
                 ):
                     onset_valid_ids = [
                         str(mid) for mid, _ in _split_mem_result_blocks(pre_reorder_doc)
@@ -7272,7 +7680,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                         answer_text=ex["answer"],
                         valid_chunk_ids=onset_valid_ids,
                         eos_token_ids=eos_ids,
-                        max_body_words=8,
+                        max_body_words=w20_onset_max_body_words,
                         n_onset_tokens=2,
                     )
                     if onset_loss is not None and onset_val is not None and math.isfinite(onset_val):
@@ -7292,7 +7700,13 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     if tok2_loss is not None and tok2_val is not None and math.isfinite(tok2_val):
                         loss = loss + float(w20_abstain_token2_margin_weight) * tok2_loss.to(loss.dtype)
                         w20_abstain_token2_margin_applied += 1
-                if long_ans_anti_eos_weight > 0.0 and d_ids and not is_abstain_ex and raw_gold_words >= 200:
+                if should_apply_long_ans_anti_eos(
+                    long_ans_anti_eos_weight=long_ans_anti_eos_weight,
+                    has_doc=bool(d_ids),
+                    is_abstain_ex=is_abstain_ex,
+                    gold_words=gold_words,
+                    min_words=long_ans_anti_eos_min_words,
+                ):
                     start_p = len(q_ids)
                     end_p = min(len(qa_ids) - 2, int(student_logits.shape[1]))
                     if end_p > start_p:
@@ -7587,14 +8001,20 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                     del sp_t_out
                             finally:
                                 if teacher_uses_adapter:
-                                    peft_model.set_adapter("default")
-                                    for p in trainable_params:
-                                        p.requires_grad_(True)
-                                    for pname, param in peft_model.named_parameters():
-                                        if ".teacher." in pname and param.requires_grad:
-                                            param.requires_grad_(False)
+                                    _restore_default_adapter_after_teacher()
                                 peft_model.train()
-                        sp_labels = _build_same_path_rag_kl_labels(len(q_ids), ans_ids, eos_ids)
+                        sp_strip_eos = should_strip_same_path_rag_kl_eos(
+                            source=str(ex.get("source") or ""),
+                            gold_words=gold_words,
+                            concise_max_words=min(8, w20_direct_eos_max_body_words),
+                        )
+                        sp_labels = (
+                            _build_same_path_rag_kl_labels(len(q_ids), ans_ids, eos_ids)
+                            if sp_strip_eos
+                            else _build_same_path_rag_kl_labels(
+                                len(q_ids), ans_ids, eos_ids, strip_final_eos=False
+                            )
+                        )
                         sp_active = torch.tensor([sp_labels], dtype=torch.long, device=device)[:, 1:] != -100
                         if bool(sp_active.any()):
                             sp_s_out = peft_model(input_ids=sp_full_ids, use_cache=False)
@@ -7925,12 +8345,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                     del te_out
                             finally:
                                 if use_adapter_for_empty:
-                                    peft_model.set_adapter("default")
-                                    for p in trainable_params:
-                                        p.requires_grad_(True)
-                                    for pname, param in peft_model.named_parameters():
-                                        if ".teacher." in pname and param.requires_grad:
-                                            param.requires_grad_(False)
+                                    _restore_default_adapter_after_teacher()
                                 peft_model.train()
 
                             if empty_anchor_weight > 0.0:
@@ -8055,12 +8470,7 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                                 del tp_out
                         finally:
                             if use_pa_adapter:
-                                peft_model.set_adapter("default")
-                                for p in trainable_params:
-                                    p.requires_grad_(True)
-                                for pname, param in peft_model.named_parameters():
-                                    if ".teacher." in pname and param.requires_grad:
-                                        param.requires_grad_(False)
+                                _restore_default_adapter_after_teacher()
                         peft_model.train()
                         controller.set_off()
                         s_plain_out = peft_model(input_ids=pa_in, use_cache=False)
@@ -8208,6 +8618,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
                     "folded_base_model_dir": folded_base_model_dir,
                 },
                 summary_path=ckpt_dir / "checkpoint_summary.json",
+                compose_merged_init_adapter_dir=merged_init_adapter_path,
+                compose_global_layers=global_attn_layers if merged_init_adapter_path is not None else None,
             )
 
     controller.uninstall()
@@ -8463,12 +8875,19 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         "short_qa_eos_applied": short_qa_eos_applied,
         "w20_direct_eos_margin_weight": w20_direct_eos_margin_weight,
         "w20_direct_eos_margin_gamma": w20_direct_eos_margin_gamma,
+        "w20_direct_eos_max_body_words": w20_direct_eos_max_body_words,
+        "w20_direct_eos_skip_compound": w20_direct_eos_skip_compound,
         "w20_direct_eos_margin_applied": w20_direct_eos_margin_applied,
         "w20_abstain_token2_margin_weight": w20_abstain_token2_margin_weight,
         "w20_abstain_token2_margin_applied": w20_abstain_token2_margin_applied,
         "w20_first_factual_onset_ce_weight": w20_first_factual_onset_ce_weight,
+        "w20_onset_max_body_words": w20_onset_max_body_words,
+        "w20_concise_losses_prose_only": w20_concise_losses_prose_only,
         "w20_first_factual_onset_ce_applied": w20_first_factual_onset_ce_applied,
+        "long_ans_anti_eos_min_words": long_ans_anti_eos_min_words,
         "long_ans_anti_eos_applied": long_ans_anti_eos_applied,
+        "merge_init_adapter_before_global_only": merge_init_before_global_only,
+        "freeze_mlp_lora": freeze_mlp_lora,
         "slot0_distractor_ul_applied": slot0_distractor_ul_applied,
         "slot0_distractor_ul_fire_rate": round(
             float(slot0_distractor_ul_applied) / float(max(1, mix_telemetry["total_kept"])), 4
@@ -8511,6 +8930,8 @@ def train_mongrel_kv_lora(args: argparse.Namespace) -> Dict[str, Any]:
         out_dir / "adapter_final",
         final_meta,
         summary_path=out_dir / "train_summary.json",
+        compose_merged_init_adapter_dir=merged_init_adapter_path,
+        compose_global_layers=global_attn_layers if merged_init_adapter_path is not None else None,
     )
 
 
@@ -8714,11 +9135,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--anti-refusal-weight", type=float, default=0.0, help="Wave 9 T1 refusal-template UL weight on answerable rows, skipping token 0 'I' (default 0.0)")
     p.add_argument("--anti-refusal-prob", type=float, default=0.50, help="Probability of applying Wave 9 T1 refusal-template UL on eligible answerable rows (default 0.50)")
     p.add_argument("--short-qa-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing top-8 non-EOS continuations at final EOS on short gold answers (1..20 words) when p(EOS) < 0.5 (default 0.0)")
-    p.add_argument("--w20-direct-eos-margin-weight", type=float, default=0.0, help="W20 opt-in (#781/#783): direct stop-vs-continue EOS margin softplus(gamma - (LSE_eos - LSE_non_eos)) at final EOS on short gold answers (1..20 body words after leading [mem:ID]), ~111x stronger than short_qa_eos_weight (default 0.0)")
+    p.add_argument("--w20-direct-eos-margin-weight", type=float, default=0.0, help="W20 opt-in (#781/#783): direct stop-vs-continue EOS margin softplus(gamma - (LSE_eos - LSE_non_eos)) at final EOS on short gold answers, ~111x stronger than short_qa_eos_weight (default 0.0)")
     p.add_argument("--w20-direct-eos-margin-gamma", type=float, default=1.0, help="Target log-odds margin gamma for --w20-direct-eos-margin-weight (default 1.0)")
+    p.add_argument("--w20-direct-eos-max-body-words", type=int, default=20, help="Batch 9 (#1138): max post-citation body words eligible for --w20-direct-eos-margin-weight (default 20)")
+    p.add_argument("--w20-direct-eos-skip-compound", action="store_true", default=False, help="Batch 9 (#1138): skip direct_eos on compound/list/multi-symbol answers (',', ';', '[', ']', or >=2 copied symbols) and skip onset_ce on pure-numeral/bracket bodies")
+    p.add_argument("--w20-concise-losses-prose-only", action="store_true", default=False, help="Batch 9 (#1138/#1148): scope direct_eos and onset_ce strictly to source in {squad2_prose_qa, bridge2hop_prose_qa, commercial_concise_prose_qa, commercial_bridge2hop_prose_qa} (also skips onset_ce on pure-numeral/bracket bodies)")
     p.add_argument("--w20-abstain-token2-margin-weight", type=float, default=0.0, help="Batch 6 P0-4 opt-in (#999/#1001): 2nd-token abstention margin softplus(1.0 - (z_cannot - z_do)) after 'I' on unanswerable rows starting with 'I cannot', separating canonical unanswerability from generic privacy disclaimers (default 0.0)")
-    p.add_argument("--w20-first-factual-onset-ce-weight", type=float, default=0.0, help="Batch 6 opt-in (#1001): extra CE weight on the first 2 body tokens immediately after leading [mem:ID] on concise factual answers (<=8 body words), suppressing pre-span preambles (default 0.0)")
-    p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (>=200 words) (default 0.0)")
+    p.add_argument("--w20-first-factual-onset-ce-weight", type=float, default=0.0, help="Batch 6 opt-in (#1001): extra CE weight on the first 2 body tokens immediately after leading [mem:ID] on concise factual answers, suppressing pre-span preambles (default 0.0)")
+    p.add_argument("--w20-onset-max-body-words", type=int, default=8, help="Batch 9 (#1138): max post-citation body words eligible for --w20-first-factual-onset-ce-weight (default 8)")
+    p.add_argument("--long-ans-anti-eos-weight", type=float, default=0.0, help="Wave 9 T2 UL weight suppressing interior EOS on long gold answers (default 0.0)")
+    p.add_argument("--long-ans-anti-eos-min-words", type=int, default=200, help="Batch 9 (#1138/#1148): minimum post-citation body words eligible for --long-ans-anti-eos-weight (default 200; pass 9 or 21 to close the anti-EOS hole!)")
     p.add_argument("--distractor-page-dropout-prob", type=float, default=0.0, help="Wave 9 T3 probability of dropping each uncited distractor [mem:ID] block on answerable training docs (default 0.0)")
     p.add_argument("--doc-pack-order", choices=("forward", "u_shape", "mix_3way"), default="forward", help="Wave 13/14 opt-in: reorder [mem:ID] blocks in training docs to match eval pack order (default forward; mix_3way=40%% forward/40%% u_shape/20%% shuffle)")
     p.add_argument("--doc-pack-order-prob", type=float, default=None, help="Wave 13 opt-in: probability of applying --doc-pack-order per example (default: 1.0 when non-forward, else 0.0)")
@@ -8767,6 +9193,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--use-eval-packer", action="store_true", default=False, help="W20H opt-in: route training document packing through exact eval packer _pack_evidence_hits_within_budget (default False)")
     p.add_argument("--l23-kv-lr-scale", type=float, default=1.0, help="W20H opt-in: LR multiplier applied to donor L23 k_proj/v_proj LoRA params to counter 4x shared-KV fan-out (e.g. 0.25; default 1.0)")
     p.add_argument("--global-only-lora", action="store_true", default=False, help="W20G/W20H opt-in: attach LoRA strictly to global KV-owning layers (q/k/v/o_proj) and global shared-KV consumers (q/o_proj), leaving 100%% of SWA layers and MLPs frozen (default False)")
+    p.add_argument("--merge-init-adapter-before-global-only", action="store_true", default=False, help="Batch 9 (#1138): merge --init-adapter into base_model in-memory (zero 16 GB disk copy) before attaching fresh --global-only-lora, composing exact standalone PEFT checkpoints via rank_pattern/alpha_pattern")
+    p.add_argument("--freeze-mlp-lora", action="store_true", default=False, help="Batch 9 (#1138): exclude gate_proj/up_proj/down_proj MLP projections from non-global-only LoRA (freezing MLPs to protect local token priors like code_01)")
     p.add_argument("--pre-qat-oscar-rv", action="store_true", default=False, help="W20H opt-in: calibrate and fold pure-orthogonal OSCAR R_V (use_channel_scales=False) into base v_proj + consumer o_projs BEFORE LoRA/QAT, gated by BF16 cosine equivalence (default False)")
     p.add_argument("--pre-qat-oscar-rv-min-cos", type=float, default=0.9995, help="Minimum BF16 logit cosine required for --pre-qat-oscar-rv gate (default 0.9995)")
     p.add_argument("--pre-qat-oscar-rv-calib-docs", type=int, default=16, help="Number of train-only docs used to calibrate --pre-qat-oscar-rv (default 16)")
