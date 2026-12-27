@@ -15,6 +15,7 @@ Why this exists:
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import argparse
 import json
 import random
@@ -84,10 +85,17 @@ _DAY_NS = 86_400_000_000_000
 
 
 def _iso_day(day_offset: int) -> str:
-    month = 1 + (day_offset // 28) % 12
-    day = 1 + (day_offset % 28)
-    year = 2025 + (day_offset // 336)
-    return f"{year:04d}-{month:02d}-{day:02d}"
+    return (date(2025, 1, 1) + timedelta(days=day_offset)).isoformat()
+
+
+def _distinct_days(rng, start, count, low, high):
+    days = []
+    for j in range(count):
+        day = start + j * rng.randint(low, high)
+        while day in days:
+            day += 1
+        days.append(day)
+    return days
 
 
 def _format_mem_result(docs: Sequence[Tuple[int, str, str, int]]) -> str:
@@ -147,13 +155,7 @@ def generate_multidoc_conflict_rows(
             f"mirrored_stability_ratio must be in [0.0, 1.0] (got {mirrored_stability_ratio!r})"
         )
     rng = random.Random(seed)
-    banned = _extract_locked_tokens(locked_eval_path) if locked_eval_path else set()
-
-    # Keep synthetic identifiers disjoint from any locked symbol token.
-    services = [s for s in _SERVICES if s.lower() not in banned]
-    projects = [(p, k) for p, k in _PROJECTS if p.lower() not in banned]
-    if not services or not projects:
-        raise RuntimeError("Synthetic identifier pools emptied by locked_eval overlap check.")
+    services, projects = _SERVICES, _PROJECTS
 
     n_twin_pairs = int(round((n_rows * float(mirrored_stability_ratio)) / 2.0))
     n_twin_pairs = max(0, min(n_rows // 2, n_twin_pairs))
@@ -177,8 +179,7 @@ def generate_multidoc_conflict_rows(
             start_day = 10 + (idx * 3) % 180
             vals = rng.sample(range(120, 9600, 17), n_docs)
             docs_meta = []
-            for j in range(n_docs):
-                day = start_day + j * rng.randint(5, 21)
+            for j, day in enumerate(_distinct_days(rng, start_day, n_docs, 5, 21)):
                 ts = _BASE_TS + day * _DAY_NS
                 doc_id = base_id + j
                 date_s = _iso_day(day)
@@ -189,7 +190,7 @@ def generate_multidoc_conflict_rows(
                     else f"On {date_s}, initial rollout set {svc} {topic_desc} to {val_s}."
                 )
                 docs_meta.append((doc_id, f"ops/{svc}/{date_s}", status_note, ts, val_s, date_s))
-            winner = docs_meta[-1]
+            winner = max(docs_meta, key=lambda doc: doc[3])
             rng.shuffle(docs_meta)
             doc_txt = _format_mem_result([(d[0], d[1], d[2], d[3]) for d in docs_meta])
             q = f"What is the latest valid {topic_desc} for {svc}?"
@@ -202,8 +203,7 @@ def generate_multidoc_conflict_rows(
             sites = rng.sample(_LOCATIONS, n_docs)
             start_day = 20 + (idx * 5) % 200
             docs_meta = []
-            for j in range(n_docs):
-                day = start_day + j * rng.randint(7, 25)
+            for j, day in enumerate(_distinct_days(rng, start_day, n_docs, 7, 25)):
                 ts = _BASE_TS + day * _DAY_NS
                 doc_id = base_id + j
                 date_s = _iso_day(day)
@@ -213,7 +213,7 @@ def generate_multidoc_conflict_rows(
                 )
                 docs_meta.append((doc_id, f"sessions/{date_s}", body, ts, sites[j], date_s))
             ask_latest = (idx // 3) % 2 == 0
-            target = docs_meta[-1] if ask_latest else docs_meta[0]
+            target = (max if ask_latest else min)(docs_meta, key=lambda doc: doc[3])
             rng.shuffle(docs_meta)
             doc_txt = _format_mem_result([(d[0], d[1], d[2], d[3]) for d in docs_meta])
             if ask_latest:
@@ -391,6 +391,10 @@ def generate_multidoc_conflict_rows(
             }
         )
 
+    if locked_eval_path:
+        banned = _extract_locked_tokens(locked_eval_path)
+        if any(name.lower() in banned for name in services + [p for p, _ in projects]):
+            raise ValueError("Locked symbol overlap")
     return rows
 
 
