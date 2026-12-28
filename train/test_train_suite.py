@@ -30791,12 +30791,37 @@ class TestStripControlSpansPreservesFencedIndentation(unittest.TestCase):
         })
         exec(compile(ast.Module(body=[extract_node], type_ignores=[]), str(src_path), "exec"), ns)
         extract_fn = ns["_extract_from_sft_row"]
+        patch = "[mem:42100] diff --git a/f b/f\n@@ -1 +1 @@\n-    old\n+    new"
+        self.assertEqual(strip_fn(patch), patch)
+        self.assertEqual(strip_fn(patch + "<mem_noop/>"), patch)
+        self.assertEqual(extract_fn({"question": "Patch?", "doc_txt": patch, "answer": patch,
+                                     "source": "block_patch"})["answer"], patch)
         doc = '<mem_result>\n[mem:42100 state="active"]\ndef _wrap(s):\n    return f"<mem_result>{s}</mem_result>"\n[/mem:42100]\n</mem_result>'
         ok = extract_fn({"question": "Show _wrap", "doc_txt": doc, "answer": fenced_proto, "source": "block_implementation"})
         self.assertIsNotNone(ok)
         self.assertEqual(ok["answer"], fenced_proto)
         leaked = extract_fn({"question": "Show _wrap", "doc_txt": doc, "answer": "[mem:42100] <mem_result>leak</mem_result>", "source": "sft"})
         self.assertIsNone(leaked)
+
+    def test_format_mem_result_preserves_multiline_code_indentation(self) -> None:
+        from memory_protocol import format_mem_result
+
+        indented = "    pub fn detach_cluster_commit_log(&self) -> Result<()> {\n        Ok(())\n    }"
+        xml = format_mem_result(
+            [
+                {
+                    "id": 42100,
+                    "symbol_path": "lib.rs::detach_cluster_commit_log",
+                    "memory_kind": "code",
+                    "repo_id": "mongreldb",
+                    "valid_from_ts": 1741996800000000000,
+                    "state": "active",
+                    "score": 0.95,
+                    "content": indented,
+                }
+            ]
+        )
+        self.assertIn(f"\n{indented}\n[/mem:42100]", xml)
 
 
 if __name__ == "__main__":

@@ -151,10 +151,12 @@ SYMBOL_TOKEN_RE = re.compile(
 
 
 def _strip_control_spans(text: str) -> str:
-    """Strip protocol control spans while preserving indentation inside fenced code blocks."""
+    """Preserve whitespace in fenced blocks and raw cited multiline excerpts."""
     raw = text or ""
     if "```" not in raw:
         cleaned = CONTROL_SPAN_RE.sub(" ", raw)
+        if "\n" in cleaned.rstrip() and re.match(r"^\[mem:\d{5}\] ", cleaned):
+            return cleaned.strip()
         cleaned = re.sub(r"[ \t]+", " ", cleaned)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
         return cleaned.strip()
@@ -1989,13 +1991,16 @@ def _pack_doc_txt_with_eval_packer(
             k: _html.unescape(v)
             for k, v in re.findall(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"', hdr)
         }
-        body = _T3_BLOCK_BODY_CLOSE_RE.sub("", _T3_BLOCK_BODY_OPEN_RE.sub("", blk)).strip()
+        raw_body = re.sub(r"^\s*\[mem:[^\]]+\][ \t]*\r?\n?", "", blk)
+        raw_body = re.sub(r"\r?\n?[ \t]*\[/mem:[^\]]+\]\s*$", "", raw_body)
+        body_nl = raw_body.strip("\r\n")
+        body = body_nl if "\n" in body_nl else raw_body.strip()
         try:
             score_f = float(attrs.get("score", "0.1600"))
         except ValueError:
             score_f = 0.16
         try:
-            vf_i = int(attrs.get("valid_from", "1700000000000000000"))
+            vf_i = int(attrs.get("valid_from") or attrs.get("valid_from_ts") or "1700000000000000000")
         except ValueError:
             vf_i = 1700000000000000000
         hits.append(

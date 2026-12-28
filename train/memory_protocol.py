@@ -788,7 +788,9 @@ def format_mem_result(
             raw_state = str(item["state"])
         state = xml_escape_attr(raw_state)
         score = float(item.get("_score", item.get("score", 0.0)))
-        content = str(item.get("content", "")).strip()
+        raw_content = str(item.get("content", ""))
+        content_nl = raw_content.strip("\r\n")
+        content = content_nl if "\n" in content_nl else raw_content.strip()
         item_budget = (
             int(compact_tokens_per_item[i_idx])
             if (compact_tokens_per_item is not None and i_idx < len(compact_tokens_per_item))
