@@ -16349,3 +16349,133 @@ fn resolve_kv_page_from_store_rebases_singleton_page_with_nonzero_captured_origi
         );
     }
 }
+
+#[test]
+fn trailing_line_subject_and_truncated_citations_end_to_end_runtime_verification() {
+    use mindfall::runtime::format_turn_provenance;
+    use mindfall::store::MemoryInput;
+    use mindfall::verifier::VerificationOutcome;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let embedder_dyn: Arc<dyn mongreldb_core::EmbeddingProvider> = embedder.clone();
+    for (id, sym, body) in [
+        (1i64, "cfg/http", "http_port = 8080"),
+        (2i64, "cfg/grpc", "grpc_port = 9090"),
+    ] {
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: id,
+                symbol_path: sym.into(),
+                content: body.into(),
+                dense_vec: Some(embedder.embed_one(body)),
+                sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms("port", 1.0),
+                valid_from_ts: 1,
+                valid_to_ts: i64::MAX,
+                ingested_at: 1,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            })
+            .unwrap();
+    }
+
+    // 1. Trailing-line multi-citation, fenced code + trailing citation, and "Memory [mem:1]" subject prefix.
+    for (label, answer, expected_ids, expected_prov) in [
+        (
+            "trailing_multi",
+            "HTTP uses 8080 and gRPC uses 9090.\n[mem:1] [mem:2]",
+            vec![1i64, 2i64],
+            "[turn_provenance cited=1,2]",
+        ),
+        (
+            "fenced_plus_trailing",
+            "http_port = 8080\n```\nhttp_port = 8080\n```\n[mem:1]",
+            vec![1i64],
+            "[turn_provenance cited=1]",
+        ),
+        (
+            "memory_subject_prefix",
+            "Memory [mem:1] states that http_port is 8080.",
+            vec![1i64],
+            "[turn_provenance cited=1]",
+        ),
+    ] {
+        let script = format!("<mem_query mode=\"hybrid\" limit=\"5\">port</mem_query>{answer}");
+        let mut rt = MindfallRuntime::new(
+            Arc::clone(&store),
+            ScriptedLlamaBackend::from_script(&script),
+            Some(Arc::clone(&embedder_dyn)),
+            RuntimeConfig {
+                verify_post_generation: true,
+                ..Default::default()
+            },
+        );
+        let out = rt.run_turn("what ports?").unwrap();
+        assert_eq!(out.final_answer, answer, "{label}: final_answer mutated");
+        let trie = out
+            .citation_trie_audit
+            .as_ref()
+            .expect("citation_trie_audit");
+        assert_eq!(
+            trie.valid_citations, expected_ids,
+            "{label}: valid_citations"
+        );
+        assert!(
+            trie.unauthorized_citations.is_empty(),
+            "{label}: unauthorized"
+        );
+        assert_eq!(trie.malformed_count, 0, "{label}: malformed_count");
+        let attr = out.attribution_audit.as_ref().expect("attribution_audit");
+        assert!(attr.passed, "{label}: attribution_audit must pass");
+        assert_eq!(attr.grounding_rate, 1.0, "{label}: grounding_rate");
+        let ver = out.verification.as_ref().expect("verification");
+        assert_eq!(
+            ver.outcome,
+            VerificationOutcome::Verified,
+            "{label}: verification"
+        );
+        assert_eq!(
+            ver.resolved_citations, expected_ids,
+            "{label}: resolved_citations"
+        );
+        assert_eq!(
+            format_turn_provenance(&out).as_deref(),
+            Some(expected_prov),
+            "{label}: turn provenance"
+        );
+    }
+
+    // 2. Truncated/unclosed citation tail (`[mem:6`) must fail closed on trie + attribution audits.
+    let truncated_script =
+        "<mem_query mode=\"hybrid\" limit=\"5\">port</mem_query>HTTP port is 8080.\n[mem:1] [mem:6";
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script(truncated_script),
+        Some(Arc::clone(&embedder_dyn)),
+        RuntimeConfig {
+            verify_post_generation: true,
+            ..Default::default()
+        },
+    );
+    let out = rt.run_turn("what ports?").unwrap();
+    let trie = out
+        .citation_trie_audit
+        .as_ref()
+        .expect("citation_trie_audit");
+    assert_eq!(trie.valid_citations, vec![1]);
+    assert!(
+        trie.malformed_count >= 1,
+        "unclosed [mem:6 tail must increment malformed_count: {trie:?}"
+    );
+    let attr = out.attribution_audit.as_ref().expect("attribution_audit");
+    assert!(
+        !attr.passed,
+        "unclosed [mem:6 tail must fail closed in attribution_audit: {attr:?}"
+    );
+}

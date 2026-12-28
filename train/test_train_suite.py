@@ -30734,5 +30734,70 @@ class TestStep2PureWeightsPatch1432(unittest.TestCase):
             self.assertGreater(float(loss_w.item()), float(loss_unw.item()) + 0.3)
 
 
+class TestStripControlSpansPreservesFencedIndentation(unittest.TestCase):
+    def test_preserves_python_indentation_and_diff_context_inside_fences(self) -> None:
+        import ast
+        import re as _re
+
+        src_path = Path(__file__).resolve().parent / "train_approach2_mongrel_kv_lora.py"
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        fn_node = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_strip_control_spans"
+        )
+        ns = {
+            "re": _re,
+            "List": list,
+            "CONTROL_SPAN_RE": _re.compile(r"<mem_[^>]+>.*?</mem_[^>]+>|<mem_noop\s*/>", _re.S | _re.I),
+        }
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(src_path), "exec"), ns)
+        strip_fn = ns["_strip_control_spans"]
+
+        raw = (
+            "[mem:37201]   Here   is  the  patch:\n"
+            "```diff\n"
+            "--- a/foo.py\n"
+            "+++ b/foo.py\n"
+            "@@ -1,3 +1,4 @@\n"
+            " def f(x):\n"
+            "     if x > 0:\n"
+            "+        return x * 2\n"
+            "     return 0\n"
+            "```"
+        )
+        cleaned = strip_fn(raw)
+        self.assertTrue(cleaned.startswith("[mem:37201] Here is the patch:\n```diff\n"))
+        self.assertIn("\n     if x > 0:\n+        return x * 2\n     return 0\n```", cleaned)
+        self.assertEqual(strip_fn("[mem:12]   plain   prose   only  "), "[mem:12] plain prose only")
+
+        # Literal <mem_result> inside a complete fenced source block must be preserved verbatim.
+        fenced_proto = (
+            "[mem:42100]\n"
+            "```python\n"
+            "def _wrap(s):\n"
+            '    return f"<mem_result>{s}</mem_result>"\n'
+            "```"
+        )
+        self.assertEqual(strip_fn(fenced_proto), fenced_proto)
+
+        # Standalone _extract_from_sft_row admits fenced literal <mem_result> but rejects unfenced leaks.
+        extract_node = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_extract_from_sft_row"
+        )
+        ns.update({
+            "Dict": dict, "Any": object, "Optional": object, "Mapping": dict,
+            "_preserve_w20_example_metadata": lambda row, ex: ex,
+            "_format_standalone_chunks_as_doc_txt": lambda ch: "",
+            "find_mem_result_char_spans": lambda s: [],
+        })
+        exec(compile(ast.Module(body=[extract_node], type_ignores=[]), str(src_path), "exec"), ns)
+        extract_fn = ns["_extract_from_sft_row"]
+        doc = '<mem_result>\n[mem:42100 state="active"]\ndef _wrap(s):\n    return f"<mem_result>{s}</mem_result>"\n[/mem:42100]\n</mem_result>'
+        ok = extract_fn({"question": "Show _wrap", "doc_txt": doc, "answer": fenced_proto, "source": "block_implementation"})
+        self.assertIsNotNone(ok)
+        self.assertEqual(ok["answer"], fenced_proto)
+        leaked = extract_fn({"question": "Show _wrap", "doc_txt": doc, "answer": "[mem:42100] <mem_result>leak</mem_result>", "source": "sft"})
+        self.assertIsNone(leaked)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

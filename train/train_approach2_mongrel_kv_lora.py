@@ -151,10 +151,25 @@ SYMBOL_TOKEN_RE = re.compile(
 
 
 def _strip_control_spans(text: str) -> str:
-    cleaned = CONTROL_SPAN_RE.sub(" ", text or "")
-    cleaned = re.sub(r"[ \t]+", " ", cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned.strip()
+    """Strip protocol control spans while preserving indentation inside fenced code blocks."""
+    raw = text or ""
+    if "```" not in raw:
+        cleaned = CONTROL_SPAN_RE.sub(" ", raw)
+        cleaned = re.sub(r"[ \t]+", " ", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
+    parts = re.split(r"(```[^\n]*\n.*?\n```)", raw, flags=re.S)
+    out_parts: List[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            # Inside complete ```...``` block: preserve source code & literal tags verbatim.
+            out_parts.append(part)
+        else:
+            cleaned = CONTROL_SPAN_RE.sub(" ", part)
+            cleaned = re.sub(r"[ \t]+", " ", cleaned)
+            cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+            out_parts.append(cleaned)
+    return "".join(out_parts).strip()
 
 
 def _strip_mem_result_envelope(doc_txt: str) -> str:
@@ -365,7 +380,8 @@ def _extract_from_sft_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         doc_standalone = ""
     if not (q_standalone and a_raw and doc_standalone):
         return None
-    if "<mem_result" in a_raw.lower():
+    a_outside_fences = "".join(re.split(r"(```[^\n]*\n.*?\n```)", a_raw, flags=re.S)[::2])
+    if "<mem_result" in a_outside_fences.lower():
         return None
     ans_standalone = _strip_control_spans(a_raw)
     if not ans_standalone:
