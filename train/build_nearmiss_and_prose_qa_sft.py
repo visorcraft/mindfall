@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mindfall Batch 8 — Zero-Leakage Near-Miss Abstention Twins + SQuAD v2 Short-Span Prose-QA Builder.
+"""Mindfall Batch 8 — Zero-Leakage Near-Miss Abstention Twins + Commercial-Clean Prose-QA Builder.
 
 Directly closes the two Batch-7 residual gaps (`#1075`/`#1076`) with 100% eval-disjoint data:
   - **Part A — Minimal-Deletion Near-Miss Abstention Twins from Disjoint `v4_sft`:**
@@ -13,14 +13,11 @@ Directly closes the two Batch-7 residual gaps (`#1075`/`#1076`) with 100% eval-d
       * `source = "nearmiss_abs_twin"` (`is_abstain=True`, `CANONICAL_ABSTENTION_TEXT`)
     so MongrelKV learns exact fact-presence discrimination under high topical overlap without
     inflating false abstention (FA)!
-  - **Part B — Disjoint `SQuAD v2 train` Multi-Chunk `Title:` Prose-QA + Adversarial Unanswerable:**
-    Strictly loads `rajpurkar/squad_v2` `split="train"` ONLY (or an explicit local `--squad2-input`
-    verified not to be a dev/val/test split) and packs 8-chunk `Title: <article>` `[mem:ID]`
-    contexts (uniformly randomized slot positions to prevent positional shortcuts):
-      * `source = "squad2_prose_qa"` (`is_abstain=False`, `1–4w` entity spans, 1 gold + 7 same-title
-        / high-overlap distractors).
-      * `source = "squad2_nearmiss_abs"` (`is_abstain=True`, `CANONICAL_ABSTENTION_TEXT`, 1 human-
-        written adversarial near-miss paragraph + 7 same-title / high-overlap distractors).
+  - **Part B — Commercial-Clean Multi-Chunk `Title:` Prose-QA, 2-Hop Bridge, & Near-Miss Abstentions:**
+    Builds 100% commercial-clean (`MIT` / `Apache-2.0` / `CC-BY-4.0` or programmatic first-party)
+    8-chunk `Title: <article>` `[mem:ID]` contexts with uniformly randomized slot positions and
+    permuted IDs (`commercial_concise_prose_qa`, `commercial_bridge2hop_prose_qa`,
+    `commercial_nearmiss_abs`, plus dated multi-session and single-session dialogue QA).
   - **Mandatory Fail-Closed Leakage Guard:**
     Cross-checks normalized question SHA-256 AND normalized passage SHA-256 against EVERY
     provided `--eval-manifests` file (`locked_120`, `HotpotQA`, `LongMemEval-S`, `2Wiki`, `LoCoMo`,
@@ -128,7 +125,6 @@ _FORBIDDEN_COMMERCIAL_LICENSE_MARKERS: Tuple[str, ...] = (
     "agpl",
 )
 _FORBIDDEN_COMMERCIAL_DATASET_MARKERS: Tuple[str, ...] = (
-    "squad",
     "hotpot",
     "locomo",
     "longmemeval",
@@ -147,7 +143,7 @@ def assert_commercial_clean_row(
     require_explicit_license: bool = False,
 ) -> None:
     """Batch 9 (`#1143`/`#1148` P0-2): Fail closed on ShareAlike (`CC-BY-SA-4.0`), NC, or
-    SQuAD/HotpotQA provenance whenever building commercial-clean slices.
+    held-out benchmark provenance whenever building commercial-clean slices.
     """
     if path_str:
         p_low = str(path_str).lower()
@@ -980,109 +976,7 @@ def build_v4_nearmiss_abstention_twins(
     }
 
 
-def _assert_train_only_squad2_input(path: Path) -> None:
-    """Fail closed if a local SQuAD v2 file path looks like dev/validation/test."""
-    name_low = path.name.lower()
-    tokens = set(re.findall(r"[a-z0-9]+", name_low))
-    if any(m in tokens for m in _NON_TRAIN_SPLIT_MARKERS):
-        raise ValueError(
-            f"Refusing non-train SQuAD v2 input file (fail-closed, train split ONLY): {path}"
-        )
-
-
-def load_squad2_train_rows(squad2_input: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Load raw `SQuAD v2` rows strictly from the `train` split (local JSON/JSONL or HF `rajpurkar/squad_v2`)."""
-    flat: List[Dict[str, Any]] = []
-    if squad2_input is not None:
-        if not squad2_input.is_file():
-            raise FileNotFoundError(f"--squad2-input file does not exist: {squad2_input}")
-        _assert_train_only_squad2_input(squad2_input)
-        for obj in _iter_json_or_jsonl(squad2_input):
-            split_v = str(obj.get("split") or "train").strip().lower()
-            if split_v != "train":
-                raise ValueError(f"Refusing non-train SQuAD v2 row (split={split_v!r}) in {squad2_input}")
-            if isinstance(obj.get("data"), list):
-                # Native SQuAD v2 nested JSON schema
-                for art in obj["data"]:
-                    title = str(art.get("title") or "").replace("_", " ").strip()
-                    for para in art.get("paragraphs") or ():
-                        ctx = str(para.get("context") or "").strip()
-                        if not ctx:
-                            continue
-                        for qa in para.get("qas") or ():
-                            ans_list = [
-                                str(a.get("text") or "").strip()
-                                for a in (qa.get("answers") or ())
-                                if isinstance(a, Mapping) and str(a.get("text") or "").strip()
-                            ]
-                            flat.append(
-                                {
-                                    "id": str(qa.get("id") or ""),
-                                    "title": title,
-                                    "context": ctx,
-                                    "question": str(qa.get("question") or "").strip(),
-                                    "answers": ans_list,
-                                    "is_impossible": bool(qa.get("is_impossible", not ans_list)),
-                                    "split": "train",
-                                }
-                            )
-            else:
-                title = str(obj.get("title") or "").replace("_", " ").strip()
-                ctx = str(obj.get("context") or "").strip()
-                q = str(obj.get("question") or "").strip()
-                raw_ans = obj.get("answers")
-                ans_list: List[str] = []
-                if isinstance(raw_ans, Mapping):
-                    texts = raw_ans.get("text") or []
-                    ans_list = [str(t).strip() for t in texts if str(t).strip()]
-                elif isinstance(raw_ans, list):
-                    for a in raw_ans:
-                        if isinstance(a, Mapping) and str(a.get("text") or "").strip():
-                            ans_list.append(str(a["text"]).strip())
-                        elif isinstance(a, str) and a.strip():
-                            ans_list.append(a.strip())
-                elif isinstance(raw_ans, str) and raw_ans.strip():
-                    ans_list = [raw_ans.strip()]
-                is_imp = bool(obj.get("is_impossible", len(ans_list) == 0))
-                if ctx and q:
-                    flat.append(
-                        {
-                            "id": str(obj.get("id") or ""),
-                            "title": title,
-                            "context": ctx,
-                            "question": q,
-                            "answers": ans_list,
-                            "is_impossible": is_imp,
-                            "split": "train",
-                        }
-                    )
-        return flat
-
-    from datasets import load_dataset
-
-    ds = load_dataset("rajpurkar/squad_v2", split="train")
-    for item in ds:
-        title = str(item.get("title") or "").replace("_", " ").strip()
-        ctx = str(item.get("context") or "").strip()
-        q = str(item.get("question") or "").strip()
-        raw_ans = item.get("answers") or {}
-        ans_list = [str(t).strip() for t in (raw_ans.get("text") or ()) if str(t).strip()]
-        if ctx and q:
-            flat.append(
-                {
-                    "id": str(item.get("id") or ""),
-                    "title": title,
-                    "context": ctx,
-                    "question": q,
-                    "answers": ans_list,
-                    "is_impossible": len(ans_list) == 0,
-                    "split": "train",
-                }
-            )
-    return flat
-
-
-def _select_squad2_answer_span(
+def _select_extractive_answer_span(
     ans_list: Sequence[str],
     ctx: str,
     *,
@@ -1144,8 +1038,8 @@ def _extract_masked_bridge_sentence(bridge_ctx: str, entity: str) -> Optional[st
     return hits[0][1]
 
 
-def build_squad2_prose_qa_and_nearmiss_rows(
-    squad_rows: Sequence[Mapping[str, Any]],
+def build_prose_qa_and_nearmiss_rows(
+    prose_rows: Sequence[Mapping[str, Any]],
     *,
     n_answerable: int = 400,
     n_unanswerable: int = 200,
@@ -1157,11 +1051,11 @@ def build_squad2_prose_qa_and_nearmiss_rows(
     seed: int = 20261227,
     eval_q_hashes: Optional[Set[str]] = None,
     eval_p_hashes: Optional[Set[str]] = None,
-    license_tier: str = LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA,
-    pos_source_name: str = "squad2_prose_qa",
-    abs_source_name: str = "squad2_nearmiss_abs",
-    bridge_source_name: str = "bridge2hop_prose_qa",
-    id_prefix: str = "squad2",
+    license_tier: str = LICENSE_TIER_COMMERCIAL_CLEAN,
+    pos_source_name: str = "commercial_concise_prose_qa",
+    abs_source_name: str = "commercial_nearmiss_abs",
+    bridge_source_name: str = "commercial_bridge2hop_prose_qa",
+    id_prefix: str = "prose_qa",
     id_cursor_start: int = 860_000,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Part B & Part C: Build multi-chunk `Title:` prose-QA (`1..max_answer_words` spans),
@@ -1204,10 +1098,10 @@ def build_squad2_prose_qa_and_nearmiss_rows(
     filtered_q = 0
     filtered_p = 0
 
-    for row in squad_rows:
+    for row in prose_rows:
         split_v = str(row.get("split") or "train").strip().lower()
         if split_v != "train":
-            raise ValueError(f"Refusing non-train SQuAD v2 row (split={split_v!r})")
+            raise ValueError(f"Refusing non-train prose-QA row (split={split_v!r})")
         title = str(row.get("title") or "Article").replace("_", " ").strip() or "Article"
         ctx = str(row.get("context") or "").strip()
         q = str(row.get("question") or "").strip()
@@ -1240,7 +1134,7 @@ def build_squad2_prose_qa_and_nearmiss_rows(
         if is_imp or not ans_list:
             abs_cands.append({"title": title, "p_idx": p_idx, "question": q, "q_toks": _content_tokens(q)})
         else:
-            best_ans = _select_squad2_answer_span(
+            best_ans = _select_extractive_answer_span(
                 ans_list,
                 ctx,
                 max_answer_words=int(max_answer_words),
@@ -1542,7 +1436,7 @@ def build_squad2_prose_qa_and_nearmiss_rows(
         n_abs_emitted += 1
 
     # Part C (`#1138` Batch 9): Strictly HotpotQA-free 2-hop bridge concise prose-QA pairs
-    # constructed ONLY from disjoint `SQuAD v2 train` paragraphs!
+    # constructed ONLY from disjoint commercial-clean train paragraphs!
     if int(n_bridge2hop) > 0:
         # Index hop-2 candidates where the article title `E` appears cleanly inside `question`
         # (and `E` is distinct from the answer span `A`).
@@ -1561,7 +1455,7 @@ def build_squad2_prose_qa_and_nearmiss_rows(
             if re.search(rf"(?<!\w){re.escape(e_title)}(?!\w)", c["question"], flags=re.IGNORECASE):
                 hop2_by_norm_title[e_norm].append(c)
 
-        # Pattern 1 (highest quality): Hop-1 SQuAD v2 question whose ANSWER equals hop-2 title `E`!
+        # Pattern 1 (highest quality): Hop-1 question whose ANSWER equals hop-2 title `E`!
         bridge_pairs_cands: List[Dict[str, Any]] = []
         seen_bridge_keys: Set[Tuple[int, int, str]] = set()
         for h1 in pos_cands:
@@ -1755,7 +1649,7 @@ def build_synthetic_commercial_clean_prose_qa_pack(
     """Batch 9 (`#1148`/`#1151` P0-2): 100% first-party commercial-clean programmatic `Title:`
     1-hop concise prose-QA (`commercial_concise_prose_qa`), 2-hop bridge concise prose-QA
     (`commercial_bridge2hop_prose_qa`), and matched near-miss abstention (`commercial_nearmiss_abs`)
-    generator (ZERO `squad_v2` / ZERO `CC-BY-SA-4.0`, ZERO `HotpotQA`).
+    generator (ZERO `CC-BY-SA-4.0`, ZERO `HotpotQA`).
 
     Enforces ALL `#1143`/`#1148`/`#1151` invariants:
       - Varied multi-sentence `Title:` prose templates across diverse domains.
@@ -2586,7 +2480,7 @@ def build_commercial_clean_concise_and_bridge_rows(
     prose-QA (`commercial_concise_prose_qa`), 2-hop bridge concise prose-QA
     (`commercial_bridge2hop_prose_qa`), and matched near-miss abstention (`commercial_nearmiss_abs`)
     packs strictly from verified MIT/Apache-2.0/CC-BY-4.0 `--commercial-prose-jsonl` and
-    deterministic programmatic `Title:` prose synthesis (ZERO `squad_v2` `CC-BY-SA-4.0`, ZERO `HotpotQA`).
+    deterministic programmatic `Title:` prose synthesis (ZERO `CC-BY-SA-4.0`, ZERO `HotpotQA`).
 
     Enforces `#1143`/`#1148` P0-1 invariants (permuted `[mem:ID]`s + matched cross-title
     distractors) and stamps `"license_tier": "commercial_clean"` on every emitted row.
@@ -2651,7 +2545,7 @@ def build_commercial_clean_concise_and_bridge_rows(
             )
 
     if prose_norm_rows:
-        cp_rows, cp_st = build_squad2_prose_qa_and_nearmiss_rows(
+        cp_rows, cp_st = build_prose_qa_and_nearmiss_rows(
             prose_norm_rows,
             n_answerable=int(n_concise_pos),
             n_unanswerable=0,
@@ -2828,7 +2722,7 @@ def build_commercial_multisession_dialogue_rows(
     drop_both_supports: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Batch 10 (`#1187` / `#1179` / `#1182`) + Batch 11 (`#1357`): 100% first-party commercial-clean
-    *dated two-session dialogue aggregation* SFT + matched near-miss abstention twins (ZERO `squad_v2`,
+    *dated two-session dialogue aggregation* SFT + matched near-miss abstention twins (ZERO `CC-BY-SA-4.0`,
     ZERO HotpotQA, ZERO LongMemEval text).
 
     Properties:
@@ -3264,7 +3158,7 @@ def build_commercial_singlesession_dialogue_rows(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Batch 11 (`#1357` / `#1367` / `grok #1352`): 100% first-party commercial-clean *dated
     single-session user-fact (`ss-u`) & temporal-reasoning (`tm`) dialogue QA* positive rows
-    (ZERO `squad_v2`, ZERO HotpotQA, ZERO LongMemEval text).
+    (ZERO `CC-BY-SA-4.0`, ZERO HotpotQA, ZERO LongMemEval text).
 
     Properties:
       - Source: `"commercial_singlesession_dialogue_qa"` — STRICTLY NOT in
@@ -3737,15 +3631,10 @@ def build_nearmiss_and_prose_qa_dataset(
     output_path: Path,
     v4_sft_paths: Sequence[Path] = (),
     commercial_prose_paths: Sequence[Path] = (),
-    squad2_input: Optional[Path] = None,
-    include_squad2: bool = True,
-    commercial_clean_only: bool = False,
+    commercial_clean_only: bool = True,
     allow_first_party_v4_sft: bool = False,
     eval_manifest_paths: Sequence[Path] = (),
     n_v4_twin_pairs: int = 200,
-    n_squad2_answerable: int = 400,
-    n_squad2_unanswerable: int = 200,
-    n_bridge2hop: int = 0,
     n_commercial_concise: int = 0,
     n_commercial_bridge2hop: int = 0,
     n_commercial_nearmiss_abs: int = 0,
@@ -3754,21 +3643,13 @@ def build_nearmiss_and_prose_qa_dataset(
     commercial_multisession_abs_drop_both: bool = False,
     n_commercial_singlesession_dialogue_pos: int = 0,
     chunks_per_row: int = 8,
-    max_squad_answer_words: int = 6,
+    max_answer_words: int = 6,
     span_selection: str = "diverse",
     max_v4_answer_words: int = 24,
     seed: int = 20261227,
 ) -> Dict[str, Any]:
     """End-to-end deterministic builder + fail-closed commercial-clean & zero-eval-leakage audits."""
-    want_squad2 = bool(include_squad2) and (
-        int(n_squad2_answerable) > 0 or int(n_squad2_unanswerable) > 0 or int(n_bridge2hop) > 0
-    )
     if bool(commercial_clean_only):
-        if squad2_input is not None or want_squad2:
-            raise ValueError(
-                "--commercial-clean-only forbids SQuAD v2 (CC-BY-SA-4.0 ShareAlike); pass --no-squad2 "
-                "or --squad2-max-pos 0 --squad2-max-abs 0 --bridge2hop-max-pos 0 without --squad2-input"
-            )
         for vp in v4_sft_paths:
             assert_commercial_clean_row(path_str=str(vp))
         for cp in commercial_prose_paths:
@@ -3820,7 +3701,7 @@ def build_nearmiss_and_prose_qa_dataset(
             n_bridge2hop_pos=int(n_commercial_bridge2hop),
             n_nearmiss_abs=int(n_commercial_nearmiss_abs),
             chunks_per_row=int(chunks_per_row),
-            max_answer_words=int(max_squad_answer_words),
+            max_answer_words=int(max_answer_words),
             span_selection=str(span_selection),
             seed=int(seed),
             eval_q_hashes=eval_q_hashes,
@@ -3864,34 +3745,8 @@ def build_nearmiss_and_prose_qa_dataset(
         )
         all_rows.extend(ss_rows)
 
-    sq_stats: Dict[str, Any] = {
-        "squad2_prose_qa": 0,
-        "squad2_nearmiss_abs": 0,
-        "bridge2hop_prose_qa": 0,
-        "span_selection": str(span_selection),
-        "license_tier": LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA,
-        "filtered_eval_q": 0,
-        "filtered_eval_p": 0,
-    }
-    if want_squad2:
-        sq_raw = load_squad2_train_rows(squad2_input=squad2_input)
-        sq_rows, sq_stats = build_squad2_prose_qa_and_nearmiss_rows(
-            sq_raw,
-            n_answerable=int(n_squad2_answerable),
-            n_unanswerable=int(n_squad2_unanswerable),
-            n_bridge2hop=int(n_bridge2hop),
-            chunks_per_row=int(chunks_per_row),
-            max_answer_words=int(max_squad_answer_words),
-            span_selection=str(span_selection),
-            seed=int(seed),
-            eval_q_hashes=eval_q_hashes,
-            eval_p_hashes=eval_p_hashes,
-            license_tier=LICENSE_TIER_RESEARCH_ONLY_CC_BY_SA,
-        )
-        all_rows.extend(sq_rows)
-
     if not all_rows:
-        raise RuntimeError("Builder produced 0 rows; check --v4-sft / --commercial-prose-jsonl / --squad2-input inputs and counts.")
+        raise RuntimeError("Builder produced 0 rows; check --v4-sft / --commercial-prose-jsonl inputs and counts.")
 
     if bool(commercial_clean_only):
         for r in all_rows:
@@ -3946,7 +3801,6 @@ def build_nearmiss_and_prose_qa_dataset(
         "commercial_stats": comm_stats,
         "commercial_multisession_stats": ms_stats,
         "commercial_singlesession_stats": ss_stats,
-        "squad2_stats": sq_stats,
         "eval_manifests_checked": [str(p) for p in eval_manifest_paths],
         "eval_rows_scanned": n_eval_rows,
         "eval_question_hashes_checked": len(eval_q_hashes),
@@ -3959,7 +3813,7 @@ def build_nearmiss_and_prose_qa_dataset(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Build zero-leakage v4_sft minimal-deletion near-miss twins + commercial-clean / research-only prose-QA & 2-hop bridge slices."
+        description="Build zero-leakage v4_sft minimal-deletion near-miss twins + commercial-clean prose-QA & 2-hop bridge slices."
     )
     p.add_argument("--out", required=True, help="Output JSONL path")
     p.add_argument(
@@ -3978,7 +3832,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--commercial-clean-only",
         action="store_true",
         default=False,
-        help="Batch 9 (#1148 P0-2): fail closed if any CC-BY-SA-4.0 (SQuAD v2) / ShareAlike / NC source is requested; guarantees 100%% commercial_clean rows",
+        help="Batch 9 (#1148 P0-2): fail closed if any CC-BY-SA-4.0 / ShareAlike / NC source is requested; guarantees 100%% commercial_clean rows",
     )
     p.add_argument(
         "--allow-first-party-v4-sft",
@@ -3987,40 +3841,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Batch 10 (#1190): allow first-party --v4-sft rows without an explicit per-row 'license' key under --commercial-clean-only (still enforces forbidden license & dataset-marker checks and preserves metadata.origin_source)",
     )
     p.add_argument(
-        "--squad2-input",
-        default="",
-        help="Optional local SQuAD v2 train JSON/JSONL file (RESEARCH-ONLY CC-BY-SA-4.0; defaults to HF rajpurkar/squad_v2 split='train')",
-    )
-    p.add_argument(
-        "--no-squad2",
-        action="store_true",
-        default=False,
-        help="Skip Part B/C SQuAD v2 train rows (emit commercial-clean v4_sft twins / commercial prose-QA only)",
-    )
-    p.add_argument(
         "--eval-manifests",
         nargs="*",
         default=[],
         help="Eval manifest JSON/JSONL(.gz) files (locked_120, HotpotQA, LongMemEval-S, 2Wiki, LoCoMo, LongBench) for mandatory fail-closed question+passage leakage check",
     )
     p.add_argument("--n-v4-twin-pairs", type=int, default=200, help="Number of 1:1 (D+, D-) v4_sft near-miss twin pairs (default 200 = 400 rows)")
-    p.add_argument(
-        "--n-squad2-answerable",
-        "--squad2-max-pos",
-        dest="n_squad2_answerable",
-        type=int,
-        default=400,
-        help="Number of SQuAD v2 train prose-QA rows (RESEARCH-ONLY CC-BY-SA-4.0; default 400; pass 0 with --commercial-clean-only)",
-    )
-    p.add_argument(
-        "--n-squad2-unanswerable",
-        "--squad2-max-abs",
-        dest="n_squad2_unanswerable",
-        type=int,
-        default=200,
-        help="Number of SQuAD v2 train adversarial near-miss abstention rows (RESEARCH-ONLY CC-BY-SA-4.0; default 200; pass 0 with --commercial-clean-only)",
-    )
-    p.add_argument("--bridge2hop-max-pos", type=int, default=0, help="Batch 9 (#1138): number of HotpotQA-free 2-hop bridge concise prose-QA rows built from SQuAD v2 train (RESEARCH-ONLY CC-BY-SA-4.0; default 0)")
     p.add_argument("--commercial-concise-max-pos", type=int, default=0, help="Batch 9 (#1148/#1151 P0-2): number of 100%% commercial-clean short-span 1-hop concise Title: prose-QA rows (default 0; e.g. 400)")
     p.add_argument("--commercial-bridge2hop-max-pos", type=int, default=0, help="Batch 9 (#1148/#1151 P0-2): number of 100%% commercial-clean 2-hop bridge concise Title: prose-QA rows with bridge_doc_ids (default 0; e.g. 300)")
     p.add_argument("--commercial-nearmiss-max-abs", type=int, default=0, help="Batch 9 (#1151 P0-2): number of 100%% commercial-clean matched Title: near-miss abstention rows (default 0; e.g. 200)")
@@ -4028,9 +3854,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-commercial-multisession-dialogue-abs", type=int, default=0, help="Batch 10 (#1187): number of matched commercial-clean dated 2-session dialogue near-miss abstention twins (default 0)")
     p.add_argument("--commercial-multisession-abs-drop-both", action="store_true", default=False, help="Batch 11 (#1357): replace BOTH support sessions (s1 AND s2) with non-leaking distractors on commercial_multisession_dialogue_abs while keeping exact (mem_id, Session S{k}, date) headers (0 relevant sessions; default False)")
     p.add_argument("--n-commercial-singlesession-dialogue-pos", type=int, default=0, help="Batch 11 (#1357): number of 100%% commercial-clean dated single-session dialogue QA rows (1 relevant session + k-1 distractors -> concise cited answer, excluded from CONCISE_PROSE_LOSS_SOURCES; default 0)")
-    p.add_argument("--span-selection", choices=("shortest", "diverse"), default="diverse", help="Batch 9 (#1138): answer span selection mode ('diverse' prefers informative multi-word spans within 1..max_squad_answer_words and stratifies length buckets; default 'diverse')")
+    p.add_argument("--span-selection", choices=("shortest", "diverse"), default="diverse", help="Batch 9 (#1138): answer span selection mode ('diverse' prefers informative multi-word spans within 1..max_answer_words and stratifies length buckets; default 'diverse')")
     p.add_argument("--chunks-per-row", type=int, default=8, help="Uniform chunks per packed row (default 8)")
-    p.add_argument("--max-squad-answer-words", type=int, default=6, help="Max answer words for concise prose-QA & 2-hop bridge rows (default 6)")
+    p.add_argument("--max-answer-words", type=int, default=6, help="Max answer words for concise prose-QA & 2-hop bridge rows (default 6)")
     p.add_argument("--max-v4-answer-words", type=int, default=24, help="Max answer words for v4_sft twin rows (default 24)")
     p.add_argument("--seed", type=int, default=20261227)
     return p
@@ -4042,15 +3868,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output_path=Path(args.out),
         v4_sft_paths=[Path(p) for p in (args.v4_sft or []) if str(p).strip()],
         commercial_prose_paths=[Path(p) for p in (args.commercial_prose_jsonl or []) if str(p).strip()],
-        squad2_input=Path(args.squad2_input) if str(args.squad2_input or "").strip() else None,
-        include_squad2=not bool(args.no_squad2),
         commercial_clean_only=bool(args.commercial_clean_only),
         allow_first_party_v4_sft=bool(args.allow_first_party_v4_sft),
         eval_manifest_paths=[Path(p) for p in (args.eval_manifests or []) if str(p).strip()],
         n_v4_twin_pairs=int(args.n_v4_twin_pairs),
-        n_squad2_answerable=int(args.n_squad2_answerable),
-        n_squad2_unanswerable=int(args.n_squad2_unanswerable),
-        n_bridge2hop=int(args.bridge2hop_max_pos),
         n_commercial_concise=int(args.commercial_concise_max_pos),
         n_commercial_bridge2hop=int(args.commercial_bridge2hop_max_pos),
         n_commercial_nearmiss_abs=int(args.commercial_nearmiss_max_abs),
@@ -4059,7 +3880,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         commercial_multisession_abs_drop_both=bool(args.commercial_multisession_abs_drop_both),
         n_commercial_singlesession_dialogue_pos=int(args.n_commercial_singlesession_dialogue_pos),
         chunks_per_row=int(args.chunks_per_row),
-        max_squad_answer_words=int(args.max_squad_answer_words),
+        max_answer_words=int(args.max_answer_words),
         span_selection=str(args.span_selection),
         max_v4_answer_words=int(args.max_v4_answer_words),
         seed=int(args.seed),

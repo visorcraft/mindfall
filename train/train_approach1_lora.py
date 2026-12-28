@@ -1696,7 +1696,6 @@ def _mirror_to_drive(local_dir: Path, drive_dir: Optional[Path]) -> None:
 # ---------------------------------------------------------------------------
 
 CONCISE_PROSE_LOSS_SOURCES: Tuple[str, ...] = (
-    "squad2_prose_qa",
     "bridge2hop_prose_qa",
     "commercial_concise_prose_qa",
     "commercial_bridge2hop_prose_qa",

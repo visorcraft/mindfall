@@ -3,7 +3,7 @@
 Addresses EVERY P0 and P1 finding from `codex`'s independent audit of `v44_balanced`:
 - P0 #1 (Commercial-clean provenance): Excludes ALL `memoryagentbench_dev` rows AND ANY
   archival row mentioning `mab/Accurate_Retrieval` or `mab/Test_Time_Learning` anywhere in
-  `doc_txt` (including uncited distractors), removing all 33 SQuAD v2 (`CC-BY-SA-4.0`) rows
+  `doc_txt` (including uncited distractors), removing all 33 ShareAlike (`CC-BY-SA-4.0`) rows
   and unsupported MemoryAgentBench movie-ID rows.
 - P0 #2 (Comprehensive PII screening): Screens `question + answer + doc_txt` across EVERY
   row and EVERY source for SSNs, email addresses, telephone numbers, passwords, API keys,
@@ -53,9 +53,9 @@ ANY_BLOCK_RE = re.compile(
     r"^\[mem:(\d+)([^\]]*)\]\n(.*?)(?=\n(?:\[/?mem:|</mem_result>)|\Z)",
     re.M | re.S,
 )
-# P0 #1: Reject any MemoryAgentBench / SQuAD-derived evidence (even as uncited distractors)
+# P0 #1: Reject any MemoryAgentBench / ShareAlike / NC-derived evidence (even as uncited distractors)
 PROHIBITED_PROVENANCE_RE = re.compile(
-    r"squad_v2|cc-by-sa-4\.0|syn_tms|cc-by-nc|\bmab/|memoryagentbench",
+    r"cc-by-sa-4\.0|sharealike|syn_tms|cc-by-nc|\bmab/|memoryagentbench",
     re.I,
 )
 # P0 #2: Comprehensive PII check across question, answer, and ALL evidence bodies

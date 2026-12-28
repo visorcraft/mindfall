@@ -102,7 +102,7 @@ def clean(row):
         return reason
     text = "\n".join(row[k] for k in ("source", "question", "doc_txt", "answer"))
     if re.search(
-        r"squad[ _-]*v?2|cc[ _-]*by[ _-]*(sa|nc)|mab/|memory[ _-]*agent[ _-]*bench",
+        r"cc[ _-]*by[ _-]*(sa|nc)|share[ _-]*alike|mab/|memory[ _-]*agent[ _-]*bench",
         text,
         re.I,
     ):

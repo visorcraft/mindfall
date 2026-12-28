@@ -233,10 +233,10 @@ ALL_PAIR_KINDS: Tuple[str, ...] = (
 EXTRA_NEARMISS_PROSE_SOURCES: Tuple[str, ...] = (
     "nearmiss_pos_twin",
     "nearmiss_abs_twin",
-    "squad2_prose_qa",
-    "squad2_nearmiss_abs",
+    "commercial_concise_prose_qa",
+    "commercial_nearmiss_abs",
 )
-NEARMISS_ABSTAIN_SOURCES: Set[str] = {"nearmiss_abs_twin", "squad2_nearmiss_abs"}
+NEARMISS_ABSTAIN_SOURCES: Set[str] = {"nearmiss_abs_twin", "commercial_nearmiss_abs"}
 
 
 def parse_allowed_pair_kinds(spec: str) -> Set[str]:
@@ -877,7 +877,7 @@ DEFAULT_QUOTA_SLOT_WEIGHTS: Dict[str, int] = {
 def classify_quota_microbatch_slot(rec: Mapping[str, Any]) -> str:
     """Assign a Phase B record to one of the 5 balanced-quota microbatch buckets (`#933`/`#934`).
 
-    High-overlap near-miss abstentions (`nearmiss_abs_twin`, `squad2_nearmiss_abs`) route to
+    High-overlap near-miss abstentions (`nearmiss_abs_twin`, `commercial_nearmiss_abs`) route to
     the dedicated `tms_abs` abstention slot so they receive guaranteed per-step representation
     even when `ZERO syn_tms` is active (`#1076` Batch 8).
     """

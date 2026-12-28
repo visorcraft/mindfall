@@ -26,7 +26,7 @@ flowchart LR
    - Before allocating GPU time, run the exact trainer argument parser (`allow_abbrev=False`) and a deterministic CPU dataset/abstain/code/OOD/padding replay using the target model tokenizer.
    - Run `trial-db check` against the per-model embedded MongrelDB partition (`db/{bolt,cascade3,qwen4}/`) so retired hypotheses (`HYP-*`) and duplicate micro-sweeps fail closed.
 2. **Commercial-clean and zero-leakage data discipline:**
-   - All training artifacts must pass automated duplicate, PII, prohibited-license (zero `squad_v2` / `CC-BY-SA-4.0` / `mab/*`), and 8-gram overlap checks against every evaluation benchmark (`LongMemEval-S`, `Locked-120`, `HotpotQA-500`, `Suite 1` same-dist/OOD, `Unseen OOD`). See [v44_training_data.md](v44_training_data.md).
+   - All training artifacts must pass automated duplicate, PII, prohibited-license (zero `CC-BY-SA-4.0` / `CC-BY-NC` / `mab/*`), and 8-gram overlap checks against every evaluation benchmark (`LongMemEval-S`, `Locked-120`, `HotpotQA-500`, `Suite 1` same-dist/OOD, `Unseen OOD`). See [v44_training_data.md](v44_training_data.md).
 3. **Strict evaluation parity (zero proxy shortcuts):**
    - LongMemEval-S always runs all `500/500` unmodified questions with `inv=0` under the official Wu et al. (ICLR 2025) prompts using local HF `Qwen/Qwen2.5-14B-Instruct` (`--judge-backend hf`).
    - `Locked-120` always runs canonical `--suite2-chat-template` on contiguous `locked_120_rust_tiered_v1.jsonl` with `--repeat-penalty 1.0`.

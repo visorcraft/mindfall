@@ -941,11 +941,9 @@ def build_stratified_nearmiss_prose_qa_pool(
         "commercial_bridge2hop_prose_qa",
         "bridge2hop_prose_qa",
         "commercial_concise_prose_qa",
-        "squad2_prose_qa",
         "commercial_nearmiss_abs",
         "nearmiss_abs_twin",
         "nearmiss_pos_twin",
-        "squad2_nearmiss_abs",
     )
     keys = [k for k in preferred_order if k in by_src]
     for k in sorted(by_src):
@@ -5972,7 +5970,6 @@ def _resolve_and_sync_checkpoint_base_vo_fingerprint(
 
 
 CONCISE_PROSE_LOSS_SOURCES: Tuple[str, ...] = (
-    "squad2_prose_qa",
     "bridge2hop_prose_qa",
     "commercial_concise_prose_qa",
     "commercial_bridge2hop_prose_qa",
@@ -10755,7 +10752,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w20-direct-eos-margin-gamma", type=float, default=1.0, help="Target log-odds margin gamma for --w20-direct-eos-margin-weight (default 1.0)")
     p.add_argument("--w20-direct-eos-max-body-words", type=int, default=20, help="Batch 9 (#1138): max post-citation body words eligible for --w20-direct-eos-margin-weight (default 20)")
     p.add_argument("--w20-direct-eos-skip-compound", action="store_true", default=False, help="Batch 9 (#1138): skip direct_eos on compound/list/multi-symbol answers (',', ';', '[', ']', or >=2 copied symbols) and skip onset_ce on pure-numeral/bracket bodies")
-    p.add_argument("--w20-concise-losses-prose-only", action="store_true", default=False, help="Batch 9 (#1138/#1148): scope direct_eos and onset_ce strictly to source in {squad2_prose_qa, bridge2hop_prose_qa, commercial_concise_prose_qa, commercial_bridge2hop_prose_qa} (also skips onset_ce on pure-numeral/bracket bodies)")
+    p.add_argument("--w20-concise-losses-prose-only", action="store_true", default=False, help="Batch 9 (#1138/#1148): scope direct_eos and onset_ce strictly to source in {bridge2hop_prose_qa, commercial_concise_prose_qa, commercial_bridge2hop_prose_qa} (also skips onset_ce on pure-numeral/bracket bodies)")
     p.add_argument("--w20-abstain-token2-margin-weight", type=float, default=0.0, help="Batch 6 P0-4 opt-in (#999/#1001): 2nd-token abstention margin softplus(1.0 - (z_cannot - z_do)) after 'I' on unanswerable rows starting with 'I cannot', separating canonical unanswerability from generic privacy disclaimers (default 0.0)")
     p.add_argument("--w20-first-factual-onset-ce-weight", type=float, default=0.0, help="Batch 6 opt-in (#1001): extra CE weight on the first 2 body tokens immediately after leading [mem:ID] on concise factual answers, suppressing pre-span preambles (default 0.0)")
     p.add_argument("--w20-onset-max-body-words", type=int, default=8, help="Batch 9 (#1138): max post-citation body words eligible for --w20-first-factual-onset-ce-weight (default 8)")
@@ -10768,7 +10765,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--concise-target-upsample", type=int, default=1, help="Wave 10 opt-in: repeat rewritten concise preamble rows N times (1..8, default 1) so short warm-starts override learned preamble reflexes")
     p.add_argument("--extra-sft-jsonl", action="append", default=[], help="Wave 10B opt-in: append verified standalone SFT JSONL slice (e.g. build_multidoc_conflict_slice.py output); fails closed if missing/empty")
     p.add_argument("--extra-sft-upsample", type=int, default=1, help="Wave 10B opt-in: repeat --extra-sft-jsonl rows N times (1..8, default 1)")
-    p.add_argument("--nearmiss-prose-qa-jsonl", action="append", default=[], help="Batch 8 Stage-1 (#1104): disjoint near-miss abstention + SQuAD v2 short-span prose-QA JSONL (leakage-checked fail-closed) mixed at guaranteed per-step quota")
+    p.add_argument("--nearmiss-prose-qa-jsonl", action="append", default=[], help="Batch 8 Stage-1 (#1104): disjoint near-miss abstention + short-span prose-QA JSONL (leakage-checked fail-closed) mixed at guaranteed per-step quota")
     p.add_argument("--nearmiss-prose-qa-batch-fraction", type=float, default=None, help="Batch 8 Stage-1 (#1104): exact per-step microbatch fraction in [0.0, 1.0] reserved for --nearmiss-prose-qa-jsonl (default None -> 0.35 when --nearmiss-prose-qa-jsonl is set, else 0.0)")
     p.add_argument("--canonicalize-abstain-targets", action="store_true", default=False, help="Batch 8 Stage-1 (#1104): rewrite all abstention targets (e.g. 'I do not...') to canonical ABSTAIN_ANSWER ('I cannot determine...') so 100%% fire tok2m (auto-enabled when --w20-abstain-token2-margin-weight > 0)")
     p.add_argument("--slot0-distractor-ul-weight", type=float, default=0.0, help="Wave 16 B1 opt-in: unlikelihood weight against slot-0 distractor literals when gold block is not slot 0 (default 0.0)")

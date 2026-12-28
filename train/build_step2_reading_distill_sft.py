@@ -21,7 +21,7 @@ and `#1430`:
 Fail-closed invariants:
   - `verify_zero_eval_leakage` against ALL supplied `--eval-manifest` files.
   - Zero abstentions (`is_abstain=False` on 100% of emitted rows).
-  - Zero SQuAD v2 / CC-BY-SA-4.0 / `syn_tms` rows (`license_tier == "commercial_clean"`).
+  - Zero ShareAlike (`CC-BY-SA-4.0`) / NC / `syn_tms` rows (`license_tier == "commercial_clean"`).
   - Every `fact_spans` entry verified present in BOTH `answer` and the cited/gold block(s).
   - Zero overlap with v5 `PRIOR_FACTS` entities or `-ev` eval identifiers on OOD rows.
 """
@@ -1603,8 +1603,8 @@ def audit_step2_dataset(
         if bool(r.get("is_abstain")) or bool(r.get("abstain")):
             raise ValueError(f"Step 2 dataset must have 0% abstentions; row[{i}] id={r.get('id')} is abstain")
         src = str(r.get("source") or "")
-        if "squad2" in src.lower():
-            raise ValueError(f"Forbidden SQuAD v2 source in Step 2 dataset: {src!r}")
+        if "cc-by-sa" in src.lower() or "sharealike" in src.lower():
+            raise ValueError(f"Forbidden ShareAlike source in Step 2 dataset: {src!r}")
         if r.get("license_tier") != LICENSE_TIER_COMMERCIAL_CLEAN:
             raise ValueError(
                 f"Row[{i}] id={r.get('id')} has non-commercial license_tier={r.get('license_tier')!r}"

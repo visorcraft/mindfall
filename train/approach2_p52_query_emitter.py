@@ -1543,7 +1543,7 @@ def _load_commercial_clean_external_questions(
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
     """Load external QA prompts gated by `COMMERCIAL_CLEAN_LICENSES` allowlist.
 
-    Excludes Wikipedia-derived ShareAlike datasets (`natural_questions`, `squad`, `hotpotqa`),
+    Excludes Wikipedia-derived ShareAlike datasets (`natural_questions`, `hotpotqa`),
     `mteb/scidocs` (`CC-BY-SA-4.0`), and `mteb/scifact` (`CC-BY-NC`). Enforces explicit
     per-row license metadata checks across every source (never silently allowing disallowed
     or missing licenses on mixed-license feeds).

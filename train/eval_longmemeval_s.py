@@ -135,7 +135,7 @@ DEFAULT_ARMS: Tuple[str, ...] = (
 
 
 def normalize_qa_text(text: str) -> str:
-    """Standard SQuAD/LongMemEval text normalizer (lowercase, strip citations/articles/punct)."""
+    """Standard QA/LongMemEval text normalizer (lowercase, strip citations/articles/punct)."""
     s = re.sub(r"\[mem:(?:\d+|none)\]", " ", str(text or ""))
     s = s.lower()
     s = _ARTICLES_RE.sub(" ", s)

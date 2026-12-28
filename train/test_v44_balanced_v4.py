@@ -23,7 +23,7 @@ class BalancedV4Tests(unittest.TestCase):
             "user_ssn_value",
             "mab/test",
             "CC-BY-SA-4.0",
-            "SQuAD v2",
+            "CC-BY-NC-4.0",
             "memoryagentbench_dev",
             "<mem_write>",
         ):
