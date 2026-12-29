@@ -163,7 +163,7 @@ In `v0.2.0+`, `mindfall_runtime` provides opt-in pure-Rust flags (compiled with 
 
 | Model | State on `tripi v2.1.0` | Capture or registration |
 |---|---|---|
-| Bolt E4B | MongrelKV (MKKV) v2 | `POST /v1/mongrelkv/pages` registers an encoded page |
+| Bolt E4B | MongrelKV v2 | `POST /v1/mongrelkv/pages` registers an encoded page |
 | Cascade 3-30B-A3B | CHSP v1/v2 | `POST /v1/hybridstate/cascade/capture` with `recurrent_quant` |
 | Qwen4-35B-A3B | MHSP v1/v2 | `POST /v1/hybridstate/qwen4/capture` with `moe-q4m --split-e 112` at packing time |
 

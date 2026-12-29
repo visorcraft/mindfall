@@ -73,7 +73,7 @@ The diagram above shows explicit retrieval. The runtime inserts bounded, attribu
 
 ### Page formats
 
-MongrelKV v1 uses one quantization type per page. MKKV v2 uses the 20-byte header with `version=2` and `quant_id=0xFF` and a 24-byte descriptor per layer. The manifest identifies `mixed_v2`. Each descriptor selects BF16 (1), `int8_g32` (2) or `int4_g32` (3). Zero is invalid and reserved fields must be zero. The decoder dispatches by version. GGUF weight quantization and cached-state quantization are independent.
+MongrelKV v1 uses one quantization type per page. MongrelKV v2 uses the 20-byte header with `version=2` and `quant_id=0xFF` and a 24-byte descriptor per layer. The manifest identifies `mixed_v2`. Each descriptor selects BF16 (1), `int8_g32` (2) or `int4_g32` (3). Zero is invalid and reserved fields must be zero. The decoder dispatches by version. GGUF weight quantization and cached-state quantization are independent.
 
 - **Bolt E4B** owns KV at layers 0 through 23. Later layers share donor state. `fa_5_11_17_23` stores the four full-attention owners. `l23q8_restq4` keeps layer 23 at Q8 and the other three at Q4. Keys and values are distinct. Sliding attention uses absolute positions and a 512-token window. Keep question tokens separate from the restored prefix.
 - **Cascade 3-30B-A3B** combines six attention layers with 23 Mamba-2 layers. CHSP carries attention KV and recurrent state. `chsp_k8v4_l5k4v8` uses K8/V4 with K4/V8 on attention slot 5. Recurrent precision is a separate choice.
@@ -83,11 +83,11 @@ MongrelKV v1 uses one quantization type per page. MKKV v2 uses the 20-byte heade
 
 | Model | State on `tripi v2.1.0` | Capture or registration |
 |---|---|---|
-| Bolt E4B | MongrelKV (MKKV) v2 | `POST /v1/mongrelkv/pages` registers an encoded page |
+| Bolt E4B | MongrelKV v2 | `POST /v1/mongrelkv/pages` registers an encoded page |
 | Cascade 3-30B-A3B | CHSP v1/v2 | `POST /v1/hybridstate/cascade/capture` with `recurrent_quant` |
 | Qwen4-35B-A3B | MHSP v1/v2 | `POST /v1/hybridstate/qwen4/capture` with `moe-q4m --split-e 112` at packing time |
 
-TriPi's E2 v2 prefix cache supports prefix reuse. The `llama.cpp` branch `feat/mongrelkv-v2-sparse-kv` supports MKKV v2 and sparse-KV plus recurrent-state extraction and injection for CHSP (`nemotron_h_moe`) and MHSP v2 (`qwen4exp`). The [bit-exact NPU comparison](benchmarks.md) covers Bolt on ARM64 NEON.
+TriPi's E2 v2 prefix cache supports prefix reuse. The `llama.cpp` branch `feat/mongrelkv-v2-sparse-kv` supports MongrelKV v2 and sparse-KV plus recurrent-state extraction and injection for CHSP (`nemotron_h_moe`) and MHSP v2 (`qwen4exp`). The [bit-exact NPU comparison](benchmarks.md) covers Bolt on ARM64 NEON.
 
 ## 4. Commercial-Clean Data & Anti-Leakage Controls
 

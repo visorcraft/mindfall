@@ -13,8 +13,8 @@ Wu25 is the Wu 2025 judge score over 500 questions. Non-abs measures correct ans
 | Bolt frozen, no RAG | 4.20% | 0.64% | 18/30 | 39.15% | n/a | n/a |
 | Bolt frozen + Text RAG | 41.40% | 38.94% | 24/30 | 32.55% | 34/40 | 0.1803 / 0.1861 / 0.5514 |
 | Bolt Stage 1 `v8/180` | 54.40% | 53.19% | 22/30 | 10.85% | 36/40 | 0.3342 / 0.3304 / 0.9583 |
-| Bolt MKKV `checkpoint-40` | 49.00% | 49.36% | 13/30 | 3.83% | 36/40 | 0.3444 / 0.3174 / 0.9917 |
-| **Bolt MKKV `checkpoint-80`** | **49.80%** | 50.43% | 12/30 | 4.26% | 36/40 | 0.3337 / 0.3144 / 0.9917 |
+| Bolt MongrelKV `checkpoint-40` | 49.00% | 49.36% | 13/30 | 3.83% | 36/40 | 0.3444 / 0.3174 / 0.9917 |
+| **Bolt MongrelKV `checkpoint-80`** | **49.80%** | 50.43% | 12/30 | 4.26% | 36/40 | 0.3337 / 0.3144 / 0.9917 |
 | Cascade frozen, no RAG | 5.60% | 1.28% | 22/30 | 83.62% | n/a | n/a |
 | Cascade frozen + Text RAG | 34.60% | 31.49% | 25/30 | 51.06% | 35/40 | n/a |
 | Cascade `v9 / adapter_final` Text RAG | 48.60% | 50.43% | 6/30 | 2.34% | 37/40 | 0.3102 / 0.2719 / 0.9750 |

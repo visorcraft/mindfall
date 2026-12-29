@@ -6,7 +6,7 @@ Mindfall gives language models persistent, repository-scoped memory in MongrelDB
 
 | Model | Frozen, no RAG | Frozen + Text RAG | Trained Text RAG | Compressed state | GenCap with state |
 |---|---:|---:|---|---|---:|
-| Bolt E4B | 4.20% | 41.40% | `v8/180` 54.40% | **MKKV v2 49.80%** | 36/40 |
+| Bolt E4B | 4.20% | 41.40% | `v8/180` 54.40% | **MongrelKV v2 49.80%** | 36/40 |
 | Cascade 3-30B-A3B | 5.60% | 34.60% | `v9 / adapter_final` 48.60% | **CHSP 48.80%** | 37/40 |
 | Qwen4-35B-A3B | 5.80% | 56.80% | `v8/140` 54.40% | **MHSP v2 `student_v3/20` 57.20%** (provisional; HP500 in progress) | 37/40 |
 
@@ -20,11 +20,11 @@ Percentages are official LongMemEval-S Wu 2025 scores over 500 questions. The [b
 
 | Model | State on `tripi v2.1.0` | Capture or registration |
 |---|---|---|
-| Bolt E4B | MongrelKV (MKKV) v2 | `POST /v1/mongrelkv/pages` registers an encoded page |
+| Bolt E4B | MongrelKV v2 | `POST /v1/mongrelkv/pages` registers an encoded page |
 | Cascade 3-30B-A3B | CHSP v1/v2 | `POST /v1/hybridstate/cascade/capture` with `recurrent_quant` |
 | Qwen4-35B-A3B | MHSP v1/v2 | `POST /v1/hybridstate/qwen4/capture` with `moe-q4m --split-e 112` at packing time |
 
-TriPi also supports the E2 v2 prefix cache. The `llama.cpp` branch `feat/mongrelkv-v2-sparse-kv` supports Bolt MKKV v2 and hybrid sparse KV plus recurrent-state extraction and injection for CHSP (`nemotron_h_moe`) and MHSP v2 (`qwen4exp`). Stock `llama-server` supports the explicit text workflow below.
+TriPi also supports the E2 v2 prefix cache. The `llama.cpp` branch `feat/mongrelkv-v2-sparse-kv` supports Bolt MongrelKV v2 and hybrid sparse KV plus recurrent-state extraction and injection for CHSP (`nemotron_h_moe`) and MHSP v2 (`qwen4exp`). Stock `llama-server` supports the explicit text workflow below.
 
 On Zhouyi V3 at 4,120 tokens, Bolt recalled 16/16 with zero fallbacks. `--pld` delivered 24.68 tok/s, 62.80× TTFT and 16.57× wall speedup. ARM64 NEON matched both NPU goldens bit-exactly and recalled 4/4 at 215.16× TTFT and 51.87× wall speedup. These speedups compare state reuse with text RAG on each backend.
 

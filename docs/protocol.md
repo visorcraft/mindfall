@@ -108,7 +108,7 @@ The XML-style spans above belong to model output. State operations use engine AP
 
 | Model | State on `tripi v2.1.0` | Capture or registration |
 |---|---|---|
-| Bolt E4B | MongrelKV (MKKV) v2 | `POST /v1/mongrelkv/pages` registers an encoded page |
+| Bolt E4B | MongrelKV v2 | `POST /v1/mongrelkv/pages` registers an encoded page |
 | Cascade 3-30B-A3B | CHSP v1/v2 | `POST /v1/hybridstate/cascade/capture` with `recurrent_quant` |
 | Qwen4-35B-A3B | MHSP v1/v2 | `POST /v1/hybridstate/qwen4/capture` with `moe-q4m --split-e 112` at packing time |
 
@@ -116,4 +116,4 @@ With `tripi v2.1.0`, discover capabilities through `GET /health` and model ident
 
 Hybrid capture saves the attention and recurrent state of the same document prefix. Select the model-specific capture endpoint and a compatible state version. For Cascade, `recurrent_quant` selects recurrent precision independently of attention K/V precision. Qwen4 packing flags belong to the packer. Send the question once, after the restored prefix. Recheck authorization and prefix identity on E2 v2 cache reuse.
 
-The `llama.cpp` branch `feat/mongrelkv-v2-sparse-kv` provides Bolt MKKV v2 (bit-exact on two ARM64/NPU goldens) and hybrid sparse-KV and recurrent-state extraction and injection for CHSP (`nemotron_h_moe`) and MHSP v2 (`qwen4exp`). The HTTP routes above belong to TriPi. See [state layouts](architecture.md) and [deployment checks](deployment-tripi.md).
+The `llama.cpp` branch `feat/mongrelkv-v2-sparse-kv` provides Bolt MongrelKV v2 (bit-exact on two ARM64/NPU goldens) and hybrid sparse-KV and recurrent-state extraction and injection for CHSP (`nemotron_h_moe`) and MHSP v2 (`qwen4exp`). The HTTP routes above belong to TriPi. See [state layouts](architecture.md) and [deployment checks](deployment-tripi.md).
