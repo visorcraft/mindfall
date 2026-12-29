@@ -3629,6 +3629,10 @@ pub struct RuntimeConfig {
     /// When `true`, expand non-exact queries with up to 4 authorized 1-hop `memory_edges`
     /// neighbor spans attached to the top primary hit (P2.2).
     pub expand_graph_neighbors: bool,
+    /// Opt-in flag to fuse MongrelDB 0.71.0's in-engine BM25 retriever (`memories.bm25_text`)
+    /// into live hybrid/`as_of` retrieval alongside dense + sparse. Defaults to `false`
+    /// until calibrated/benchmarked on `mindfall_bench_retrieval` / `p1_ladder`.
+    pub use_bm25: bool,
     /// When `true`, execute `<mem_supersede>` through conflict-checked
     /// `commit_guarded_supersede` instead of unconditional `supersede_memory` (P2.8).
     pub guarded_supersede: bool,
@@ -3710,6 +3714,7 @@ impl Default for RuntimeConfig {
             speculative_prefetch: false,
             expand_parent_window: false,
             expand_graph_neighbors: false,
+            use_bm25: false,
             guarded_supersede: false,
             evidence_format: crate::protocol::EvidenceFormat::Full,
             pack_order: crate::protocol::HitPackOrder::Forward,
@@ -4488,6 +4493,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     content_contains: None,
                     dense_query: dense.clone(),
                     sparse_query: Some(sparse),
+                    bm25_query: (self.config.use_bm25 && !retrieval_query.trim().is_empty())
+                        .then(|| retrieval_query.to_string()),
                     minhash_members: None,
                     rerank_exact_vector: dense.is_some(),
                     rerank_metric: VectorMetric::Cosine,
@@ -5023,6 +5030,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 let tenant_id = self.config.tenant_id;
                 let repo_id = self.config.default_repo_id;
                 let candidate_k = self.config.candidate_k.max(32);
+                let use_bm25 = self.config.use_bm25;
                 let prompt_bg = prompt.to_string();
                 if thread::Builder::new()
                     .name("mindfall-prefetch".into())
@@ -5054,6 +5062,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             content_contains: None,
                             dense_query: dense.clone(),
                             sparse_query: Some(sparse),
+                            bm25_query: (use_bm25 && !prompt_bg.trim().is_empty())
+                                .then(|| prompt_bg.clone()),
                             minhash_members: None,
                             rerank_exact_vector: dense.is_some(),
                             rerank_metric: VectorMetric::Cosine,
@@ -5382,6 +5392,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             touch_stats_on_query: false,
                             expand_parent_window: self.config.expand_parent_window,
                             expand_graph_neighbors: self.config.expand_graph_neighbors,
+                            use_bm25: self.config.use_bm25,
                             guarded_supersede: self.config.guarded_supersede,
                             evidence_format: self.config.evidence_format,
                             dedup_on_write: self.config.dedup_on_write,
@@ -5660,6 +5671,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                                 candidate_ids: Some(
                                                     hits.iter().map(|h| h.id).collect(),
                                                 ),
+                                                use_bm25: self.config.use_bm25,
                                                 ..Default::default()
                                             };
                                             match crate::explore::compile_evidence_bundle(
@@ -8142,6 +8154,8 @@ pub fn pack_ordered_hybrid_prefix(
         content_contains: None,
         dense_query: dense.clone(),
         sparse_query: Some(sparse),
+        bm25_query: (config.use_bm25 && !retrieval_query.trim().is_empty())
+            .then(|| retrieval_query.to_string()),
         minhash_members: None,
         rerank_exact_vector: dense.is_some(),
         rerank_metric: VectorMetric::Cosine,

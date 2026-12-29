@@ -32,6 +32,7 @@ pub mod mem_col {
     pub const INGESTED_AT: u16 = 14;
     pub const SUPERSEDED_BY: u16 = 15;
     pub const TRUST_RING: u16 = 16;
+    pub const BM25_TEXT: u16 = 17;
 }
 
 pub mod stats_col {
@@ -206,6 +207,13 @@ pub fn memories_schema_with_options(
             options: IndexOptions::default(),
         },
         IndexDef {
+            name: "idx_mem_bm25".into(),
+            column_id: mem_col::BM25_TEXT,
+            kind: IndexKind::Bm25,
+            predicate: None,
+            options: IndexOptions::default(),
+        },
+        IndexDef {
             name: "idx_mem_dense_ann".into(),
             column_id: mem_col::DENSE_VEC,
             kind: IndexKind::Ann,
@@ -293,6 +301,7 @@ pub fn memories_schema_with_options(
                 nullable,
             ),
             col_def(mem_col::TRUST_RING, "trust_ring", TypeId::Int64, nullable),
+            col_def(mem_col::BM25_TEXT, "bm25_text", TypeId::Bytes, nullable),
         ],
         indexes,
         colocation: vec![],

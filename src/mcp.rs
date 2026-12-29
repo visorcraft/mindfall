@@ -455,6 +455,7 @@ fn handle_tool_call(
                 max_call_depth,
                 max_blast_radius,
                 read_snapshot: None,
+                use_bm25: false,
             };
             match explore_codebase(ctx.store, Some(ctx.embedder.clone()), &req) {
                 Ok(bundle) => json!({

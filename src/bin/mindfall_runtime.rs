@@ -113,6 +113,9 @@ fn print_usage() {
         "  --graph-expand        Expand non-exact queries with up to 4 authorized 1-hop memory_edges neighbors"
     );
     println!(
+        "  --enable-bm25         Opt in to MongrelDB 0.71.0 in-engine BM25 fusion alongside dense + sparse (default: off)"
+    );
+    println!(
         "  --guarded-supersede   Enforce conflict-checked commit_guarded_supersede on <mem_supersede>"
     );
     println!(
@@ -436,6 +439,7 @@ struct CliArgs {
     reranker_dir: Option<PathBuf>,
     parent_window: bool,
     graph_expand: bool,
+    enable_bm25: bool,
     guarded_supersede: bool,
     verify_answer: bool,
     ordinal_aliases: bool,
@@ -583,6 +587,7 @@ where
             .map(PathBuf::from),
         parent_window: false,
         graph_expand: false,
+        enable_bm25: false,
         guarded_supersede: false,
         verify_answer: false,
         ordinal_aliases: false,
@@ -753,6 +758,9 @@ where
             }
             "--graph-expand" => {
                 cli.graph_expand = true;
+            }
+            "--enable-bm25" => {
+                cli.enable_bm25 = true;
             }
             "--guarded-supersede" => {
                 cli.guarded_supersede = true;
@@ -5964,6 +5972,7 @@ fn main() {
             token_budget: cli.budget_tokens,
             read_snapshot: None,
             candidate_ids: None,
+            use_bm25: cli.enable_bm25,
         };
         match compile_evidence_bundle(&store, Some(embedder.clone()), &req) {
             Ok(bundle) => {
@@ -6004,6 +6013,7 @@ fn main() {
             max_call_depth: cli.graph_depth,
             max_blast_radius: 12,
             read_snapshot: None,
+            use_bm25: cli.enable_bm25,
         };
         match explore_codebase(&store, Some(embedder.clone()), &req) {
             Ok(bundle) => {
@@ -6132,6 +6142,7 @@ fn main() {
             default_repo_id: cli.repo_id,
             now_ns: cli.now_ns,
             expand_parent_window: cli.parent_window,
+            use_bm25: cli.enable_bm25,
             touch_stats_on_query: false,
             allow_mutations: false,
             allow_retire: false,
@@ -6270,6 +6281,7 @@ fn main() {
             repo_map: store.repo_slug_map(cli.tenant_id).unwrap_or_default(),
             expand_parent_window: cli.parent_window,
             expand_graph_neighbors: cli.graph_expand,
+            use_bm25: cli.enable_bm25,
             guarded_supersede: cli.guarded_supersede,
             evidence_format,
             allow_mutations: true,
@@ -6315,6 +6327,7 @@ fn main() {
         speculative_prefetch: cli.reranker_dir.is_some(),
         expand_parent_window: cli.parent_window,
         expand_graph_neighbors: cli.graph_expand,
+        use_bm25: cli.enable_bm25,
         guarded_supersede: cli.guarded_supersede,
         evidence_format,
         pack_order: cli.pack_order,
@@ -7734,6 +7747,14 @@ mod tests {
         .err()
         .expect("expected --llama-server + --kv-attn-sculpt error");
         assert!(err_sculpt.contains("--kv-attn-sculpt"));
+    }
+
+    #[test]
+    fn parses_enable_bm25_flag_default_off() {
+        let default_cli = parse_args_from(std::iter::empty::<String>()).unwrap();
+        assert!(!default_cli.enable_bm25);
+        let enabled_cli = parse_args_from(["--enable-bm25"].into_iter().map(String::from)).unwrap();
+        assert!(enabled_cli.enable_bm25);
     }
 
     #[test]

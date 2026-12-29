@@ -2099,6 +2099,10 @@ pub struct ProtocolContext {
     /// When `true`, expand non-exact queries with up to 4 authorized 1-hop `memory_edges`
     /// neighbor spans attached to the top primary hit (P2.2).
     pub expand_graph_neighbors: bool,
+    /// Opt-in flag to fuse MongrelDB 0.71.0's in-engine BM25 retriever (`memories.bm25_text`)
+    /// into non-exact hybrid/`as_of` queries alongside dense + sparse. Defaults to `false`
+    /// until calibrated/benchmarked on `mindfall_bench_retrieval` / `p1_ladder`.
+    pub use_bm25: bool,
     /// When `true`, execute `<mem_supersede>` via conflict-checked `commit_guarded_supersede`
     /// instead of unconditional `supersede_memory` (P2.8).
     pub guarded_supersede: bool,
@@ -2133,6 +2137,7 @@ impl Default for ProtocolContext {
             touch_stats_on_query: true,
             expand_parent_window: false,
             expand_graph_neighbors: false,
+            use_bm25: false,
             guarded_supersede: false,
             evidence_format: EvidenceFormat::Full,
             dedup_on_write: true,
@@ -2930,6 +2935,7 @@ impl<'a> ProtocolExecutor<'a> {
             content_contains,
             dense_query,
             sparse_query: Some(sparse_query),
+            bm25_query: (self.ctx.use_bm25 && !q.query.trim().is_empty()).then(|| q.query.clone()),
             minhash_members: None,
             rerank_exact_vector: rerank_exact,
             rerank_metric: VectorMetric::Cosine,

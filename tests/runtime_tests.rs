@@ -16479,3 +16479,133 @@ fn trailing_line_subject_and_truncated_citations_end_to_end_runtime_verification
         "unclosed [mem:6 tail must fail closed in attribution_audit: {attr:?}"
     );
 }
+
+#[test]
+fn opt_in_bm25_flag_gates_protocol_explore_and_runtime_retrieval() {
+    use mindfall::explore::{explore_codebase, EvidenceCompileRequest, ExploreRequest};
+    use mindfall::protocol::{ProtocolContext, ProtocolExecutor, ProtocolOutcome};
+    use mindfall::schema::VALID_OPEN_END;
+    use mindfall::store::MemoryInput;
+
+    assert!(!RuntimeConfig::default().use_bm25);
+    assert!(!ProtocolContext::default().use_bm25);
+    assert!(!ExploreRequest::default().use_bm25);
+    assert!(!EvidenceCompileRequest::default().use_bm25);
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 4).unwrap());
+    let content = "quarterly earnings summary for billing";
+    store
+        .insert_memory(&MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 1,
+            symbol_path: "docs/finance.md".into(),
+            content: content.into(),
+            dense_vec: None,
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(content, 1.0),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 10,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    // Query with stemmed form "earning": unstemmed Sparse has no match for "earnings",
+    // so hits appear ONLY when opt-in BM25 (Porter stemming) is explicitly enabled.
+    let span = "<mem_query mode=\"hybrid\" limit=\"5\">earning</mem_query>";
+
+    let exec_off = ProtocolExecutor::new(&store, None, ProtocolContext::default());
+    let ProtocolOutcome::Query { hits: hits_off, .. } = exec_off.execute_span(span).unwrap() else {
+        panic!("expected query outcome");
+    };
+    assert!(
+        hits_off.is_empty(),
+        "default use_bm25=false must omit bm25_query: {hits_off:?}"
+    );
+
+    let exec_on = ProtocolExecutor::new(
+        &store,
+        None,
+        ProtocolContext {
+            use_bm25: true,
+            ..Default::default()
+        },
+    );
+    let ProtocolOutcome::Query { hits: hits_on, .. } = exec_on.execute_span(span).unwrap() else {
+        panic!("expected query outcome");
+    };
+    assert_eq!(
+        hits_on.iter().map(|h| h.id).collect::<Vec<_>>(),
+        vec![1],
+        "use_bm25=true must enable in-engine BM25 retrieval"
+    );
+
+    let explore_off = explore_codebase(
+        &store,
+        None,
+        &ExploreRequest {
+            query: "earning".into(),
+            repo_id: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(explore_off.entries.is_empty());
+
+    let explore_on = explore_codebase(
+        &store,
+        None,
+        &ExploreRequest {
+            query: "earning".into(),
+            repo_id: Some(1),
+            use_bm25: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        explore_on
+            .entries
+            .iter()
+            .map(|e| e.memory_id)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    let script = "<mem_query mode=\"hybrid\" limit=\"5\">earning</mem_query>Done.";
+    let mut rt_off = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script(script),
+        None,
+        RuntimeConfig::default(),
+    );
+    let out_off = rt_off.run_turn("check earning").unwrap();
+    assert!(
+        out_off.events[0].injected_xml.contains("count=\"0\"")
+            && !out_off.events[0].injected_xml.contains("[mem:1 "),
+        "runtime default use_bm25=false must omit BM25 hits: {}",
+        out_off.events[0].injected_xml
+    );
+
+    let mut rt_on = MindfallRuntime::new(
+        Arc::clone(&store),
+        ScriptedLlamaBackend::from_script(script),
+        None,
+        RuntimeConfig {
+            use_bm25: true,
+            ..Default::default()
+        },
+    );
+    let out_on = rt_on.run_turn("check earning").unwrap();
+    assert!(
+        out_on.events[0].injected_xml.contains("count=\"1\"")
+            && out_on.events[0].injected_xml.contains("[mem:1 "),
+        "runtime use_bm25=true must surface BM25 hit: {}",
+        out_on.events[0].injected_xml
+    );
+}

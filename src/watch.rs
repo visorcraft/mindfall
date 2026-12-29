@@ -425,6 +425,7 @@ mod tests {
                 content_contains: Some("alpha_fn".into()),
                 dense_query: Some(q_vec),
                 sparse_query: None,
+                bm25_query: None,
                 minhash_members: None,
                 rerank_exact_vector: false,
                 rerank_metric: mongreldb_core::query::VectorMetric::Cosine,

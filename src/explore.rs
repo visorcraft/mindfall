@@ -44,6 +44,9 @@ pub struct ExploreRequest {
     pub max_call_depth: usize,
     pub max_blast_radius: usize,
     pub read_snapshot: Option<Snapshot>,
+    /// Opt-in flag to include MongrelDB 0.71.0's in-engine BM25 retriever (`memories.bm25_text`)
+    /// alongside dense + sparse. Defaults to `false` until calibrated.
+    pub use_bm25: bool,
 }
 
 impl Default for ExploreRequest {
@@ -61,6 +64,7 @@ impl Default for ExploreRequest {
             max_call_depth: 2,
             max_blast_radius: 12,
             read_snapshot: None,
+            use_bm25: false,
         }
     }
 }
@@ -637,6 +641,8 @@ pub fn explore_codebase(
         content_contains: None,
         dense_query,
         sparse_query,
+        bm25_query: (req.use_bm25 && !combined_text.trim().is_empty())
+            .then(|| combined_text.clone()),
         minhash_members: None,
         rerank_exact_vector: false,
         rerank_metric: mongreldb_core::query::VectorMetric::Cosine,
@@ -823,6 +829,8 @@ pub struct EvidenceCompileRequest {
     /// `original_tokens`, `retained_ids`, and `prefix_fingerprint` are restricted
     /// strictly to these IDs.
     pub candidate_ids: Option<Vec<i64>>,
+    /// Opt-in flag forwarded to `ExploreRequest::use_bm25` (defaults to `false`).
+    pub use_bm25: bool,
 }
 
 impl Default for EvidenceCompileRequest {
@@ -842,6 +850,7 @@ impl Default for EvidenceCompileRequest {
             token_budget: DEFAULT_EVIDENCE_TOKEN_BUDGET,
             read_snapshot: None,
             candidate_ids: None,
+            use_bm25: false,
         }
     }
 }
@@ -965,6 +974,7 @@ pub fn compile_evidence_bundle(
         max_call_depth: req.max_call_depth,
         max_blast_radius: req.max_blast_radius,
         read_snapshot: snap,
+        use_bm25: req.use_bm25,
     };
     let mut bundle = explore_codebase(store, embedder, &explore_req)?;
     if let Some(ref allowed) = req.candidate_ids {

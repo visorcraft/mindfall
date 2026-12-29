@@ -339,6 +339,9 @@ pub struct MindfallSearch {
     pub content_contains: Option<String>,
     pub dense_query: Option<Vec<f32>>,
     pub sparse_query: Option<Vec<(u32, f32)>>,
+    /// Raw text query routed to MongrelDB 0.71.0's in-engine BM25 retriever on
+    /// `memories.bm25_text` (IDF + length normalization + Porter stemming).
+    pub bm25_query: Option<String>,
     pub minhash_members: Option<Vec<String>>,
     pub rerank_exact_vector: bool,
     pub rerank_metric: VectorMetric,
@@ -359,6 +362,7 @@ impl Default for MindfallSearch {
             content_contains: None,
             dense_query: None,
             sparse_query: None,
+            bm25_query: None,
             minhash_members: None,
             rerank_exact_vector: false,
             rerank_metric: VectorMetric::Cosine,
@@ -372,12 +376,13 @@ impl Default for MindfallSearch {
 
 /// Per-retriever weights for asymmetric Reciprocal Rank Fusion.
 ///
-/// Defaults to symmetric `(1.0, 1.0, 1.0)` matching legacy `build_search_request`.
+/// Defaults to symmetric `(1.0, 1.0, 1.0, 1.0)` matching legacy `build_search_request`.
 /// A weight of `0.0` omits that retriever so it does not affect fused rankings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RetrieverWeights {
     pub dense: f64,
     pub sparse: f64,
+    pub bm25: f64,
     pub minhash: f64,
 }
 
@@ -386,6 +391,7 @@ impl Default for RetrieverWeights {
         Self {
             dense: 1.0,
             sparse: 1.0,
+            bm25: 1.0,
             minhash: 1.0,
         }
     }
@@ -397,6 +403,7 @@ impl RetrieverWeights {
         for (name, w) in [
             ("dense", self.dense),
             ("sparse", self.sparse),
+            ("bm25", self.bm25),
             ("minhash", self.minhash),
         ] {
             if !w.is_finite() || w < 0.0 {
@@ -467,6 +474,8 @@ pub struct MindfallStore {
     stats_rowid_fallback_scans: AtomicU64,
     has_generated_embeddings: bool,
     has_trust_ring_column: AtomicBool,
+    has_bm25_column: AtomicBool,
+    has_bm25_index: AtomicBool,
 }
 
 /// Outcome of an atomic write-time deduplication check + insert.
@@ -794,6 +803,8 @@ impl MindfallStore {
             stats_rowid_fallback_scans: AtomicU64::new(0),
             has_generated_embeddings,
             has_trust_ring_column: AtomicBool::new(true),
+            has_bm25_column: AtomicBool::new(true),
+            has_bm25_index: AtomicBool::new(true),
         })
     }
 
@@ -846,6 +857,18 @@ impl MindfallStore {
                 }
             }
         };
+        let (has_bm25_column, has_bm25_index) = {
+            let handle = db.table(MEMORIES_TABLE)?;
+            let guard = handle.lock();
+            let schema = guard.schema();
+            let has_col = schema.columns.iter().any(|c| c.id == mem_col::BM25_TEXT);
+            let has_idx = has_col
+                && schema.indexes.iter().any(|i| {
+                    i.column_id == mem_col::BM25_TEXT
+                        && i.kind == mongreldb_core::schema::IndexKind::Bm25
+                });
+            (has_col, has_idx)
+        };
         let next_outbox_id = max_outbox_id.checked_add(1).ok_or_else(|| {
             MindfallError::Validation("turn_ledger_outbox ID sequence overflow on open".to_string())
         })?;
@@ -878,6 +901,8 @@ impl MindfallStore {
             stats_rowid_fallback_scans: AtomicU64::new(0),
             has_generated_embeddings: false,
             has_trust_ring_column: AtomicBool::new(has_trust_ring_column),
+            has_bm25_column: AtomicBool::new(has_bm25_column),
+            has_bm25_index: AtomicBool::new(has_bm25_index),
         })
     }
 
@@ -3702,6 +3727,40 @@ impl MindfallStore {
         Ok(out)
     }
 
+    /// Returns `true` when this store has MongrelDB 0.71.0's in-engine BM25
+    /// index on `memories.bm25_text`. Legacy pre-0.71.0 stores return `false`.
+    pub fn has_bm25_index(&self) -> bool {
+        self.has_bm25_index.load(Ordering::Acquire)
+    }
+
+    fn effective_search_for_store<'a>(
+        &self,
+        req: &'a MindfallSearch,
+        weights: RetrieverWeights,
+    ) -> Result<std::borrow::Cow<'a, MindfallSearch>> {
+        let has_bm25_query = req
+            .bm25_query
+            .as_deref()
+            .is_some_and(|q| !q.trim().is_empty())
+            && weights.bm25 > 0.0;
+        if !has_bm25_query || self.has_bm25_index() {
+            return Ok(std::borrow::Cow::Borrowed(req));
+        }
+        let has_other_retriever = (req.dense_query.is_some() && weights.dense > 0.0)
+            || (req.sparse_query.as_ref().is_some_and(|q| !q.is_empty()) && weights.sparse > 0.0)
+            || (req.minhash_members.as_ref().is_some_and(|m| !m.is_empty())
+                && weights.minhash > 0.0);
+        if has_other_retriever {
+            let mut stripped = req.clone();
+            stripped.bm25_query = None;
+            Ok(std::borrow::Cow::Owned(stripped))
+        } else {
+            Err(MindfallError::Validation(
+                "legacy Mindfall store lacks in-engine BM25 index (memories.bm25_text)".into(),
+            ))
+        }
+    }
+
     /// Execute an authorized hybrid search against `memories` with symmetric weights.
     pub fn search(&self, req: &MindfallSearch) -> Result<Vec<SearchHit>> {
         self.search_weighted_at(req, RetrieverWeights::default(), None)
@@ -3733,7 +3792,8 @@ impl MindfallStore {
         weights: RetrieverWeights,
         snapshot: Option<Snapshot>,
     ) -> Result<Vec<SearchHit>> {
-        let search_req = build_search_request_weighted(req, weights)?;
+        let effective = self.effective_search_for_store(req, weights)?;
+        let search_req = build_search_request_weighted(&effective, weights)?;
         match snapshot {
             None => Ok(self
                 .db
@@ -3899,7 +3959,8 @@ impl MindfallStore {
         req: &MindfallSearch,
         snapshot: Option<Snapshot>,
     ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
-        let mut search_req = build_search_request_with_content(req)?;
+        let effective = self.effective_search_for_store(req, RetrieverWeights::default())?;
+        let mut search_req = build_search_request_with_content(&effective)?;
         if !self.has_trust_ring_column.load(Ordering::Acquire) {
             if let Some(proj) = search_req.projection.as_mut() {
                 proj.retain(|&cid| cid != mem_col::TRUST_RING);
@@ -4043,6 +4104,15 @@ impl MindfallStore {
             )));
         }
 
+        if self.has_bm25_column.load(Ordering::Acquire) {
+            let bm25_text = if input.symbol_path.is_empty() {
+                input.content.clone()
+            } else {
+                format!("{}\n{}", input.symbol_path, input.content)
+            };
+            cells.push((mem_col::BM25_TEXT, Value::Bytes(bm25_text.into_bytes())));
+        }
+
         Ok(cells)
     }
 }
@@ -4141,6 +4211,19 @@ pub fn build_search_request_weighted(
             });
         }
     }
+    if let Some(query) = &req.bm25_query {
+        if !query.trim().is_empty() && weights.bm25 > 0.0 {
+            retrievers.push(NamedRetriever {
+                name: "bm25".into(),
+                weight: weights.bm25,
+                retriever: Retriever::Bm25 {
+                    column_id: mem_col::BM25_TEXT,
+                    query: query.clone(),
+                    k: req.candidate_k,
+                },
+            });
+        }
+    }
     if let Some(members) = &req.minhash_members {
         if !members.is_empty() && weights.minhash > 0.0 {
             retrievers.push(NamedRetriever {
@@ -4160,7 +4243,7 @@ pub fn build_search_request_weighted(
 
     if retrievers.is_empty() {
         return Err(MindfallError::Validation(
-            "at least one retriever (dense, sparse, or minhash) is required".into(),
+            "at least one retriever (dense, sparse, bm25, or minhash) is required".into(),
         ));
     }
 
@@ -4251,11 +4334,12 @@ mod weight_tests {
         let req = MindfallSearch {
             dense_query: Some(vec![1.0, 0.0]),
             sparse_query: Some(vec![(7, 1.5)]),
+            bm25_query: Some("portfolio earnings".into()),
             minhash_members: Some(vec!["tok".into()]),
             ..Default::default()
         };
         let built = build_search_request(&req).unwrap();
-        assert_eq!(built.retrievers.len(), 3);
+        assert_eq!(built.retrievers.len(), 4);
         for r in &built.retrievers {
             assert_eq!(r.weight, 1.0);
         }
@@ -4266,6 +4350,7 @@ mod weight_tests {
         let req = MindfallSearch {
             dense_query: Some(vec![1.0, 0.0]),
             sparse_query: Some(vec![(7, 1.5)]),
+            bm25_query: Some("portfolio earnings".into()),
             minhash_members: Some(vec!["tok".into()]),
             ..Default::default()
         };
@@ -4274,21 +4359,36 @@ mod weight_tests {
             RetrieverWeights {
                 dense: 1.75,
                 sparse: 0.65,
+                bm25: 1.25,
                 minhash: 0.0,
             },
         )
         .unwrap();
-        assert_eq!(built.retrievers.len(), 2);
+        assert_eq!(built.retrievers.len(), 3);
         assert_eq!(built.retrievers[0].name, "dense");
         assert_eq!(built.retrievers[0].weight, 1.75);
         assert_eq!(built.retrievers[1].name, "sparse");
         assert_eq!(built.retrievers[1].weight, 0.65);
+        assert_eq!(built.retrievers[2].name, "bm25");
+        assert_eq!(built.retrievers[2].weight, 1.25);
+
+        let bm25_only = build_search_request_weighted(
+            &MindfallSearch {
+                bm25_query: Some("portfolio earnings".into()),
+                ..Default::default()
+            },
+            RetrieverWeights::default(),
+        )
+        .unwrap();
+        assert_eq!(bm25_only.retrievers.len(), 1);
+        assert_eq!(bm25_only.retrievers[0].name, "bm25");
 
         let err = build_search_request_weighted(
             &req,
             RetrieverWeights {
                 dense: 0.0,
                 sparse: 0.0,
+                bm25: 0.0,
                 minhash: 0.0,
             },
         );
@@ -4307,6 +4407,17 @@ mod weight_tests {
                 RetrieverWeights {
                     dense: bad,
                     sparse: 1.0,
+                    bm25: 1.0,
+                    minhash: 1.0,
+                }
+            )
+            .is_err());
+            assert!(build_search_request_weighted(
+                &req,
+                RetrieverWeights {
+                    dense: 1.0,
+                    sparse: 1.0,
+                    bm25: bad,
                     minhash: 1.0,
                 }
             )

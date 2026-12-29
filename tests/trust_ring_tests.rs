@@ -365,6 +365,7 @@ fn archive_tool_output_persists_exact_trust_ring_and_search_projects_it() {
             content_contains: None,
             dense_query: Some(emb.embed_one("unique_tool_token_2")),
             sparse_query: None,
+            bm25_query: None,
             minhash_members: None,
             rerank_exact_vector: false,
             rerank_metric: mongreldb_core::query::VectorMetric::Cosine,

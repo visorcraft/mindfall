@@ -461,6 +461,7 @@ fn eval_mode(
             content_contains: None,
             dense_query: Some(qvec.clone()),
             sparse_query: Some(sparse_query),
+            bm25_query: None,
             minhash_members: None,
             rerank_exact_vector: true,
             rerank_metric: VectorMetric::Cosine,
@@ -645,12 +646,14 @@ fn compute_adaptive_rrf_weights(query: &str, base: RetrieverWeights) -> Retrieve
         RetrieverWeights {
             dense: base.dense * 0.70,
             sparse: base.sparse * 1.35,
+            bm25: base.bm25,
             minhash: base.minhash,
         }
     } else if rho < 0.15 {
         RetrieverWeights {
             dense: base.dense * 1.45,
             sparse: base.sparse * 0.70,
+            bm25: base.bm25,
             minhash: base.minhash,
         }
     } else {
@@ -1443,6 +1446,7 @@ fn main() {
         let base_weights = RetrieverWeights {
             dense: dense_weight,
             sparse: sparse_weight,
+            bm25: 1.0,
             minhash: 1.0,
         }
         .validate()
@@ -1533,6 +1537,7 @@ fn main() {
                 content_contains: None,
                 dense_query: Some(qvec.clone()),
                 sparse_query: Some(sparse_query.clone()),
+                bm25_query: None,
                 minhash_members: None,
                 rerank_exact_vector: export_mode == "v011",
                 rerank_metric: VectorMetric::Cosine,
@@ -1666,6 +1671,7 @@ fn main() {
                             RetrieverWeights {
                                 dense: 1.0,
                                 sparse: 0.0,
+                                bm25: 0.0,
                                 minhash: 0.0,
                             },
                         )
@@ -1902,6 +1908,7 @@ fn main() {
                         content_contains: None,
                         dense_query: Some(qvec.clone()),
                         sparse_query: None,
+                        bm25_query: None,
                         minhash_members: None,
                         rerank_exact_vector: false,
                         rerank_metric: VectorMetric::Cosine,
