@@ -22,7 +22,7 @@ Addresses EVERY P0 and P1 finding from `codex`'s independent audit of `v44_balan
 - Enforces strict 0 exact / 0 QA / 0 8-gram overlap against LongMemEval-S (500) and
   Locked-120 (120), plus real Bolt tokenizer & eval-packer 0.00% skip verification.
 
-Outputs to `/work/mindfall_backups/data/v44_balanced_v2/` (never modifying originals).
+Outputs to `$MINDFALL_ROOT/data/v44_balanced_v3/` (never modifying originals).
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import random
 import re
 import sys
@@ -42,7 +43,7 @@ import build_v44_clean_training_data as v44  # noqa: E402
 import train_approach2_mongrel_kv_lora as trainer  # noqa: E402
 from transformers import AutoTokenizer  # noqa: E402
 
-ROOT = Path("/work/mindfall_backups")
+ROOT = Path(os.environ.get("MINDFALL_ROOT", "."))
 DATA = ROOT / "data"
 OUT = DATA / "v44_balanced_v3"
 MAIN_OUT = "p4_approach1_sft_v44_balanced_v3_docs_train.jsonl.gz"

@@ -1,4 +1,4 @@
-# Deploying Mindfall on ARM64
+# Deploying Mindfall™ on ARM64
 
 Use `tripi v2.1.0` for the Zhouyi V3 (Sky1) examples. The Bolt release artifact is `mindfall-bolt-s2v6cf-ckpt80-Q4_K_M.gguf`. Set `LOOPBACK` to your numeric IPv4 loopback address and substitute the paths for your system. Rust handles database access. Only offline conversion needs Python.
 
@@ -176,4 +176,5 @@ For Cascade use `chsp_k8v4_l5k4v8` and record `recurrent_quant` with the capture
 ## 8. Verify the backend
 
 - On `TNPU0004` with `w8192`, the [checkpoint-80 tests](benchmarks.md) recorded 16/16 recalls at 4,120 tokens with zero fallbacks. Check `mem_off` separately. The `--pld` run used 23.20 MB and delivered 24.68 tok/s, 62.80× TTFT and 16.57× wall speedup.
+- On CIX P1 (`tripi v2.1.0` Row 6), Qwen4 Champion `qwen4_stage2_mhsp_v2_student_c2 / checkpoint-35` (`Q4_K_M-tripi2d` GGUF, `4/4` recall, `mem_off_eq: true`) delivered 1,222.24 ms warm TTFT (63.07× faster than cold RAG), `tg128` 13.76 tok/s, and a 71.80 MiB MHSP v2 page.
 - For ARM64 NEON use `llama.cpp` branch `feat/mongrelkv-v2-sparse-kv`. Check `GET /props` before enabling pages. Bolt passed NPU parity 2/2 (`max_abs_diff = 0`) and `mindfall_runtime --bench-kv-turn` recall 4/4. The branch also supports hybrid sparse-KV and recurrent-state extraction and injection for CHSP (`nemotron_h_moe`) and MHSP v2 (`qwen4exp`). Validate each family with its own fixtures.

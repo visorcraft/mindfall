@@ -337,7 +337,8 @@ def build_question_haystack_chunks(
     cid = 1
     body_win_lines = max(1, int(win_lines) - 1)
     for s_idx, (sid, sdate, turns) in enumerate(zip(sess_ids, sess_dates, sess_list)):
-        header = f"Session {sid} ({sdate}):"
+        anon_sid = f"s{s_idx + 1:02d}"
+        header = f"Session {anon_sid} ({sdate}):"
         turn_lines: List[str] = []
         for turn in turns:
             if isinstance(turn, dict):
@@ -394,6 +395,7 @@ def build_question_haystack_chunks(
                 chunks.append({
                     "id": cid,
                     "session_id": str(sid),
+                    "anon_session_id": anon_sid,
                     "session_date": str(sdate),
                     "session_idx": s_idx,
                     "part_idx": p_idx,
@@ -401,7 +403,7 @@ def build_question_haystack_chunks(
                     "tenant_id": 1,
                     "repo_id": 101,
                     "state": "active",
-                    "symbol_path": f"lme/{sid}:L{start}-{end}#p{p_idx}",
+                    "symbol_path": f"lme/{anon_sid}:L{start}-{end}#p{p_idx}",
                     "content": f"{header}\n{part_out}",
                 })
                 cid += 1
@@ -2023,6 +2025,7 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
         "cacheblend_ratio": round(float(args.cacheblend_ratio), 4),
         "dtype": str(dtype),
         "seed": int(args.seed),
+        "anonymize_session_ids": True,
     }
     if retriever_sha256 is not None:
         run_cfg["retriever_sha256"] = retriever_sha256
@@ -2195,6 +2198,10 @@ def run_eval(args: argparse.Namespace) -> Dict[str, Any]:
             )
             ret_ms = (time.perf_counter() - t_ret0) * 1000.0
             doc_txt = packed["doc_txt"]
+            if re.search(r"(?:Session |lme/)(?:answer_|sharegpt_|ultrachat_)", doc_txt):
+                raise RuntimeError(
+                    f"Fail-closed session-ID anonymization violation in doc_txt for question {qid!r}"
+                )
             retained_ids = packed["retained_hit_ids"]
             retained_id_set = set(retained_ids)
             packed_ans_hit = any(

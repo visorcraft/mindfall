@@ -1,20 +1,20 @@
-# Mindfall
+# Mindfall™
 
-Mindfall gives language models persistent, repository-scoped memory in MongrelDB. The native Rust runtime indexes tracked code, retrieves authorized evidence, handles memory operations and verifies citations. Training and export run offline. You can also use the MCP tools without hosting a model.
+Mindfall gives language models persistent, repository-scoped memory in MongrelDB™. The native Rust runtime indexes tracked code, retrieves authorized evidence, handles memory operations and verifies citations. Training and export run offline. You can also use the MCP tools without hosting a model.
 
 ## Shipped results and evaluation status
 
 | Model | Frozen, no RAG | Frozen + Text RAG | Trained Text RAG | Compressed state | GenCap with state |
 |---|---:|---:|---|---|---:|
-| Bolt E4B | 4.20% | 41.40% | `v8/180` 54.40% | **MongrelKV v2 49.80%** | 36/40 |
-| Cascade 3-30B-A3B | 5.60% | 34.60% | `v9 / adapter_final` 48.60% | **CHSP 48.80%** | 37/40 |
-| Qwen4-35B-A3B | 5.80% | 56.80% | `v8/140` 54.40% | **MHSP v2 `student_v3/20` 57.20%** (provisional; HP500 in progress) | 37/40 |
+| Bolt E4B | 4.20% | 44.80% | `v8/180` 56.20% (`s2v6cf/80` T 54.40%, `W20` 44.00%) | **MongrelKV™ v2 `s2v6cf/80` 48.40%** (`v8/180` FQ 55.60%) | 36/40 |
+| Cascade 3-30B-A3B | 5.60% | 35.80% | `v9 / adapter_final` 48.60% | **CHSP 48.00%** (`phi-4` 57.60%) | 37/40 |
+| Qwen4-35B-A3B | 5.80% | 56.80% | `v9c/25` 58.00% · `v8/140` 55.60% | **MHSP v2 `student_c2/35` 57.00%** (`phi-4` 62.80%) | 36/40 |
 
-Percentages are official LongMemEval-S Wu 2025 scores over 500 questions. The [benchmark tables](docs/benchmarks.md) include false abstentions, Locked-120, HotpotQA-500, security checks and Qwen4 run status as of 2026-12-29.
+Percentages are clean anonymized (`s01, s02, ...` session IDs; `97.0%` = `456/470` answerable, `97.2%` = `486/500` overall packing recall) official LongMemEval-S Wu 2025 scores over 500 questions, cross-checked with a second `microsoft/phi-4` judge (Bolt `κ = 0.8092`, Qwen4 `C2/35` `κ = 0.842–0.856`, Cascade 3 `κ = 0.777`). See [docs/benchmarks.md](docs/benchmarks.md) for full `T/F/FQ/G/Q` tables, false abstentions, Locked-120, HotpotQA-500, and security checks.
 
-- **Bolt** ships `s2_v8_180_s2v6cf / checkpoint-80` (`r=32/64`, `fa_5_11_17_23`, `l23q8_restq4`). It reduced false abstentions from the teacher's 10.85% to 4.26%, passed 50/50 unseen OOD and 13/13 Suite 1, and scored 0.3337 / 0.3144 / 0.9917 on Locked-120. Certified `checkpoint-40` scored 49.00% Wu25.
-- **Cascade** uses `stage1_text_teacher_v44bal7_v9 / adapter_final` directly with `chsp_k8v4_l5k4v8`. It gained 14.20 percentage points over frozen Text RAG and 0.20 over its trained text arm. HotpotQA gold containment rose from 65.8% to 66.8% versus trained text.
-- **Qwen4** uses `v8 / checkpoint-140` as its only trained text baseline (56.81% non-abs, 1.06% FA, 37/40 GenCap, 0.2791 / 0.3104 Locked-120 F1). Provisional MHSP v2 champion `student_v3 / checkpoint-20` reached **57.20%** Wu25 (57.66% non-abs, 15/30 `_abs`, 5.32% FA, 37/40 GenCap), beating frozen Text RAG by +0.40 percentage points and `v8/140` by +2.80 points; `student_v3 / checkpoint-30` scored 56.60% (37/40) and `student_v3 / checkpoint-10` scored 56.00% (36/40). HotpotQA-500 and final certification remain in progress.
+- **Bolt** ships `s2_v8_180_s2v6cf / checkpoint-80` (`r=32/64`, `fa_5_11_17_23`, `l23q8_restq4`) at **48.40%** clean anonymized Wu25 (`49.79%` non-abs, `4.04%` FA; paired Text-RAG `54.40%`), passing 50/50 unseen OOD, 13/13 Suite 1, `64.4%` HotpotQA-500 containment (vs `64.0%` BF16 KV), and 0.3337 / 0.3144 / 0.9917 on Locked-120. Across full-layer vs sparse-global ablations (`v8/180`: `T 56.20% / F 56.60% / FQ 55.60% / G 47.60% / Q 47.20%`; Frozen Base: `T 44.80% / F 44.60% / G 40.40% / Q 40.80%`), `FQ` (all 24 layers quantized) tracks full BF16 within 1.0 pp.
+- **Cascade** uses `stage1_text_teacher_v44bal7_v9 / adapter_final` directly with `chsp_k8v4_l5k4v8`, scoring **48.00%** clean anonymized Wu25 (`49.36%` non-abs, `2.55%` FA; `phi-4` `57.60%`) vs `48.60%` Text-RAG (`phi-4` `59.00%`) and +12.20 pp over Frozen Base Text-RAG (`35.80%`). HotpotQA-500 gold containment rose from `65.8%` to `66.8%` vs trained text.
+- **Qwen4** ships `qwen4_stage2_mhsp_v2_student_c2 / checkpoint-35` (`mhsp_v2_k4v8_l35q8_rec8`) at **57.00%** clean anonymized Wu25 (`285/500`, `58.09%` non-abs, `2.77%` FA, `36/40` GenCap, `0.2754 / 0.2977 / 0.9833` Locked-120; `phi-4` `62.80%`), beating both its own paired Text-RAG arm (`56.20%`, `phi-4` `62.40%`) and full-40L BF16 MHSP (`56.80%`, `phi-4` `64.00%`) as well as Frozen Base Text-RAG (`56.80%`, `29.15%` FA) and Row-5 GGUF Stage-1 baseline `v8/140` (`55.60%`), alongside its direct Stage-1 parent `v9c/25` (`58.00%`). It passes unseen OOD 50/50 (0 leaks) and Suite 1 100% (0 leaks on `same_dist` + `ood_format`), reaches 73.60% HotpotQA-500 hit vs 72.40% RAG, drops `-80.97%` sym / `-52.47%` ans under Shuffled-V (`-77.27%` / `-55.83%` with GDN reset), and verifies live on CIX P1 (`tripi v2.1.0` Row 6: 1,222.24 ms warm = 63.07× cold RAG, `tg128` 13.76 tok/s, 71.80 MiB page) and `Q4_K_M-tripi2d` GGUF (`4/4` recall, `mem_off_eq: true`).
 
 ## Engines
 
@@ -256,3 +256,9 @@ cargo test
 python3 -m py_compile train/*.py data_scripts/*.py
 python3 -m unittest discover -s train -p 'test_*.py'
 ```
+
+## License & Trademarks
+
+- **Source code:** Licensed under the **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)).
+- **Model weights:** Bolt E4B and Cascade 3 model weights/adapters are released under **OpenMDW-1.1** ([`LICENSE-OPENMDW-1.1.txt`](LICENSE-OPENMDW-1.1.txt)) to align with NVIDIA's OpenMDW-1.1 bases (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` and `nvidia/Nemotron-Labs-Cascade-3-30B-A3B`); Qwen4 model weights/adapters are released under **Apache-2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)) to align with `Qwen/Qwen4-35B-A3B`.
+- **Trademarks:** **Mindfall™**, **MongrelKV™**, and **MongrelDB™** are trademarks of VisorCraft. Neither Apache-2.0 nor OpenMDW-1.1 grants trademark rights; see [`TRADEMARKS.md`](TRADEMARKS.md) for permitted uses and guidelines.

@@ -450,14 +450,15 @@ def main() -> None:
                     clean_lines.append(f"{role}: {txt}")
             if str(sid) in ans_sids and clean_lines:
                 mid = mem_id_seq
+                anon_sid = f"s{s_idx + 1:02d}"
                 mem_id_seq += 1
                 clean_entries.append({
                     "id": mid,
                     "repo": "longmemeval_dev",
-                    "symbol": f"lme/{qid}/{sid}",
+                    "symbol": f"lme/{qid}/{anon_sid}",
                     "valid_from": 1790000000000000000 + s_idx * 1_000_000_000,
                     "state": "active",
-                    "content": f"Session {sid} ({sdate}):\n" + "\n".join(clean_lines)[:1000],
+                    "content": f"Session {anon_sid} ({sdate}):\n" + "\n".join(clean_lines)[:1000],
                 })
 
         # Place the 100 LongMemEval-S Dev questions strictly in dev_eval.jsonl

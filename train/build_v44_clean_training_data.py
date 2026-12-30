@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import json
+import os
 import random
 import re
 import tomllib
@@ -17,7 +18,7 @@ else:
     import build_multidoc_conflict_slice as conflict
     from build_v5_counterfactual_dataset import ABSTAIN_ANSWER
 
-ROOT = Path("/work/mindfall_backups")
+ROOT = Path(os.environ.get("MINDFALL_ROOT", "."))
 DATA = ROOT / "data"
 OUT = DATA / "v44_clean"
 MAIN = "p4_approach1_sft_v44_docs_train.jsonl.gz"

@@ -1,8 +1,8 @@
-# Mindfall architecture
+# Mindfall™ architecture
 
 ## 1. System Overview
 
-Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB** (`mongreldb-core 0.70.4`) bi-temporal memory engine with a strict language boundary:
+Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB™** (`mongreldb-core 0.71.0`) bi-temporal memory engine with a strict language boundary:
 
 - **Shipped runtime & database path (100% Rust + C/C++ via TriPi / `llama.cpp`):** Zero Python, zero PyO3. All schema management, bi-temporal supersession, hybrid retrieval, embedding inference (`CandleBertEmbeddingProvider`), repo sync (`ingest_repo`/`sync_repo`), and mid-stream token interception run natively in Rust.
 - **Offline GPU training & export (`train/`, `data_scripts/`):** Python (`PyTorch` / CUDA) operates strictly offline on flat JSONL/JSONL.GZ/f32/safetensors/GGUF/ONNX files and never imports or connects to MongrelDB.
@@ -20,7 +20,7 @@ Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB** 
         │ (1) Intercept span                       │ (3) Inject <mem_result>
         ▼                                          │     with [mem:<id>]
   ┌───────────────────────────────────────────┐    │
-  │ In-Process MongrelDB 0.70.4 (100% Rust)   │    │
+  │ In-Process MongrelDB 0.71.0 (100% Rust)   │    │
   │ + CandleBertEmbeddingProvider (768d CLS)  │────┘
   │                                           │
   │ • Write/Sync: chunk + hash → atomic       │
@@ -55,6 +55,8 @@ Because `mongreldb-core`'s `SearchRequest` filters a single table, all hard retr
 | `valid_to_ts` | `TimestampNanos` | `LearnedRange` | Validity end (`i64::MAX` open-end sentinel for active rows) |
 | `ingested_at` | `TimestampNanos` | None | Ingestion wall/logical timestamp (nanoseconds) |
 | `superseded_by` | `Int64` (nullable) | None | Forward link to superseding memory ID |
+| `trust_ring` | `Int64` (nullable) | None | Optional trust-ring classification |
+| `bm25_text` | `Bytes` (nullable) | `Bm25` | Dedicated text column for opt-in MongrelDB 0.71.0 in-engine BM25 fusion (`--enable-bm25`, default off) |
 
 ### 2.2 `memory_stats` & `recall_telemetry`
 - **`memory_stats`:** `memory_id` (PK), `access_count`, `last_accessed_at`, `episodic_utility` (`Float64`), `feedback_count`. Updated with serialized transactions without touching `memories` (verified zero re-embeds in P0 test #6).
@@ -73,7 +75,7 @@ The diagram above shows explicit retrieval. The runtime inserts bounded, attribu
 
 ### Page formats
 
-MongrelKV v1 uses one quantization type per page. MongrelKV v2 uses the 20-byte header with `version=2` and `quant_id=0xFF` and a 24-byte descriptor per layer. The manifest identifies `mixed_v2`. Each descriptor selects BF16 (1), `int8_g32` (2) or `int4_g32` (3). Zero is invalid and reserved fields must be zero. The decoder dispatches by version. GGUF weight quantization and cached-state quantization are independent.
+MongrelKV™ v1 uses one quantization type per page. MongrelKV v2 uses the 20-byte header with `version=2` and `quant_id=0xFF` and a 24-byte descriptor per layer. The manifest identifies `mixed_v2`. Each descriptor selects BF16 (1), `int8_g32` (2) or `int4_g32` (3). Zero is invalid and reserved fields must be zero. The decoder dispatches by version. GGUF weight quantization and cached-state quantization are independent.
 
 - **Bolt E4B** owns KV at layers 0 through 23. Later layers share donor state. `fa_5_11_17_23` stores the four full-attention owners. `l23q8_restq4` keeps layer 23 at Q8 and the other three at Q4. Keys and values are distinct. Sliding attention uses absolute positions and a 512-token window. Keep question tokens separate from the restored prefix.
 - **Cascade 3-30B-A3B** combines six attention layers with 23 Mamba-2 layers. CHSP carries attention KV and recurrent state. `chsp_k8v4_l5k4v8` uses K8/V4 with K4/V8 on attention slot 5. Recurrent precision is a separate choice.

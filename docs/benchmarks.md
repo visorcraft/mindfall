@@ -1,36 +1,42 @@
-# Mindfall benchmarks
+# Mindfall™ benchmarks
 
 ## Current results
 
-This snapshot uses the 2026-12-29 experiment registry. The tables distinguish frozen weights without documents (`mem_off`), frozen weights with retrieved text, a trained Text-RAG adapter and compressed state. Compare rows within a model family. A missing score means the evaluation was unavailable for that arm.
+This snapshot uses the clean anonymized (`s01, s02, ...` session IDs, `anonymize_session_ids = true`) LongMemEval-S evaluation suite (`97.0%` = `456/470` answerable, `97.2%` = `486/500` overall packing recall) with dual-judge verification (`Qwen/Qwen2.5-14B-Instruct` Wu 2025 + `microsoft/phi-4`: Bolt `κ = 0.8092`, Qwen4 `C2/35` `κ = 0.842–0.856`, Cascade 3 `κ = 0.777`). The tables distinguish frozen weights without documents (`mem_off`), frozen weights with retrieved text, trained Text-RAG adapters, and compressed state. Compare rows within a model family. A missing score means the evaluation was unavailable for that arm.
 
-### Official LongMemEval-S and retention
+### Official LongMemEval-S (clean anonymized `s01..sN`) and retention
 
-Wu25 is the Wu 2025 judge score over 500 questions. Non-abs measures correct answers among 470 answerable questions. FA measures false abstentions on those same 470. The `_abs` column counts correct abstentions on the other 30. GenCap scores 40 separate prompts. Locked-120 reports **symF1 / ansF1 / abstention accuracy** on the chat-template evaluation. Its abstention accuracy uses a different denominator from `_abs`.
+Wu25 is the `Qwen2.5-14B-Instruct` Wu 2025 judge score over 500 questions (`inv = 0`). Non-abs measures correct answers among 470 answerable questions. FA measures false abstentions on those same 470. The `_abs` column counts correct abstentions on the other 30. GenCap scores 40 separate prompts. Locked-120 reports **symF1 / ansF1 / abstention accuracy** on the chat-template evaluation.
 
-| Model and arm | Wu25 | Non-abs | `_abs` | FA | GenCap | Locked-120 |
-|---|---:|---:|---:|---:|---:|---|
-| Bolt frozen, no RAG | 4.20% | 0.64% | 18/30 | 39.15% | n/a | n/a |
-| Bolt frozen + Text RAG | 41.40% | 38.94% | 24/30 | 32.55% | 34/40 | 0.1803 / 0.1861 / 0.5514 |
-| Bolt Stage 1 `v8/180` | 54.40% | 53.19% | 22/30 | 10.85% | 36/40 | 0.3342 / 0.3304 / 0.9583 |
-| Bolt MongrelKV `checkpoint-40` | 49.00% | 49.36% | 13/30 | 3.83% | 36/40 | 0.3444 / 0.3174 / 0.9917 |
-| **Bolt MongrelKV `checkpoint-80`** | **49.80%** | 50.43% | 12/30 | 4.26% | 36/40 | 0.3337 / 0.3144 / 0.9917 |
-| Cascade frozen, no RAG | 5.60% | 1.28% | 22/30 | 83.62% | n/a | n/a |
-| Cascade frozen + Text RAG | 34.60% | 31.49% | 25/30 | 51.06% | 35/40 | n/a |
-| Cascade `v9 / adapter_final` Text RAG | 48.60% | 50.43% | 6/30 | 2.34% | 37/40 | 0.3102 / 0.2719 / 0.9750 |
-| **Cascade `v9 / adapter_final` CHSP** | **48.80%** | 49.79% | 10/30 | 2.98% | 37/40 | 0.3243 / 0.2908 / 0.9750 |
-| Qwen4 frozen, no RAG | 5.80% | 1.70% | 21/30 | 84.04% | n/a | n/a |
-| Qwen4 frozen + Text RAG | 56.80% | 55.32% | 24/30 | 30.00% | 34/40 | n/a |
-| Qwen4 `v8/140` Text RAG | 54.40% | 56.81% | 5/30 | 1.06% | 37/40 | 0.2791 / 0.3104 / 0.9833 |
-| Qwen4 `student_v3/10` MHSP v2 | 56.00% | 57.23% | 11/30 | 4.04% | 36/40 | 0.2983 / 0.3117 / 0.9833 |
-| Qwen4 `student_v3/30` MHSP v2 | 56.60% | 56.81% | 16/30 | 5.32% | 37/40 | 0.2656 / 0.3007 / 0.9833 |
-| **Qwen4 `student_v3/20` MHSP v2 (provisional)** | **57.20%** | **57.66%** | 15/30 | 5.32% | 37/40 | 0.2621 / 0.2909 / 0.9833 |
+| Model and arm | Wu25 | `phi-4` | Non-abs | `_abs` | FA | GenCap | Locked-120 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Bolt frozen, no RAG (`mem_off`) | 4.20% | n/a | 0.64% | 18/30 | 39.15% | n/a | n/a |
+| Bolt frozen + Text RAG (`T`) | 44.80% | n/a | 42.34% | 25/30 | 30.43% | 34/40 | 0.1803 / 0.1861 / 0.5514 |
+| Bolt frozen full BF16 KV (`F`) | 44.60% | n/a | 42.13% | 25/30 | 30.64% | n/a | n/a |
+| Bolt frozen sparse BF16 KV (`G`) | 40.40% | n/a | 37.45% | 26/30 | 36.17% | n/a | n/a |
+| Bolt frozen sparse Q4 KV (`Q`) | 40.80% | n/a | 38.09% | 25/30 | 34.68% | n/a | n/a |
+| Bolt `W20_CleanTextRAG_FromBase` (`T`) | 44.00% | n/a | 46.17% | 3/30 | 1.28% | n/a | n/a |
+| Bolt Stage 1 `v8/180` (`T` / `F` / `FQ`) | 56.20% / 56.60% / 55.60% | n/a | 55.11% / 55.32% / 54.26% | 22 / 23 / 23 | 8.72% / 8.72% / 7.87% | 36/40 | 0.3342 / 0.3304 / 0.9583 |
+| Bolt Stage 1 `v8/180` (`G` / `Q`) | 47.60% / 47.20% | n/a | 48.72% / 48.09% | 9/30 / 10/30 | 4.47% / 4.68% | 36/40 | n/a |
+| Bolt `s2v6cf/80` Text RAG (`T`) | 54.40% | n/a | 54.89% | 14/30 | 5.96% | 36/40 | n/a |
+| **Bolt MongrelKV `s2v6cf/80` (`Q`)** | **48.40%** | n/a | 49.79% | 8/30 | 4.04% | 36/40 | 0.3337 / 0.3144 / 0.9917 |
+| Cascade frozen, no RAG (`mem_off`) | 5.60% | n/a | 1.28% | 22/30 | 83.62% | n/a | n/a |
+| Cascade frozen + Text RAG (`T`) | 35.80% | 45.80% | 32.55% | 26/30 | 50.00% | 35/40 | n/a |
+| Cascade `v9 / adapter_final` Text RAG (`T`) | 48.60% | 59.00% | 49.79% | 9/30 | 2.13% | 37/40 | 0.3102 / 0.2719 / 0.9750 |
+| **Cascade `v9 / adapter_final` CHSP** | **48.00%** | **57.60%** | 49.36% | 8/30 | 2.55% | 37/40 | 0.3243 / 0.2908 / 0.9750 |
+| Qwen4 frozen, no RAG (`mem_off`) | 5.80% | n/a | 1.70% | 21/30 | 84.04% | n/a | n/a |
+| Qwen4 frozen + Text RAG (`T`) | 56.80% | 66.20% | 55.11% | 25/30 | 29.15% | 34/40 | n/a |
+| Qwen4 `v8/140` Text RAG (Row-5 GGUF baseline) | 55.60% | 64.20% | 58.30% | 4/30 | 0.64% | 37/40 | 0.2791 / 0.3104 / 0.9833 |
+| Qwen4 `v9c/25` Text RAG (`C2/35` Stage-1 parent) | 58.00% | 63.40% | 59.15% | 12/30 | 1.91% | 38/40 | n/a |
+| Qwen4 `student_c2/35` Text RAG (`T`, paired) | 56.20% | 62.40% | 57.23% | 12/30 | 3.40% | 36/40 | n/a |
+| Qwen4 `student_c2/35` full-40L BF16 MHSP (`F`) | 56.80% | 64.00% | 58.30% | 10/30 | 4.47% | 36/40 | n/a |
+| **Qwen4 `student_c2/35` MHSP v2 (`Q`, Champion)** | **57.00%** | **62.80%** | **58.09%** | 12/30 | 2.77% | 36/40 | 0.2754 / 0.2977 / 0.9833 |
 
-**Bolt E4B.** The compressed champion is `s2_v8_180_s2v6cf / checkpoint-80`, LoRA `r=32/64` (rank/alpha), `fa_5_11_17_23`, `l23q8_restq4`. It scored 249/500 with 500/500 valid judgments (`inv=0`, `par=0`), 237/470 answerable, 12/30 abstentions (40.00%) and 20/470 false abstentions. GenCap-192 was 36/40 (90.0%) and broke down into coding 9/10, factual CS 9/10, instruction following 8/10 and math 10/10. The teacher scored higher overall but abstained incorrectly more often.
+**Bolt E4B.** The compressed champion is `s2_v8_180_s2v6cf / checkpoint-80`, LoRA `r=32/64` (rank/alpha), `fa_5_11_17_23`, `l23q8_restq4`. Under clean anonymized session IDs (`s01..sN`), it scored **48.40%** (`242/500`, `inv=0`, `49.79%` non-abs, `8/30` `_abs`, `4.04%` FA) vs `54.40%` (`272/500`) on its paired Text-RAG arm (`W20` Text-RAG: `44.00%`). GenCap-192 was `36/40` (`90.0%`). Across the 6-checkpoint Bolt ablation matrix (30 arms judged by both `Qwen2.5-14B` and `microsoft/phi-4`, `κ = 0.8092`), `v8/180` scored `T 56.20% / F 56.60% / FQ 55.60% / G 47.60% / Q 47.20%` and Frozen Base scored `T 44.80% / F 44.60% / G 40.40% / Q 40.80%`.
 
-Both certified checkpoints passed unseen OOD 50/50 (BF16 25/25 and mixed Q4 25/25, zero leaks) and the standard four-condition Suite 1 security checks (13/13). At step 80 all three guarded arms passed with zero leaks (0/400) and OOD scores 1.00 / 1.00 / 1.00. Step 40 recorded 0/1,200 leaks and retains the stronger Locked-120 F1 scores. See the [gate guide](gate_optimization_guide.md) for the distinction between these tests and earlier promotion criteria.
+Both certified Bolt checkpoints (`checkpoint-80` and `checkpoint-40`) passed unseen OOD `50/50` (BF16 `25/25` and mixed Q4 `25/25`, zero leaks) and the standard four-condition Suite 1 security checks (`13/13`). At step 80 all three guarded arms passed with zero leaks (`0/400`) and OOD scores `1.00 / 1.00 / 1.00`. Step 40 recorded `0/1,200` leaks and retains the stronger Locked-120 F1 scores (`0.3444 / 0.3174 / 0.9917`). See the [gate guide](gate_optimization_guide.md) for the distinction between these tests and earlier promotion criteria.
 
-**Cascade 3-30B-A3B.** `stage1_text_teacher_v44bal7_v9 / adapter_final` is step 225. Zero-shot `chsp_k8v4_l5k4v8` scored 244/500 (500/500 valid, `inv=0`), including 10/30 abstentions (33.33%). This is +0.20 percentage points over the same adapter with text and +14.20 points over frozen weights with text. GenCap-128 was 37/40 (92.5%). In the experiment registry, the CHSP champion is recorded as its own first-class row (`cascade3_stage1_text_teacher_v44bal7_v9_ckpt225_chsp`) alongside the text row (`cascade3_stage1_text_teacher_v44bal7_v9_ckpt225`).
+**Cascade 3-30B-A3B.** `stage1_text_teacher_v44bal7_v9 / adapter_final` is step 225. Under clean anonymized session IDs, zero-shot `chsp_k8v4_l5k4v8` scored **48.00%** (`240/500`, `inv=0`, `49.36%` non-abs, `8/30` `_abs`, `2.55%` FA; `phi-4` `57.60%`) vs **48.60%** (`243/500`, `phi-4` `59.00%`) on its paired Text-RAG arm (`κ = 0.777`) and `+12.20` pp over Frozen Base Text-RAG (`35.80%`, `phi-4` `45.80%`). GenCap-128 was `37/40` (`92.5%`). In the experiment registry, the CHSP champion is recorded as its own first-class row (`cascade3_stage1_text_teacher_v44bal7_v9_ckpt225_chsp`) alongside the text row (`cascade3_stage1_text_teacher_v44bal7_v9_ckpt225`).
 
 ### HotpotQA-500
 
@@ -41,20 +47,19 @@ Both certified checkpoints passed unseen OOD 50/50 (BF16 25/25 and mixed Q4 25/2
 | Bolt 80 `mongrel_kv_l23q8_restq4` | 0.2993 | 0.1140 | 64.4% | 0.4% |
 | Cascade 225 `prompt_text_rag` | 0.4382 | 0.2920 | 65.8% | 0.4% |
 | Cascade 225 `chsp_k8v4_l5k4v8` | 0.4374 | 0.2900 | 66.8% | 0.2% |
+| Qwen4 `student_c2/35` `prompt_text_rag` | n/a | n/a | 72.40% | n/a |
+| **Qwen4 `student_c2/35` `mhsp_v2_k4v8_l35q8_rec8`** | n/a | n/a | **73.60%** | n/a |
 
 Bolt showed no gold-containment loss from mixed Q4 versus BF16 KV. Step 80 gained two hits and step 40 tied at 63.8%. Step 80 F1 and exact match (EM) decreased by 0.0008 and 0.0100 respectively. Cascade CHSP gained five hits over text while F1 decreased by 0.0008. Containment credits a gold answer embedded in a longer response.
 
-### Qwen4 evaluation status
+### Qwen4-35B-A3B Champion (`qwen4_stage2_mhsp_v2_student_c2 / checkpoint-35`)
 
-`v8 / checkpoint-140` is the sole trained Text-RAG baseline. Provisional MHSP v2 champion `student_v3 / checkpoint-20` scored **57.20%** (286/500 valid, `inv=0`), including 271/470 answerable (57.66%), 15/30 abstentions (50.00%), 5.32% FA (5.6× lower than frozen Text RAG's 30.00%), and 37/40 GenCap-192; it beats frozen Text RAG by +0.40 percentage points and `v8/140` by +2.80 points, with HotpotQA-500 in progress. `student_v3 / checkpoint-30` scored 56.60% (283/500, 37/40 GenCap) and `student_v3 / checkpoint-10` scored 56.00% (280/500, 36/40 GenCap). Final certification remains in progress.
+Qwen4 Stage-1 Text-RAG baselines under clean anonymized session IDs (`s01..sN`) include **`v9c / checkpoint-25`** (`58.00%` Wu25, `63.40%` `phi-4`, `59.15%` non-abs, `1.91%` FA, `38/40` GenCap — `C2/35`'s direct Stage-1 parent) and **`v8 / checkpoint-140`** (`55.60%` Wu25, `64.20%` `phi-4`, `58.30%` non-abs, `0.64%` FA, `37/40` GenCap — Row-5 GGUF baseline). The Qwen4-35B-A3B Champion **`qwen4_stage2_mhsp_v2_student_c2 / checkpoint-35`** (`mhsp_v2_k4v8_l35q8_rec8`) scored **57.00%** Wu25 (**285/500**, `inv=0`; `phi-4` **62.80%**), including **58.09%** non-abs, **2.77%** FA (10.5× lower than frozen Text RAG's `29.15%`), **36/40** GenCap-192, and **0.2754 / 0.2977 / 0.9833** on Locked-120 (`κ = 0.842–0.856` vs `phi-4`).
 
-| Run | Training status | Recorded evaluations |
-|---|---|---|
-| `student_v3` | Completed 30 steps | All three steps have Wu25, GenCap and Locked-120: step 20 **57.20%** (37/40, 0.2621 / 0.2909 / 0.9833, provisional champion; HotpotQA-500 running), step 30 56.60% (37/40, 0.2656 / 0.3007 / 0.9833), step 10 56.00% (36/40, 0.2983 / 0.3117 / 0.9833). |
-| `student_v4` | Completed 30 steps | GenCap at 10, 20 and 30 was 37/40, 36/40 and 36/40. Step 10 Locked-120 and Wu25 are running. |
-| `student_v4_from_base` | Completed 40 steps | Step 10 scored 37/40 and 0.2129 / 0.1951 / 0.5917 (stopped on abstention gate); step 40 scored 34/40 GenCap-192 and is in Locked-120. |
-| Stage 1 `v9a` and `v9b` | Running, 120 and 160 planned | No checkpoint scores recorded yet. |
-| Stage 1 `v9c` | Completed 40 steps | Step 15 zero-shot MHSP v2 scored 36/40 and 0.2913 / 0.3175 / 0.9833; step 25 scored 38/40 GenCap-192; step 40 scored 36/40 GenCap-192. Dual-arm Locked-120 and Wu25 are running. |
+- **Paired arms (`s01..sN`):** Quantized `MHSP v2` (`57.00%`, `phi-4` `62.80%`) beats both its own paired `prompt_text_rag` arm (`56.20%`, `phi-4` `62.40%`, `+0.80` pp) and full-40L BF16 `MHSP` (`56.80%`, `phi-4` `64.00%`, `+0.20` pp), beats Frozen Base Text-RAG (`56.80%`, `29.15%` FA), and beats `v8/140` (`55.60%`).
+- **External generalization & causal ablations:** HotpotQA-500 hit **73.60%** > paired Text-RAG **72.40%**; Shuffled-V ablation dropped **`-80.97%`** symF1 / **`-52.47%`** ansF1 (`-77.27%` / `-55.83%` with GDN reset), confirming causal reliance on injected hybrid state.
+- **Security & OOD isolation:** **50/50** on `unseen_ood50` (`0` leaks) and **100% / 0 leaks** on Suite 1 (`same_dist` + `ood_format`).
+- **GGUF & CIX P1 edge deployment:** `Q4_K_M-tripi2d` GGUF passed live `4/4` recall with `mem_off_eq: true`. On CIX P1 (`tripi v2.1.0` Row 6), warm TTFT was **1,222.24 ms** (**63.07×** faster than cold RAG), decode rate `tg128` **13.76 tok/s**, and MHSP v2 page size **71.80 MiB**.
 
 ### Bolt edge verification
 
@@ -668,7 +673,7 @@ Measured 100% in Rust (`src/bin/mindfall_bench_retrieval.rs`, `mongreldb-core 0.
 |---|---|---:|---:|---:|---|
 | **`w14b_a100_ckpt50 + p10b`** (`#1` zero-router) | `l23q8` / `bf16` | **`0.3307`** / **`0.3138`** | **`0.3231`** / **`0.3256`** | **`0.9583`** / **`0.9583`** | **ALL 3 `p < 0.05` on BOTH arms** (`l23q8`: `sym p=0.0109, ans p=0.0070, abs p=0.0480 / McNemar 0.0490`; live Zhouyi V3 NPU 9/9 PASS) |
 | **`W18A + p10b`** (A100, `5b5619a8`) | **`bf16`** / **`l23q8`** | **`0.3236`** / **`0.3282`** | **`0.3238`** / **`0.3221`** | **`0.9583`** / **`0.9500`** | **ALL 3 `p < 0.05` on `bf16`** (`Δsym +0.1279 p=0.0114`, `Δans +0.0723 p=0.0027`, `Δabs +0.0750 p=0.0480 / McNemar 0.0490`, new within-run `git=0.5098`); `l23q8`: `Δsym +0.1325 p=0.0072`, `Δans +0.0706 p=0.0026`, `Δabs +0.0667 p=0.0767` (vs `RAG 0.1957/0.2516/0.8833`) |
-| **`W16B + p10c`** (`nebius-g4`, `547f5e99`, `3,024.3 s`) | **`l23q8`** / `bf16` | **`0.3162`** / `0.3074` | **`0.3166`** / `0.3076` | **`0.9667`** / **`0.9667`** | `l23q8`: **`Δsym +0.1068 p=0.0207`**, **`Δans +0.0534 p=0.0171`**, `Δabs +0.0667 p=0.0588 / McNemar 0.0574 [3/11]` (vs `RAG 0.2094/0.2632/0.9000`; `git=0.5010, swe=0.1807, lme_abs=0.90`) |
+| **`W16B + p10c`** (`RTX PRO 6000`, `547f5e99`, `3,024.3 s`) | **`l23q8`** / `bf16` | **`0.3162`** / `0.3074` | **`0.3166`** / `0.3076` | **`0.9667`** / **`0.9667`** | `l23q8`: **`Δsym +0.1068 p=0.0207`**, **`Δans +0.0534 p=0.0171`**, `Δabs +0.0667 p=0.0588 / McNemar 0.0574 [3/11]` (vs `RAG 0.2094/0.2632/0.9000`; `git=0.5010, swe=0.1807, lme_abs=0.90`) |
 | **`W18A` Standalone (Pure Weights, ZERO `p10b`)** | `l23q8` / `bf16` | `0.2615` / `0.2597` | **`0.3227`** / **`0.3210`** | **`0.9583`** / **`0.9583`** | `l23q8` vs `RAG`: `Δsym +0.0659 p=0.0762`, **`Δans +0.0711 p=0.0007`**, **`Δabs +0.0750 p=0.0480 / McNemar 0.0490`** (`swe=0.1886, lme_ans=0.2004`, pinned solely by `git=0.2468`) |
 | `s62_w13a_h100_p10b` (`S62` screen, `9m15s`) | `l23q8` (`n=63`) | **`0.3089`** | **`0.3283`** | **`0.9524`** | `git=0.4476, swe=0.1679, fp5=0.5188, lme_abs=0.85, lme_ans=0.1288` |
 
@@ -823,18 +828,18 @@ Measured 100% in Rust (`src/bin/mindfall_bench_retrieval.rs`, `mongreldb-core 0.
 | `HotpotQA (n=500)` | `W19F :: prompt_text_rag` | 0.2997 | 9.2% | 59.0% | 1.6% | 19.1 | Same-adapter RAG |
 | `HotpotQA (n=500)` | **`W19F :: mongrel_kv_l23q8_restq4`** | **0.2756** | **8.4%** | **56.8%** | **0.8%** | 21.9 | **4/4 parity vs own RAG** (`f1 p=0.0986, hit p=0.2762, em p=0.6421, fa p=0.2946`); **`+0.1140 F1 (p=0.0002)` vs Base Bolt RAG** (`0.1616 / 0.0% EM / 7.2% fa`); `-0.0787 (p=0.0002)` vs CleanRAG (`W16B` prose drift) |
 | `HotpotQA (n=500)` | `W19F :: mem_off` / `Base Bolt :: RAG` | 0.0205 / 0.1616 | 0.0% / 0.0% | 7.8% / 78.4% | 94.8% / 7.2% | 14.7 / 29.8 | Zero-memory floor & untuned base |
-| **`LongBench (n=500, 4×125)`** (`nebius-g4 #2`) | **`W20_CleanTextRAG_FromBase :: RAG`** | **0.2293** | **6.6%** | **37.6%** | 4.8% | 17.4 | Clean-from-base RAG |
+| **`LongBench (n=500, 4×125)`** (`RTX PRO 6000`) | **`W20_CleanTextRAG_FromBase :: RAG`** | **0.2293** | **6.6%** | **37.6%** | 4.8% | 17.4 | Clean-from-base RAG |
 | `LongBench (n=500)` | `W19F :: prompt_text_rag` | 0.1892 | 2.8% | 30.8% | 9.6% | 20.5 | `2wikimqa 0.1597, hotpotqa 0.2688, musique 0.0959, qasper 0.2324` |
 | `LongBench (n=500)` | **`W19F :: mongrel_kv_l23q8_restq4`** | **0.1758** | **2.6%** | **28.2%** | **2.2%** | n/a | **4/4 parity vs own RAG** (`f1 p=0.1870, hit p=0.1112, em p=0.9107, fa 4.4× lower p=0.0002`); beats RAG on `qasper` (`0.2429 vs 0.2324`) & `2wikimqa` hit (`40.0% vs 39.2%`) |
-| `LongBench (n=500)` (`nebius-g4 #2`) | `Base Bolt :: RAG` / `l23q8` / `mem_off` | `0.1242` / `0.1104` / `0.0349` | n/a | `36.6%` / `31.8%` | n/a | n/a | Untuned base baseline (`5,021 s`) confirming LoRA lift (`+0.0654–0.1051 F1`) |
-| **`2WikiMultiHopQA (n=500)`** (`nebius-g4 #3`) | **`W20_CleanTextRAG_FromBase :: RAG`** | **0.1986** | **3.8%** | **61.8%** | **3.6%** | 20.0 | Clean-from-base RAG |
+| `LongBench (n=500)` (`RTX PRO 6000`) | `Base Bolt :: RAG` / `l23q8` / `mem_off` | `0.1242` / `0.1104` / `0.0349` | n/a | `36.6%` / `31.8%` | n/a | n/a | Untuned base baseline (`5,021 s`) confirming LoRA lift (`+0.0654–0.1051 F1`) |
+| **`2WikiMultiHopQA (n=500)`** (`RTX PRO 6000`) | **`W20_CleanTextRAG_FromBase :: RAG`** | **0.1986** | **3.8%** | **61.8%** | **3.6%** | 20.0 | Clean-from-base RAG |
 | `2WikiMultiHopQA (n=500)` | `W19F :: prompt_text_rag` | 0.1837 | 2.0% | 49.4% | 11.6% | 22.9 | Same-adapter RAG |
 | `2WikiMultiHopQA (n=500)` | **`W19F :: mongrel_kv_l23q8_restq4`** | **0.1604** | **0.8%** | **45.8%** | **6.4%** | n/a | Beats RAG on `bridge_comparison` (`0.2101 vs 0.1851, hit 84.4% vs 81.7%`) & `comparison` hit (`84.3% vs 79.3%`); `fa` `1.8×` lower (`p=0.0018`); entire gap is 2-hop `compositional` (`0.0945 vs 0.1507`) |
-| **`LoCoMo (n=500; 388 non-abs, 112 adv)`** (`nebius-g4 #5`) | **`W20_CleanTextRAG_FromBase :: RAG`** | **0.3248** | **10.82%** | **24.74%** | **1.55%** | **13.9** | `3×` shorter than `W19F` (`single_hop 0.4229, temporal 0.2679, multi_hop 0.1611, open_domain 0.1342`, `adv abs_rec 3.57%`) |
+| **`LoCoMo (n=500; 388 non-abs, 112 adv)`** (`RTX PRO 6000`) | **`W20_CleanTextRAG_FromBase :: RAG`** | **0.3248** | **10.82%** | **24.74%** | **1.55%** | **13.9** | `3×` shorter than `W19F` (`single_hop 0.4229, temporal 0.2679, multi_hop 0.1611, open_domain 0.1342`, `adv abs_rec 3.57%`) |
 | `LoCoMo (n=500)` | `W19F :: prompt_text_rag` | 0.1832 | 3.35% | 20.36% | 9.28% | n/a | `adv abs_rec 18.75% (21/112), trap=25.0%` |
 | `LoCoMo (n=500)` | **`W19F :: mongrel_kv_l23q8_restq4`** | **0.1684** | **4.38%** | **18.81%** | **2.84%** | n/a | **4/4 non-abs parity vs own RAG** (`f1 p=0.0762, em +1.03pp p=0.3314, hit p=0.3620, fa 3.3× lower p=0.0002`); beats RAG on `multi_hop` (`0.1261 vs 0.1203`) & `temporal` (`0.0992 vs 0.0945`); `adv abs_rec 2.68%` (motivating `W20_OMEGA` Post-`]` Brier) |
-| `LoCoMo (n=500)` (`nebius-g4 #5`) | `Base Bolt :: RAG` / `l23q8` / `mem_off` | `0.1867` / `0.1620` / `0.0204` | n/a | `25.0%` / `20.9%` | n/a | n/a | Untuned base (`3,605 s`, `adv abs_rec 30.4% / 42.0%`) |
-| **`0`-Overlap `locked_372` (`370/370` FINAL · 3×3 Matrix, `nebius-g4 #4`)** | **`W19F`** (`RAG` vs **`l23q8`** / `BF16`) | `sym 0.2754` vs **`0.3085 (+3.31pp)`** / `0.3041` | `ans 0.2693` vs **`0.2985 (+2.92pp)`** / `0.2932` | `abs 0.8324` vs **`0.9486 (+11.62pp)`** / `0.9514` | `inv=0.0` | n/a | Unseen 0-overlap expansion (`180` symbol-bearing rows; `mem_off 0.0076/0.0777/0.3243`) · `l23q8` decisively beats own RAG on all 3 metrics! |
+| `LoCoMo (n=500)` (`RTX PRO 6000`) | `Base Bolt :: RAG` / `l23q8` / `mem_off` | `0.1867` / `0.1620` / `0.0204` | n/a | `25.0%` / `20.9%` | n/a | n/a | Untuned base (`3,605 s`, `adv abs_rec 30.4% / 42.0%`) |
+| **`0`-Overlap `locked_372` (`370/370` FINAL · 3×3 Matrix, `RTX PRO 6000`)** | **`W19F`** (`RAG` vs **`l23q8`** / `BF16`) | `sym 0.2754` vs **`0.3085 (+3.31pp)`** / `0.3041` | `ans 0.2693` vs **`0.2985 (+2.92pp)`** / `0.2932` | `abs 0.8324` vs **`0.9486 (+11.62pp)`** / `0.9514` | `inv=0.0` | n/a | Unseen 0-overlap expansion (`180` symbol-bearing rows; `mem_off 0.0076/0.0777/0.3243`) · `l23q8` decisively beats own RAG on all 3 metrics! |
 | `0`-Overlap `locked_372` (`370/370` FINAL) | **`W20_CleanTextRAG_FromBase`** (`RAG` vs `BF16 MKV`) | `sym 0.3293` vs `0.2876` | `ans 0.3019` vs `0.2500` | `abs 0.9919` vs `0.9892` | `inv=0.0` | n/a | Strong clean-from-base ceiling (`mem_off 0.0237/0.0844/0.3757`) |
 | `0`-Overlap `locked_372` (`370/370` FINAL) | **`Frozen Base Bolt`** (`RAG` vs `BF16` / `l23q8`) | `sym 0.1803` vs `0.1759` / `0.1689` | `ans 0.1861` vs `0.1409` / `0.1469` | `abs 0.5514` vs `0.5216` / `0.5432` | `inv=0.0` | n/a | Complete 3×3 matrix (`mem_off 0.0748/0.1067/0.8459`); proves **`1.83× sym`, `2.03× ans`, `+40.5pp abs`** LoRA lift on `0`-overlap `locked_372` |
 

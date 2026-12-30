@@ -233,9 +233,10 @@ def main(argv: list[str] | None = None) -> None:
         sess_list = item.get("haystack_sessions") or []
         gold_cids: list[int] = []
         for s_idx, (sid, sdate, turns) in enumerate(zip(sess_ids, sess_dates, sess_list)):
+            anon_sid = f"s{s_idx + 1:02d}"
             lin = lineage_counter
             lineage_counter += 1
-            clean_lines = [f"Session {sid} ({sdate}):"]
+            clean_lines = [f"Session {anon_sid} ({sdate}):"]
             for turn in turns:
                 clean_t, was_stripped = strip_has_answer_from_turn(turn)
                 if was_stripped:
@@ -262,7 +263,7 @@ def main(argv: list[str] | None = None) -> None:
                     state="active",
                     memory_kind="note",
                     origin_lineage_id=lin,
-                    symbol_path=_part_symbol_path(f"lme_test/{qid}/{sid}:L{s_line}-{e_line}", part_idx),
+                    symbol_path=_part_symbol_path(f"lme_test/{qid}/{anon_sid}:L{s_line}-{e_line}", part_idx),
                     content=body,
                     valid_from_ts=sess_ts,
                     valid_to_ts=VALID_OPEN_END,

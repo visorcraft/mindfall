@@ -15338,7 +15338,35 @@ class TestEvalLongMemEvalS(unittest.TestCase):
         s1_chunks = [c for c in chunks if c["session_id"] == "s1"]
         self.assertGreaterEqual(len(s1_chunks), 3)
         for c in s1_chunks:
-            self.assertTrue(c["content"].startswith("Session s1 (2024/01/10):"), c["content"][:80])
+            self.assertTrue(c["content"].startswith("Session s01 (2024/01/10):"), c["content"][:80])
+            self.assertEqual(c["anon_session_id"], "s01")
+        # Anonymize raw LongMemEval session IDs (`answer_*`, `sharegpt_*`, `ultrachat_*`) -> `s01`/`s02`/`s03`
+        anon_item = {
+            "question_id": "q_anon_test",
+            "question_type": "single-session-user",
+            "question": "Where did I travel?",
+            "answer": "Kyoto",
+            "haystack_session_ids": ["answer_2fc6aabb", "sharegpt_1234", "ultrachat_5678"],
+            "haystack_dates": ["2024/01/01", "2024/01/02", "2024/01/03"],
+            "haystack_sessions": [
+                [{"role": "user", "content": "I booked a spring trip to Kyoto.", "has_answer": True}],
+                [{"role": "user", "content": "Unrelated chat about compilers."}],
+                [{"role": "user", "content": "Unrelated chat about gardening."}],
+            ],
+            "answer_session_ids": ["answer_2fc6aabb"],
+        }
+        anon_chunks, anon_stripped = lme.build_question_haystack_chunks(anon_item)
+        self.assertEqual(anon_stripped, 1)
+        self.assertEqual([c["anon_session_id"] for c in anon_chunks], ["s01", "s02", "s03"])
+        self.assertEqual([c["session_id"] for c in anon_chunks], ["answer_2fc6aabb", "sharegpt_1234", "ultrachat_5678"])
+        self.assertEqual([c["is_answer_session"] for c in anon_chunks], [True, False, False])
+        for idx, c in enumerate(anon_chunks, start=1):
+            tag = f"s{idx:02d}"
+            self.assertTrue(c["content"].startswith(f"Session {tag} (2024/01/0{idx}):"), c["content"])
+            self.assertTrue(c["symbol_path"].startswith(f"lme/{tag}:"), c["symbol_path"])
+            for leak in ("answer_", "sharegpt_", "ultrachat_"):
+                self.assertNotIn(leak, c["content"])
+                self.assertNotIn(leak, c["symbol_path"])
         # Mismatched haystack lengths must fail closed (P1-LME-2)
         bad_item = dict(item)
         bad_item["haystack_dates"] = ["2024/01/10"]
@@ -18111,7 +18139,7 @@ class TestTrack2HybridEvalAndVjp(unittest.TestCase):
 
 
 class TestCodexR3B1Hardening(unittest.TestCase):
-    """Focused regression suite for Codex R3 (#557) + nebius-g4 (#556) Increment B1 fixes."""
+    """Focused regression suite for Increment B1 fixes."""
 
     def test_canonical_locked120_conversion_and_front_gate_provenance(self) -> None:
         import eval_hybrid_state as ehs
@@ -24788,7 +24816,7 @@ class TestBatch3KnockoutLeversPureStdlib(unittest.TestCase):
         self.assertGreater(len(ov_chunks), 1)
         for ch in ov_chunks:
             lines_ch = ch["content"].splitlines()
-            self.assertTrue(lines_ch[0].startswith("Session s1 (2024/05/01):"))
+            self.assertTrue(lines_ch[0].startswith("Session s01 (2024/05/01):"))
             self.assertTrue(lines_ch[1].startswith("assistant: "), f"overflow chunk lost speaker prefix: {lines_ch[:2]!r}")
         lme_args_skip = lme_s.build_arg_parser().parse_args(["--skip-startup-equiv-gate"])
         self.assertTrue(lme_args_skip.skip_startup_equiv_gate)

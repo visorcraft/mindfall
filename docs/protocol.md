@@ -1,6 +1,6 @@
-# Mindfall Native Memory-Control Protocol
+# Mindfall™ Native Memory-Control Protocol
 
-Mindfall couples the language model to MongrelDB through six structured XML-style control spans emitted directly inside the model's token stream and parsed fail-closed by `src/protocol.rs` and `train/memory_protocol.py`.
+Mindfall couples the language model to MongrelDB™ through six structured XML-style control spans emitted directly inside the model's token stream and parsed fail-closed by `src/protocol.rs` and `train/memory_protocol.py`.
 
 ---
 
