@@ -1549,6 +1549,10 @@ impl MindfallStore {
         }
     }
 
+    pub(crate) fn cache_row_id_mapping(&self, id: i64, row_id: RowId) {
+        self.record_row_id_mapping(id, row_id);
+    }
+
     fn invalidate_row_id_mapping(&self, id: i64) {
         if let Ok(mut cache) = self.id_to_rowid.lock() {
             cache.remove(&id);
@@ -2677,8 +2681,10 @@ impl MindfallStore {
                 let mut retire_updates: Vec<(RowId, Vec<(u16, Value)>)> =
                     Vec::with_capacity(source_ids.len());
                 self.ensure_kv_inv_outbox_table_locked()?;
+                let (first_kv_inv_id, next_kv_inv_id) =
+                    self.peek_kv_inv_id_range_locked(source_ids.len())?;
                 let mut kv_inv_rows: Vec<Vec<(u16, Value)>> = Vec::with_capacity(source_ids.len());
-                for &sid in &source_ids {
+                for (idx, &sid) in source_ids.iter().enumerate() {
                     let row_id = self.find_memory_row_id(sid)?;
                     retire_updates.push((
                         row_id,
@@ -2692,7 +2698,7 @@ impl MindfallStore {
                     kv_inv_rows.push(vec![
                         (
                             kv_inv_col::OUTBOX_ID,
-                            Value::Int64(self.next_kv_inv_id_locked()?),
+                            Value::Int64(first_kv_inv_id + idx as i64),
                         ),
                         (kv_inv_col::TENANT_ID, Value::Int64(tenant_id)),
                         (kv_inv_col::REPO_ID, Value::Int64(repo_id)),
@@ -2704,9 +2710,7 @@ impl MindfallStore {
                 let mut txn = self.db.begin();
                 let canonical_cells = self.build_memory_cells(&canonical_input)?;
                 txn.update_many(MEMORIES_TABLE, retire_updates)?;
-                for inv_cells in kv_inv_rows {
-                    txn.put(KV_INVALIDATION_OUTBOX_TABLE, inv_cells)?;
-                }
+                txn.put_batch(KV_INVALIDATION_OUTBOX_TABLE, kv_inv_rows)?;
                 txn.put(MEMORIES_TABLE, canonical_cells)?;
                 txn.put(
                     MEMORY_STATS_TABLE,
@@ -2721,6 +2725,10 @@ impl MindfallStore {
                 // Reserve durable ID lease BEFORE committing so post-commit cleanup can never fail.
                 self.reserve_next_id_lease_for(canonical_id)?;
                 txn.commit()?;
+                self.next_kv_inv_id.store(next_kv_inv_id, Ordering::SeqCst);
+                for &sid in &source_ids {
+                    self.invalidate_row_id_mapping(sid);
+                }
                 self.advance_next_id_in_memory(canonical_id);
 
                 report.clusters_consolidated += 1;
@@ -2840,14 +2848,51 @@ impl MindfallStore {
         Ok(())
     }
 
-    fn next_kv_inv_id_locked(&self) -> Result<i64> {
-        let id = self.next_kv_inv_id.fetch_add(1, Ordering::SeqCst);
-        if id <= 0 || id == i64::MAX {
+    /// Compute a non-mutating `[first_id, next_id)` range of monotonic `kv_invalidation_outbox`
+    /// IDs under `mutation_lock`. Callers must store `next_id` into `self.next_kv_inv_id` ONLY
+    /// after `txn.commit()?` succeeds so commit-time rejections never burn or wrap outbox IDs.
+    fn peek_kv_inv_id_range_locked(&self, count: usize) -> Result<(i64, i64)> {
+        let start = self.next_kv_inv_id.load(Ordering::SeqCst);
+        if count == 0 {
+            return Ok((start, start));
+        }
+        let count_i64 = i64::try_from(count).map_err(|_| {
+            MindfallError::Validation("kv_invalidation_outbox batch size overflow".into())
+        })?;
+        let next = start.checked_add(count_i64).ok_or_else(|| {
+            MindfallError::Validation("kv_invalidation_outbox ID sequence overflow".into())
+        })?;
+        if start <= 0 || next <= 0 || next == i64::MAX {
             return Err(MindfallError::Validation(
                 "kv_invalidation_outbox ID sequence overflow".into(),
             ));
         }
-        Ok(id)
+        Ok((start, next))
+    }
+
+    /// Fail closed if ANY ID in `ids` already exists globally in `MEMORIES_TABLE` (including
+    /// active, historical superseded, higher-trust, or other-tenant rows hidden by RLS).
+    /// Prevents `txn.put` / `txn.put_batch` primary-key upserts from silently overwriting
+    /// existing memory records. Caller must hold `mutation_lock`.
+    fn ensure_memory_ids_absent_locked(&self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let handle = self.db.table(MEMORIES_TABLE)?;
+        let mut table = handle.lock();
+        table.ensure_indexes_complete()?;
+        for &id in ids {
+            let pk_bytes = Value::Int64(id).encode_key();
+            if table
+                .lookup_pk(&pk_bytes)
+                .is_some_and(|rid| table.get(rid, Snapshot::unbounded()).is_some())
+            {
+                return Err(MindfallError::Validation(format!(
+                    "replacement id={id} already exists in memories"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Return `(outbox_id, memory_id)` pairs for all unacknowledged `kv_invalidation_outbox`
@@ -3742,7 +3787,20 @@ impl MindfallStore {
         ts_ns: i64,
         outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
+        if new_input.id <= 0 {
+            return Err(MindfallError::Validation(format!(
+                "memory id must be positive, got {}",
+                new_input.id
+            )));
+        }
+        if new_input.id == old_id {
+            return Err(MindfallError::Validation(format!(
+                "replacement id={} collides with superseded old_id={old_id}",
+                new_input.id
+            )));
+        }
         Self::validate_trust_ring_on_write(new_input)?;
+        self.ensure_memory_ids_absent_locked(&[new_input.id])?;
         let existing = self
             .get_memory(old_id)?
             .ok_or(MindfallError::NotFound(old_id))?;
@@ -3807,20 +3865,16 @@ impl MindfallStore {
         } else {
             None
         };
-        let kv_inv_cells = match self.ensure_kv_inv_outbox_table_locked() {
-            Ok(()) => Some(vec![
-                (
-                    kv_inv_col::OUTBOX_ID,
-                    Value::Int64(self.next_kv_inv_id_locked()?),
-                ),
-                (kv_inv_col::TENANT_ID, Value::Int64(existing.tenant_id)),
-                (kv_inv_col::REPO_ID, Value::Int64(existing.repo_id)),
-                (kv_inv_col::MEMORY_ID, Value::Int64(old_id)),
-                (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
-                (kv_inv_col::FLUSHED, Value::Int64(0)),
-            ]),
-            Err(e) => return Err(e),
-        };
+        self.ensure_kv_inv_outbox_table_locked()?;
+        let (kv_inv_id, next_kv_inv_id) = self.peek_kv_inv_id_range_locked(1)?;
+        let kv_inv_cells = vec![
+            (kv_inv_col::OUTBOX_ID, Value::Int64(kv_inv_id)),
+            (kv_inv_col::TENANT_ID, Value::Int64(existing.tenant_id)),
+            (kv_inv_col::REPO_ID, Value::Int64(existing.repo_id)),
+            (kv_inv_col::MEMORY_ID, Value::Int64(old_id)),
+            (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
+            (kv_inv_col::FLUSHED, Value::Int64(0)),
+        ];
 
         let mut txn = self.db.begin();
         txn.update_many(
@@ -3839,15 +3893,242 @@ impl MindfallStore {
         if let Some(ref receipt) = resolved_outbox {
             txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
         }
-        if let Some(cells) = kv_inv_cells {
-            txn.put(KV_INVALIDATION_OUTBOX_TABLE, cells)?;
-        }
+        txn.put(KV_INVALIDATION_OUTBOX_TABLE, kv_inv_cells)?;
         // P1-1: Reserve durable ID lease BEFORE committing so lease persistence / overflow
         // failure can never occur post-commit and suppress same-turn KV revocation.
         self.reserve_next_id_lease_for(active_new.id)?;
         txn.commit()?;
+        self.next_kv_inv_id.store(next_kv_inv_id, Ordering::SeqCst);
         self.invalidate_row_id_mapping(old_id);
         self.advance_next_id_in_memory(active_new.id);
+        Ok(())
+    }
+
+    /// Resolve a batch of memory IDs to `(MemoryRecord, RowId)` using the in-memory `id_to_rowid`
+    /// point-lookup cache first and falling back to `O(1)` primary-key index lookups
+    /// (`Query::pk`) through `query_for_current_principal_at` (preserving full RLS, column
+    /// grants, and masking enforcement with zero full-table scans). Caller must hold
+    /// `mutation_lock`.
+    fn get_memories_with_row_ids_locked(
+        &self,
+        ids: &[i64],
+    ) -> Result<HashMap<i64, (MemoryRecord, RowId)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let cached_pairs: Vec<(i64, Option<RowId>)> = {
+            let cache = self.id_to_rowid.lock().ok();
+            ids.iter()
+                .map(|&id| (id, cache.as_ref().and_then(|m| m.get(&id).copied())))
+                .collect()
+        };
+
+        let mut out: HashMap<i64, (MemoryRecord, RowId)> = HashMap::with_capacity(ids.len());
+        let mut missing: Vec<i64> = Vec::new();
+        let mut seen_missing: HashSet<i64> = HashSet::new();
+        for (id, cached_rid) in cached_pairs {
+            if out.contains_key(&id) {
+                continue;
+            }
+            if let Some(rid) = cached_rid {
+                if let Some(row) = self.db.get_for_current_principal(MEMORIES_TABLE, rid)? {
+                    if let Some(rec) = MemoryRecord::from_row(&row) {
+                        if rec.id == id {
+                            self.rowid_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            out.insert(id, (rec, rid));
+                            continue;
+                        }
+                    }
+                }
+                self.invalidate_row_id_mapping(id);
+            }
+            if seen_missing.insert(id) {
+                missing.push(id);
+            }
+        }
+
+        for id in missing {
+            self.rowid_fallback_scans.fetch_add(1, Ordering::Relaxed);
+            let query = Query::pk(Value::Int64(id).encode_key());
+            let rows = self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, None)?;
+            if let Some(row) = rows.first() {
+                if let Some(rec) = MemoryRecord::from_row(row) {
+                    if rec.id == id {
+                        self.record_row_id_mapping(rec.id, row.row_id);
+                        out.insert(id, (rec, row.row_id));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically supersede a batch of `(old_id, new_input)` pairs in a single MongrelDB
+    /// transaction (`update_many` + `put_batch` for `memories`, `memory_stats`, and
+    /// `kv_invalidation_outbox`).
+    ///
+    /// Fails closed before beginning the transaction if ANY entry fails validation
+    /// (duplicate IDs, replacement ID colliding with an existing DB row, missing/non-active
+    /// head, trust-ring violation, scope/lineage mismatch, or timestamp overflow),
+    /// guaranteeing zero partial mutations.
+    pub fn supersede_memory_batch(&self, items: &[(i64, MemoryInput)], ts_ns: i64) -> Result<()> {
+        self.ensure_writable("supersede_memory_batch")?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+
+        let mut seen_old: HashSet<i64> = HashSet::with_capacity(items.len());
+        let mut seen_new: HashSet<i64> = HashSet::with_capacity(items.len());
+        let mut old_ids: Vec<i64> = Vec::with_capacity(items.len());
+        let mut new_ids: Vec<i64> = Vec::with_capacity(items.len());
+        let mut max_new_id = 0i64;
+        for (old_id, new_input) in items {
+            if new_input.id <= 0 {
+                return Err(MindfallError::Validation(format!(
+                    "memory id must be positive, got {}",
+                    new_input.id
+                )));
+            }
+            if !seen_old.insert(*old_id) {
+                return Err(MindfallError::Validation(format!(
+                    "duplicate old_id={old_id} in supersede_memory_batch"
+                )));
+            }
+            if !seen_new.insert(new_input.id) {
+                return Err(MindfallError::Validation(format!(
+                    "duplicate replacement id={} in supersede_memory_batch",
+                    new_input.id
+                )));
+            }
+            Self::validate_trust_ring_on_write(new_input)?;
+            old_ids.push(*old_id);
+            new_ids.push(new_input.id);
+            max_new_id = max_new_id.max(new_input.id);
+        }
+        for &new_id in &new_ids {
+            if seen_old.contains(&new_id) {
+                return Err(MindfallError::Validation(format!(
+                    "replacement id={new_id} collides with superseded old_id in supersede_memory_batch"
+                )));
+            }
+        }
+        // Reject any replacement ID that already exists globally in `memories` so PK upserts
+        // can never silently overwrite active, historical, higher-trust, or other-tenant rows.
+        self.ensure_memory_ids_absent_locked(&new_ids)?;
+
+        let existing_map = self.get_memories_with_row_ids_locked(&old_ids)?;
+
+        let mut old_updates: Vec<(RowId, Vec<(u16, Value)>)> = Vec::with_capacity(items.len());
+        let mut new_mem_rows: Vec<Vec<(u16, Value)>> = Vec::with_capacity(items.len());
+        let mut new_stats_rows: Vec<Vec<(u16, Value)>> = Vec::with_capacity(items.len());
+        let mut kv_inv_meta: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(items.len());
+
+        for (old_id, new_input) in items {
+            let (existing, old_row_id) = existing_map
+                .get(old_id)
+                .ok_or(MindfallError::NotFound(*old_id))?;
+            if new_input.trust_ring < existing.trust_ring {
+                return Err(MindfallError::Authorization(format!(
+                    "trust ring '{}' (rank {}) cannot supersede memory {old_id} with higher trust ring '{}' (rank {})",
+                    new_input.trust_ring.as_str(),
+                    new_input.trust_ring.rank(),
+                    existing.trust_ring.as_str(),
+                    existing.trust_ring.rank(),
+                )));
+            }
+            if existing.state != "active" {
+                return Err(MindfallError::Validation(format!(
+                    "cannot supersede non-active memory {old_id} (state='{}')",
+                    existing.state
+                )));
+            }
+            if new_input.tenant_id != existing.tenant_id
+                || new_input.repo_id != existing.repo_id
+                || new_input.origin_lineage_id != existing.origin_lineage_id
+            {
+                return Err(MindfallError::Validation(format!(
+                    "supersede_memory scope/lineage mismatch for old_id={old_id} (tenant {}!={}, repo {}!={}, lineage {}!={})",
+                    new_input.tenant_id,
+                    existing.tenant_id,
+                    new_input.repo_id,
+                    existing.repo_id,
+                    new_input.origin_lineage_id,
+                    existing.origin_lineage_id
+                )));
+            }
+            let min_next_ts = existing.valid_from_ts.checked_add(1).ok_or_else(|| {
+                MindfallError::Validation(format!("timestamp overflow superseding memory {old_id}"))
+            })?;
+            let effective_ts = ts_ns.max(min_next_ts);
+            let old_valid_to = effective_ts.checked_sub(1).ok_or_else(|| {
+                MindfallError::Validation(format!(
+                    "timestamp underflow superseding memory {old_id}"
+                ))
+            })?;
+
+            let mut active_new = new_input.clone();
+            active_new.state = "active".into();
+            active_new.valid_from_ts = effective_ts;
+            active_new.valid_to_ts = VALID_OPEN_END;
+            active_new.superseded_by = None;
+
+            new_mem_rows.push(self.build_memory_cells(&active_new)?);
+            new_stats_rows.push(vec![
+                (stats_col::MEMORY_ID, Value::Int64(active_new.id)),
+                (stats_col::ACCESS_COUNT, Value::Int64(0)),
+                (
+                    stats_col::LAST_ACCESSED_AT,
+                    Value::Int64(active_new.ingested_at),
+                ),
+                (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
+                (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
+            ]);
+            old_updates.push((
+                *old_row_id,
+                vec![
+                    (mem_col::STATE, Value::Bytes(b"superseded".to_vec())),
+                    (mem_col::VALID_TO_TS, Value::Int64(old_valid_to)),
+                    (mem_col::SUPERSEDED_BY, Value::Int64(active_new.id)),
+                ],
+            ));
+            kv_inv_meta.push((existing.tenant_id, existing.repo_id, *old_id, effective_ts));
+        }
+
+        self.ensure_kv_inv_outbox_table_locked()?;
+        let (first_kv_inv_id, next_kv_inv_id) =
+            self.peek_kv_inv_id_range_locked(kv_inv_meta.len())?;
+        let mut kv_inv_rows: Vec<Vec<(u16, Value)>> = Vec::with_capacity(kv_inv_meta.len());
+        for (idx, (tenant_id, repo_id, old_id, effective_ts)) in kv_inv_meta.into_iter().enumerate()
+        {
+            kv_inv_rows.push(vec![
+                (
+                    kv_inv_col::OUTBOX_ID,
+                    Value::Int64(first_kv_inv_id + idx as i64),
+                ),
+                (kv_inv_col::TENANT_ID, Value::Int64(tenant_id)),
+                (kv_inv_col::REPO_ID, Value::Int64(repo_id)),
+                (kv_inv_col::MEMORY_ID, Value::Int64(old_id)),
+                (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
+                (kv_inv_col::FLUSHED, Value::Int64(0)),
+            ]);
+        }
+
+        let mut txn = self.db.begin();
+        txn.update_many(MEMORIES_TABLE, old_updates)?;
+        txn.put_batch(MEMORIES_TABLE, new_mem_rows)?;
+        txn.put_batch(MEMORY_STATS_TABLE, new_stats_rows)?;
+        txn.put_batch(KV_INVALIDATION_OUTBOX_TABLE, kv_inv_rows)?;
+        // P1-1: Reserve durable ID lease AFTER all validation and outbox range checks pass,
+        // and BEFORE committing so post-commit lease I/O cannot fail.
+        self.reserve_next_id_lease_for(max_new_id)?;
+        txn.commit()?;
+
+        self.next_kv_inv_id.store(next_kv_inv_id, Ordering::SeqCst);
+        for (old_id, _) in items {
+            self.invalidate_row_id_mapping(*old_id);
+        }
+        self.advance_next_id_in_memory(max_new_id);
         Ok(())
     }
 
@@ -3933,11 +4214,9 @@ impl MindfallStore {
             None
         };
         self.ensure_kv_inv_outbox_table_locked()?;
+        let (kv_inv_id, next_kv_inv_id) = self.peek_kv_inv_id_range_locked(1)?;
         let kv_inv_cells = vec![
-            (
-                kv_inv_col::OUTBOX_ID,
-                Value::Int64(self.next_kv_inv_id_locked()?),
-            ),
+            (kv_inv_col::OUTBOX_ID, Value::Int64(kv_inv_id)),
             (kv_inv_col::TENANT_ID, Value::Int64(existing.tenant_id)),
             (kv_inv_col::REPO_ID, Value::Int64(existing.repo_id)),
             (kv_inv_col::MEMORY_ID, Value::Int64(old_id)),
@@ -3961,7 +4240,112 @@ impl MindfallStore {
         }
         txn.put(KV_INVALIDATION_OUTBOX_TABLE, kv_inv_cells)?;
         txn.commit()?;
+        self.next_kv_inv_id.store(next_kv_inv_id, Ordering::SeqCst);
         self.invalidate_row_id_mapping(old_id);
+        Ok(())
+    }
+
+    /// Atomically retire a batch of active memories (`state = "superseded"`,
+    /// `valid_to_ts = effective_ts - 1`, `superseded_by = NULL`) in a single transaction.
+    pub fn retire_memory_batch(&self, old_ids: &[i64], ts_ns: i64) -> Result<()> {
+        self.retire_memory_batch_with_trust(old_ids, MemoryTrustRing::AssistantDerived, ts_ns)
+    }
+
+    /// Atomically retire a batch of active memories while enforcing
+    /// `caller_trust >= existing.trust_ring` for every item. Fails closed before beginning
+    /// the transaction if ANY ID is duplicated, missing, non-active, or violates trust-ring
+    /// dominance, guaranteeing zero partial retirements.
+    pub fn retire_memory_batch_with_trust(
+        &self,
+        old_ids: &[i64],
+        caller_trust: MemoryTrustRing,
+        ts_ns: i64,
+    ) -> Result<()> {
+        self.ensure_writable("retire_memory_batch_with_trust")?;
+        if old_ids.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+
+        let mut seen_old: HashSet<i64> = HashSet::with_capacity(old_ids.len());
+        for &old_id in old_ids {
+            if !seen_old.insert(old_id) {
+                return Err(MindfallError::Validation(format!(
+                    "duplicate old_id={old_id} in retire_memory_batch_with_trust"
+                )));
+            }
+        }
+
+        let existing_map = self.get_memories_with_row_ids_locked(old_ids)?;
+
+        let mut old_updates: Vec<(RowId, Vec<(u16, Value)>)> = Vec::with_capacity(old_ids.len());
+        let mut kv_inv_meta: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(old_ids.len());
+        for &old_id in old_ids {
+            let (existing, old_row_id) = existing_map
+                .get(&old_id)
+                .ok_or(MindfallError::NotFound(old_id))?;
+            if caller_trust < existing.trust_ring {
+                return Err(MindfallError::Authorization(format!(
+                    "trust ring '{}' (rank {}) cannot retire memory {old_id} with higher trust ring '{}' (rank {})",
+                    caller_trust.as_str(),
+                    caller_trust.rank(),
+                    existing.trust_ring.as_str(),
+                    existing.trust_ring.rank(),
+                )));
+            }
+            if existing.state != "active" {
+                return Err(MindfallError::Validation(format!(
+                    "cannot retire non-active memory {old_id} (state='{}')",
+                    existing.state
+                )));
+            }
+            let min_next_ts = existing.valid_from_ts.checked_add(1).ok_or_else(|| {
+                MindfallError::Validation(format!("timestamp overflow retiring memory {old_id}"))
+            })?;
+            let effective_ts = ts_ns.max(min_next_ts);
+            let old_valid_to = effective_ts.checked_sub(1).ok_or_else(|| {
+                MindfallError::Validation(format!("timestamp underflow retiring memory {old_id}"))
+            })?;
+
+            old_updates.push((
+                *old_row_id,
+                vec![
+                    (mem_col::STATE, Value::Bytes(b"superseded".to_vec())),
+                    (mem_col::VALID_TO_TS, Value::Int64(old_valid_to)),
+                    (mem_col::SUPERSEDED_BY, Value::Null),
+                ],
+            ));
+            kv_inv_meta.push((existing.tenant_id, existing.repo_id, old_id, effective_ts));
+        }
+
+        self.ensure_kv_inv_outbox_table_locked()?;
+        let (first_kv_inv_id, next_kv_inv_id) =
+            self.peek_kv_inv_id_range_locked(kv_inv_meta.len())?;
+        let mut kv_inv_rows: Vec<Vec<(u16, Value)>> = Vec::with_capacity(kv_inv_meta.len());
+        for (idx, (tenant_id, repo_id, old_id, effective_ts)) in kv_inv_meta.into_iter().enumerate()
+        {
+            kv_inv_rows.push(vec![
+                (
+                    kv_inv_col::OUTBOX_ID,
+                    Value::Int64(first_kv_inv_id + idx as i64),
+                ),
+                (kv_inv_col::TENANT_ID, Value::Int64(tenant_id)),
+                (kv_inv_col::REPO_ID, Value::Int64(repo_id)),
+                (kv_inv_col::MEMORY_ID, Value::Int64(old_id)),
+                (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
+                (kv_inv_col::FLUSHED, Value::Int64(0)),
+            ]);
+        }
+
+        let mut txn = self.db.begin();
+        txn.update_many(MEMORIES_TABLE, old_updates)?;
+        txn.put_batch(KV_INVALIDATION_OUTBOX_TABLE, kv_inv_rows)?;
+        txn.commit()?;
+
+        self.next_kv_inv_id.store(next_kv_inv_id, Ordering::SeqCst);
+        for &old_id in old_ids {
+            self.invalidate_row_id_mapping(old_id);
+        }
         Ok(())
     }
 

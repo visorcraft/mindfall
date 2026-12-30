@@ -409,6 +409,7 @@ fn load_active_repo_records(
     for row in &rows {
         if let Some(rec) = MemoryRecord::from_row(row) {
             if rec.memory_kind == "code" {
+                store.cache_row_id_mapping(rec.id, row.row_id);
                 let dense_vec = match row.columns.get(&mem_col::DENSE_VEC) {
                     Some(Value::Embedding(v)) => Some(v.clone()),
                     _ => None,
@@ -642,8 +643,9 @@ where
                 slice.len()
             )));
         }
+        let mut batch_supersedes: Vec<(i64, MemoryInput)> = Vec::with_capacity(slice.len());
         for ((old, chunk), dense) in slice.iter().zip(embeddings) {
-            let new_id = store.next_memory_id();
+            let new_id = store.try_next_memory_id()?;
             let sparse = encode_sparse_terms(&chunk.content);
             let replacement = MemoryInput {
                 id: new_id,
@@ -662,10 +664,13 @@ where
                 superseded_by: None,
                 trust_ring: Default::default(),
             };
-            store.supersede_memory(old.id, &replacement, now_ns)?;
-            mutated_memory_ids.push(old.id);
-            chunks_superseded += 1;
+            batch_supersedes.push((old.id, replacement));
         }
+        store.supersede_memory_batch(&batch_supersedes, now_ns)?;
+        for (old_id, _) in &batch_supersedes {
+            mutated_memory_ids.push(*old_id);
+        }
+        chunks_superseded += batch_supersedes.len();
         completed_embed += slice.len();
         on_progress(IngestProgress {
             phase: "supersede",
@@ -675,36 +680,48 @@ where
         });
     }
 
-    for (old, old_dense, chunk) in &to_upgrade_sparse {
-        let new_id = store.next_memory_id();
-        let sparse = encode_sparse_terms(&chunk.content);
-        let replacement = MemoryInput {
-            id: new_id,
-            tenant_id,
-            repo_id,
-            state: "active".to_string(),
-            memory_kind: "code".to_string(),
-            origin_lineage_id: old.origin_lineage_id,
-            symbol_path: chunk.symbol_path.clone(),
-            content: chunk.content.clone(),
-            dense_vec: old_dense.clone(),
-            sparse_terms: sparse,
-            valid_from_ts: now_ns,
-            valid_to_ts: VALID_OPEN_END,
-            ingested_at: now_ns,
-            superseded_by: None,
-            trust_ring: Default::default(),
-        };
-        store.supersede_memory(old.id, &replacement, now_ns)?;
-        mutated_memory_ids.push(old.id);
-        chunks_superseded += 1;
+    for slice in to_upgrade_sparse.chunks(COMMIT_BATCH_SIZE) {
+        let mut batch_upgrades: Vec<(i64, MemoryInput)> = Vec::with_capacity(slice.len());
+        for (old, old_dense, chunk) in slice {
+            let new_id = store.try_next_memory_id()?;
+            let sparse = encode_sparse_terms(&chunk.content);
+            let replacement = MemoryInput {
+                id: new_id,
+                tenant_id,
+                repo_id,
+                state: "active".to_string(),
+                memory_kind: "code".to_string(),
+                origin_lineage_id: old.origin_lineage_id,
+                symbol_path: chunk.symbol_path.clone(),
+                content: chunk.content.clone(),
+                dense_vec: old_dense.clone(),
+                sparse_terms: sparse,
+                valid_from_ts: now_ns,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: now_ns,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            };
+            batch_upgrades.push((old.id, replacement));
+        }
+        store.supersede_memory_batch(&batch_upgrades, now_ns)?;
+        for (old_id, _) in &batch_upgrades {
+            mutated_memory_ids.push(*old_id);
+        }
+        chunks_superseded += batch_upgrades.len();
     }
 
     let mut chunks_deleted = 0usize;
-    for old in &to_delete {
-        store.retire_memory(old.id, now_ns)?;
-        mutated_memory_ids.push(old.id);
-        chunks_deleted += 1;
+    let mut seen_del_ids: HashSet<i64> = HashSet::with_capacity(to_delete.len());
+    let del_ids: Vec<i64> = to_delete
+        .iter()
+        .map(|old| old.id)
+        .filter(|id| seen_del_ids.insert(*id))
+        .collect();
+    for slice in del_ids.chunks(COMMIT_BATCH_SIZE) {
+        store.retire_memory_batch(slice, now_ns)?;
+        mutated_memory_ids.extend_from_slice(slice);
+        chunks_deleted += slice.len();
     }
     mutated_memory_ids.sort_unstable();
     mutated_memory_ids.dedup();
@@ -1124,6 +1141,7 @@ pub fn sync_repo_structural_with_edges(
     for row in &existing_rows {
         if let Some(rec) = MemoryRecord::from_row(row) {
             if rec.memory_kind == "code" || rec.memory_kind == "file" {
+                store.cache_row_id_mapping(rec.id, row.row_id);
                 if rec.memory_kind == "code" {
                     let body = rec
                         .content
@@ -1356,9 +1374,12 @@ pub fn sync_repo_structural_with_edges(
     }
 
     // Batch embed strictly changed/new/renamed chunks (zero re-embedding for unchanged!),
-    // preserving atomic supersession for modified/renamed chunks and committing new chunks
-    // in bounded `STRUCTURAL_COMMIT_BATCH_SIZE` batches via `insert_memory_batch`.
+    // committing both new chunks and atomic bi-temporal supersessions in bounded
+    // `STRUCTURAL_COMMIT_BATCH_SIZE` batches via `insert_memory_batch` and
+    // `supersede_memory_batch`.
     let mut pending_new_inserts: Vec<MemoryInput> = Vec::new();
+    let mut pending_supersedes: Vec<(i64, MemoryInput)> = Vec::new();
+    let mut pending_supersede_meta: Vec<(i64, i64, bool)> = Vec::new();
     for batch in embed_texts_batch.chunks(EMBED_BATCH_SIZE) {
         let texts: Vec<&str> = batch
             .iter()
@@ -1403,13 +1424,20 @@ pub fn sync_repo_structural_with_edges(
                 trust_ring: Default::default(),
             };
             if let Some(prev) = prev_opt {
-                store.supersede_memory(prev.id, &input, now_ns)?;
-                mutated_memory_ids.push(prev.id);
-                push_edge(new_id, prev.id, "supersedes");
-                if *is_rename {
-                    chunks_renamed += 1;
-                } else {
-                    chunks_superseded += 1;
+                pending_supersedes.push((prev.id, input));
+                pending_supersede_meta.push((prev.id, new_id, *is_rename));
+                if pending_supersedes.len() >= STRUCTURAL_COMMIT_BATCH_SIZE {
+                    store.supersede_memory_batch(&pending_supersedes, now_ns)?;
+                    for (old_id, nid, was_rename) in pending_supersede_meta.drain(..) {
+                        mutated_memory_ids.push(old_id);
+                        push_edge(nid, old_id, "supersedes");
+                        if was_rename {
+                            chunks_renamed += 1;
+                        } else {
+                            chunks_superseded += 1;
+                        }
+                    }
+                    pending_supersedes.clear();
                 }
             } else {
                 pending_new_inserts.push(input);
@@ -1421,6 +1449,19 @@ pub fn sync_repo_structural_with_edges(
             }
             sym_to_id.insert(ch.symbol_path.clone(), new_id);
         }
+    }
+    if !pending_supersedes.is_empty() {
+        store.supersede_memory_batch(&pending_supersedes, now_ns)?;
+        for (old_id, nid, was_rename) in pending_supersede_meta.drain(..) {
+            mutated_memory_ids.push(old_id);
+            push_edge(nid, old_id, "supersedes");
+            if was_rename {
+                chunks_renamed += 1;
+            } else {
+                chunks_superseded += 1;
+            }
+        }
+        pending_supersedes.clear();
     }
     if !pending_new_inserts.is_empty() {
         store.insert_memory_batch(&pending_new_inserts)?;
@@ -1494,15 +1535,18 @@ pub fn sync_repo_structural_with_edges(
     let mut chunks_deleted = 0usize;
     let mut retired_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
     if !incomplete_scan {
+        let mut to_retire_ids: Vec<i64> = Vec::new();
         for recs in active_by_sym.values() {
             for old in recs {
-                if !consumed_active_ids.contains(&old.id) {
-                    store.retire_memory(old.id, now_ns)?;
-                    mutated_memory_ids.push(old.id);
-                    retired_ids.insert(old.id);
-                    chunks_deleted += 1;
+                if !consumed_active_ids.contains(&old.id) && retired_ids.insert(old.id) {
+                    to_retire_ids.push(old.id);
                 }
             }
+        }
+        for retire_slice in to_retire_ids.chunks(STRUCTURAL_COMMIT_BATCH_SIZE) {
+            store.retire_memory_batch(retire_slice, now_ns)?;
+            mutated_memory_ids.extend_from_slice(retire_slice);
+            chunks_deleted += retire_slice.len();
         }
     }
 
