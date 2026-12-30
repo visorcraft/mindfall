@@ -510,3 +510,204 @@ fn p28_detect_active_conflicts_and_guarded_supersede_fail_closed() {
     v4.origin_lineage_id = id1;
     assert!(store.commit_guarded_supersede(id2, &v4, 400).is_err());
 }
+
+#[test]
+fn multilang_and_indented_method_declaration_chunking() {
+    let py_src = "\
+class StringMerger:
+    def _merge_string_group(self, line, indices):
+        return line
+
+    def _split_tokens(self, line):
+        return line.split()
+";
+    let py_chunks = chunk_source_declaration_aware("src/black/trans.py", py_src, 60);
+    assert!(
+        py_chunks
+            .iter()
+            .any(|c| c.symbol_path == "src/black/trans.py::_merge_string_group"),
+        "expected indented Python method boundary, got {:?}",
+        py_chunks.iter().map(|c| &c.symbol_path).collect::<Vec<_>>()
+    );
+    assert!(py_chunks
+        .iter()
+        .any(|c| c.symbol_path == "src/black/trans.py::_split_tokens"));
+
+    let go_src = "\
+package store
+
+type Cache struct {
+    size int
+}
+
+func (c *Cache) ResolveKey(k string) int {
+    return len(k)
+}
+";
+    let go_chunks = chunk_source_declaration_aware("pkg/cache.go", go_src, 60);
+    assert!(go_chunks
+        .iter()
+        .any(|c| c.symbol_path == "pkg/cache.go::Cache"));
+    assert!(go_chunks
+        .iter()
+        .any(|c| c.symbol_path == "pkg/cache.go::ResolveKey"));
+
+    let java_src = "\
+public class GsonBuilder {
+    public void addTypeAdaptersForDate(String pattern) {
+        System.out.println(pattern);
+    }
+}
+";
+    let java_chunks = chunk_source_declaration_aware("GsonBuilder.java", java_src, 60);
+    assert!(java_chunks
+        .iter()
+        .any(|c| c.symbol_path == "GsonBuilder.java::GsonBuilder"));
+    assert!(java_chunks
+        .iter()
+        .any(|c| c.symbol_path == "GsonBuilder.java::addTypeAdaptersForDate"));
+
+    let cpp_src = "\
+class ConfiguratorWatchdog {
+    void doOnChange() {
+        reload();
+    }
+};
+void ConfiguratorWatchdog::checkAndConfigure() {
+    doOnChange();
+}
+";
+    let cpp_chunks = chunk_source_declaration_aware("optionconverter.cpp", cpp_src, 60);
+    assert!(cpp_chunks
+        .iter()
+        .any(|c| c.symbol_path == "optionconverter.cpp::ConfiguratorWatchdog"));
+    assert!(cpp_chunks
+        .iter()
+        .any(|c| c.symbol_path == "optionconverter.cpp::checkAndConfigure"));
+}
+
+#[test]
+fn graph_expand_skips_file_stubs_and_batch_replay_honors_pack_order() {
+    use mindfall::batch_replay::{
+        execute_batch_replay_request_with_options, BatchReplayOptions, BatchReplayRequest,
+    };
+    use mindfall::protocol::{EvidenceFormat, HitPackOrder, ProtocolContext, ProtocolExecutor};
+    use std::collections::BTreeMap;
+
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 16).unwrap();
+    let emb = Arc::new(HashEmbeddingProvider::new(16));
+
+    let file_id = store.next_memory_id();
+    let mut file_in = make_input(file_id, "src/core.py", "file: src/core.py", emb.as_ref());
+    file_in.memory_kind = "file".to_string();
+    store.insert_memory(&file_in).unwrap();
+
+    let hit_id = store.next_memory_id();
+    store
+        .insert_memory(&make_input(
+            hit_id,
+            "src/core.py::alpha_target#part1",
+            "file: src/core.py (lines 10-20)\ndef alpha_target():\n    return beta_helper()",
+            emb.as_ref(),
+        ))
+        .unwrap();
+
+    let part0_id = store.next_memory_id();
+    store
+        .insert_memory(&make_input(
+            part0_id,
+            "src/core.py::alpha_target#part0",
+            "file: src/core.py (lines 1-9)\n# header for alpha_target",
+            emb.as_ref(),
+        ))
+        .unwrap();
+
+    let callee_id = store.next_memory_id();
+    store
+        .insert_memory(&make_input(
+            callee_id,
+            "src/util.py::beta_helper",
+            "file: src/util.py (lines 1-5)\ndef beta_helper():\n    return 42",
+            emb.as_ref(),
+        ))
+        .unwrap();
+
+    // Link hit_id -> file_id (defined_in) and hit_id -> callee_id (calls)
+    let mut desired = BTreeMap::new();
+    desired.insert((hit_id, file_id, "defined_in".to_string()), 1.0);
+    desired.insert((hit_id, callee_id, "calls".to_string()), 1.0);
+    store
+        .reconcile_edges_atomic(1, 1, &["defined_in", "calls"], &desired, 100)
+        .unwrap();
+
+    let ctx = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 200,
+        expand_parent_window: true,
+        expand_graph_neighbors: true,
+        use_bm25: true,
+        ..Default::default()
+    };
+    let exec = ProtocolExecutor::new(&store, Some(emb.clone()), ctx);
+    let xml = exec
+        .execute_span(
+            r#"<mem_query mode="hybrid" limit="1">def alpha_target return beta_helper</mem_query>"#,
+        )
+        .unwrap()
+        .to_xml();
+    // #part0 sibling expanded via parent-window; callee attached; 1-line `file:` stub skipped!
+    assert!(
+        xml.contains(&format!("[mem:{part0_id}")),
+        "missing #part0 neighbor in:\n{xml}"
+    );
+    assert!(
+        xml.contains(&format!("[mem:{callee_id}")),
+        "missing callee neighbor in:\n{xml}"
+    );
+    assert!(
+        !xml.contains(&format!("[mem:{file_id}")),
+        "file stub should be skipped:\n{xml}"
+    );
+
+    // Batch replay honors pack_order = UShape (rank 0 placed last in XML).
+    let req = BatchReplayRequest {
+        request_id: "u1".to_string(),
+        span_xml: r#"<mem_query mode="hybrid" limit="3">alpha_target</mem_query>"#.to_string(),
+        tenant_id: Some(1),
+        repo_id: Some(1),
+        now_ns: Some(200),
+        simulate_only: Some(true),
+        allow_mutations: Some(false),
+        allow_retire: Some(false),
+        pin_snapshot: Some(true),
+    };
+    let resp = execute_batch_replay_request_with_options(
+        &store,
+        Some(emb),
+        None,
+        1,
+        1,
+        200,
+        EvidenceFormat::Full,
+        false,
+        BatchReplayOptions {
+            use_bm25: true,
+            expand_graph_neighbors: false,
+            pack_order: HitPackOrder::UShape,
+        },
+        &req,
+    );
+    assert!(resp.ok);
+    assert!(resp.cited_ids.len() >= 2);
+    let top_id = resp.cited_ids[0];
+    let second_id = resp.cited_ids[1];
+    let xml_u = resp.xml.unwrap();
+    let pos_top = xml_u.find(&format!("[mem:{top_id}")).unwrap();
+    let pos_second = xml_u.find(&format!("[mem:{second_id}")).unwrap();
+    assert!(
+        pos_top > pos_second,
+        "UShape must place rank-0 (mem:{top_id}) AFTER rank-1 (mem:{second_id}) in XML:\n{xml_u}"
+    );
+}

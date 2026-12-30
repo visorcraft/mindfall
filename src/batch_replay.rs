@@ -6,8 +6,8 @@ use mongreldb_core::EmbeddingProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    parse_control_span, EvidenceFormat, MemoryControlOp, ProtocolContext, ProtocolExecutor,
-    ProtocolOutcome,
+    parse_control_span, reorder_cited_hits_for_presentation, EvidenceFormat, HitPackOrder,
+    MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome,
 };
 use crate::reranker::Reranker;
 use crate::store::{ConflictKind, MindfallStore, MutationConflict};
@@ -96,6 +96,14 @@ fn err_response(
     }
 }
 
+/// Additional retrieval/presentation options forwarded to `execute_batch_replay_request_with_options`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchReplayOptions {
+    pub use_bm25: bool,
+    pub expand_graph_neighbors: bool,
+    pub pack_order: HitPackOrder,
+}
+
 /// Execute one replay request against the single authorized Rust `MindfallStore` owner (P3.1).
 ///
 /// Defaults to `simulate_only = true` and `pin_snapshot = true`, ensuring branch replays
@@ -111,6 +119,35 @@ pub fn execute_batch_replay_request(
     default_now_ns: i64,
     evidence_format: EvidenceFormat,
     expand_parent_window: bool,
+    req: &BatchReplayRequest,
+) -> BatchReplayResponse {
+    execute_batch_replay_request_with_options(
+        store,
+        embedder,
+        reranker,
+        default_tenant,
+        default_repo,
+        default_now_ns,
+        evidence_format,
+        expand_parent_window,
+        BatchReplayOptions::default(),
+        req,
+    )
+}
+
+/// Execute one replay request with full retrieval & presentation options (`use_bm25`,
+/// `expand_graph_neighbors`, `pack_order`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_batch_replay_request_with_options(
+    store: &MindfallStore,
+    embedder: Option<Arc<dyn EmbeddingProvider>>,
+    reranker: Option<Arc<dyn Reranker>>,
+    default_tenant: i64,
+    default_repo: i64,
+    default_now_ns: i64,
+    evidence_format: EvidenceFormat,
+    expand_parent_window: bool,
+    opts: BatchReplayOptions,
     req: &BatchReplayRequest,
 ) -> BatchReplayResponse {
     let start = Instant::now();
@@ -395,7 +432,10 @@ pub fn execute_batch_replay_request(
         tenant_id,
         default_repo_id: repo_id,
         now_ns,
+        repo_map: store.repo_slug_map(tenant_id).unwrap_or_default(),
         expand_parent_window,
+        expand_graph_neighbors: opts.expand_graph_neighbors,
+        use_bm25: opts.use_bm25,
         evidence_format,
         allow_mutations: !simulate_only && allow_mutations,
         allow_retire: !simulate_only && allow_retire,
@@ -406,10 +446,32 @@ pub fn execute_batch_replay_request(
         },
         ..Default::default()
     };
+    let query_text = match &parsed {
+        MemoryControlOp::Query(q) => q.query.as_str(),
+        _ => "",
+    };
     let exec = ProtocolExecutor::new(store, embedder, ctx).with_reranker(reranker);
     match exec.execute_span(&req.span_xml) {
         Ok(outcome) => {
-            let xml = outcome.to_xml();
+            let presentation = match &outcome {
+                ProtocolOutcome::Query {
+                    mode,
+                    hits,
+                    low_confidence,
+                } if opts.pack_order != HitPackOrder::Forward && hits.len() > 1 => {
+                    ProtocolOutcome::Query {
+                        mode: *mode,
+                        hits: reorder_cited_hits_for_presentation(
+                            hits,
+                            opts.pack_order,
+                            query_text,
+                        ),
+                        low_confidence: *low_confidence,
+                    }
+                }
+                _ => outcome.clone(),
+            };
+            let xml = presentation.to_xml();
             let evidence_chars = xml.len();
             let (cited_ids, candidate_scores) = match &outcome {
                 ProtocolOutcome::Query { hits, .. } | ProtocolOutcome::Load { hits, .. } => {
@@ -451,6 +513,35 @@ pub fn execute_batch_replay_request(
 #[allow(clippy::too_many_arguments)]
 pub fn run_batch_exec_jsonl<R: BufRead, W: Write>(
     reader: R,
+    writer: W,
+    store: &MindfallStore,
+    embedder: Option<Arc<dyn EmbeddingProvider>>,
+    reranker: Option<Arc<dyn Reranker>>,
+    default_tenant: i64,
+    default_repo: i64,
+    default_now_ns: i64,
+    evidence_format: EvidenceFormat,
+    expand_parent_window: bool,
+) -> std::io::Result<usize> {
+    run_batch_exec_jsonl_with_options(
+        reader,
+        writer,
+        store,
+        embedder,
+        reranker,
+        default_tenant,
+        default_repo,
+        default_now_ns,
+        evidence_format,
+        expand_parent_window,
+        BatchReplayOptions::default(),
+    )
+}
+
+/// Persistent newline-delimited JSON replay loop forwarding full retrieval & presentation options.
+#[allow(clippy::too_many_arguments)]
+pub fn run_batch_exec_jsonl_with_options<R: BufRead, W: Write>(
+    reader: R,
     mut writer: W,
     store: &MindfallStore,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
@@ -460,6 +551,7 @@ pub fn run_batch_exec_jsonl<R: BufRead, W: Write>(
     default_now_ns: i64,
     evidence_format: EvidenceFormat,
     expand_parent_window: bool,
+    opts: BatchReplayOptions,
 ) -> std::io::Result<usize> {
     let model_id = embedder
         .as_ref()
@@ -473,7 +565,7 @@ pub fn run_batch_exec_jsonl<R: BufRead, W: Write>(
             continue;
         }
         let resp = match serde_json::from_str::<BatchReplayRequest>(trimmed) {
-            Ok(req) => execute_batch_replay_request(
+            Ok(req) => execute_batch_replay_request_with_options(
                 store,
                 embedder.clone(),
                 reranker.clone(),
@@ -482,6 +574,7 @@ pub fn run_batch_exec_jsonl<R: BufRead, W: Write>(
                 default_now_ns,
                 evidence_format,
                 expand_parent_window,
+                opts,
                 &req,
             ),
             Err(e) => err_response(

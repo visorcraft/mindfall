@@ -68,7 +68,7 @@ fn encode_sparse_terms(text: &str) -> Vec<(u32, f32)> {
     terms
 }
 
-const MAX_FILE_BYTES: usize = 512 * 1024;
+const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_CHUNK_CHARS: usize = 1200;
 const DEFAULT_OVERLAP_CHARS: usize = 160;
 const EMBED_BATCH_SIZE: usize = 16;
@@ -732,8 +732,73 @@ fn extract_ident_after(line: &str, keyword: &str) -> Option<String> {
     }
 }
 
+fn extract_ident_before_paren(line: &str) -> Option<String> {
+    let open = line.find('(')?;
+    let prefix = line[..open].trim_end();
+    if prefix.is_empty() {
+        return None;
+    }
+    // Extract trailing identifier (optionally qualified with `Class::method`)
+    let token = prefix
+        .split_whitespace()
+        .last()?
+        .trim_start_matches(['*', '&']);
+    let base = token.rsplit("::").next().unwrap_or(token);
+    if base.is_empty() {
+        return None;
+    }
+    let valid = base
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '~')
+        && base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '~');
+    if !valid {
+        return None;
+    }
+    // Exclude control-flow statements and obvious macro/call-only lines
+    const NON_DECL_KEYWORDS: &[&str] = &[
+        "if",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "return",
+        "sizeof",
+        "alignof",
+        "decltype",
+        "else",
+        "do",
+        "case",
+        "throw",
+        "new",
+        "delete",
+        "assert",
+        "synchronized",
+        "using",
+        "lock",
+        "foreach",
+        "fixed",
+        "checked",
+        "unchecked",
+    ];
+    if NON_DECL_KEYWORDS.contains(&base) {
+        return None;
+    }
+    Some(base.to_string())
+}
+
 fn detect_declaration_name(rel_path: &str, raw_line: &str) -> Option<String> {
     let line = raw_line.trim();
+    if line.is_empty()
+        || line.starts_with("//")
+        || line.starts_with("/*")
+        || line.starts_with('*')
+        || line.starts_with('#')
+    {
+        return None;
+    }
     if rel_path.ends_with(".rs") {
         let stripped = line
             .strip_prefix("pub(crate) ")
@@ -743,6 +808,7 @@ fn detect_declaration_name(rel_path: &str, raw_line: &str) -> Option<String> {
         let stripped = stripped
             .strip_prefix("async ")
             .or_else(|| stripped.strip_prefix("unsafe "))
+            .or_else(|| stripped.strip_prefix("const "))
             .unwrap_or(stripped);
         for kw in ["fn ", "struct ", "enum ", "trait ", "mod "] {
             if let Some(id) = extract_ident_after(stripped, kw) {
@@ -787,6 +853,87 @@ fn detect_declaration_name(rel_path: &str, raw_line: &str) -> Option<String> {
         for kw in ["function ", "class ", "interface ", "type "] {
             if let Some(id) = extract_ident_after(stripped, kw) {
                 return Some(id);
+            }
+        }
+    } else if rel_path.ends_with(".go") {
+        if let Some(rest) = line.strip_prefix("func ") {
+            let after_recv = if rest.starts_with('(') {
+                rest.split_once(')').map(|(_, r)| r.trim()).unwrap_or(rest)
+            } else {
+                rest
+            };
+            let name: String = after_recv
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        if let Some(id) = extract_ident_after(line, "type ") {
+            return Some(id);
+        }
+    } else if rel_path.ends_with(".java") || rel_path.ends_with(".cs") {
+        for kw in ["class ", "interface ", "enum ", "record ", "struct "] {
+            if let Some(pos) = line.find(kw) {
+                let prefix = &line[..pos];
+                if prefix.is_empty()
+                    || prefix.split_whitespace().all(|tok| {
+                        matches!(
+                            tok,
+                            "public"
+                                | "private"
+                                | "protected"
+                                | "internal"
+                                | "static"
+                                | "final"
+                                | "abstract"
+                                | "sealed"
+                                | "partial"
+                                | "readonly"
+                                | "ref"
+                        )
+                    })
+                {
+                    if let Some(id) = extract_ident_after(&line[pos..], kw) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        // Method declarations ending in `{` or `)` (not statements ending in `;`)
+        if !line.ends_with(';')
+            && !line.contains('=')
+            && (line.ends_with('{') || line.ends_with(')'))
+        {
+            let before_paren = line.split('(').next().unwrap_or("").trim();
+            if before_paren.split_whitespace().count() >= 2 {
+                if let Some(id) = extract_ident_before_paren(line) {
+                    return Some(id);
+                }
+            }
+        }
+    } else if rel_path.ends_with(".cpp")
+        || rel_path.ends_with(".cc")
+        || rel_path.ends_with(".cxx")
+        || rel_path.ends_with(".c")
+        || rel_path.ends_with(".h")
+        || rel_path.ends_with(".hpp")
+        || rel_path.ends_with(".hh")
+    {
+        for kw in ["class ", "struct ", "enum class ", "enum ", "namespace "] {
+            if let Some(id) = extract_ident_after(line, kw) {
+                if !line.ends_with(';') {
+                    return Some(id);
+                }
+            }
+        }
+        if !line.ends_with(';') && !line.contains('=') && line.contains('(') {
+            let before_paren = line.split('(').next().unwrap_or("").trim();
+            if before_paren.contains("::") || before_paren.split_whitespace().count() >= 2 {
+                if let Some(id) = extract_ident_before_paren(line) {
+                    return Some(id);
+                }
             }
         }
     }
@@ -852,14 +999,17 @@ pub fn chunk_source_declaration_aware(
         return Vec::new();
     }
 
-    // Identify start line indices of top-level declarations (indent <= 4 for methods inside impl/class? keep top-level = indent 0).
+    // Identify start line indices of top-level declarations and 1-level indented methods
+    // (e.g. Python class methods, Rust impl methods, Java/C#/C++ class methods) so multi-method
+    // classes split cleanly on method boundaries instead of cutting methods mid-body.
     let mut starts: Vec<(usize, Option<String>)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        let indent = line
+        let indent_cols: usize = line
             .bytes()
             .take_while(|b| *b == b' ' || *b == b'\t')
-            .count();
-        if indent == 0 {
+            .map(|b| if b == b'\t' { 4 } else { 1 })
+            .sum();
+        if indent_cols <= 4 {
             if let Some(name) = detect_declaration_name(rel_path, line) {
                 starts.push((idx, Some(name)));
             }

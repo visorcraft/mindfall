@@ -3144,7 +3144,7 @@ impl<'a> ProtocolExecutor<'a> {
             )
             .with_read_snapshot(self.ctx.read_snapshot);
             let graph_hits =
-                crate::retrieval::expand_one_hop(self.store, &seeds, &graph_filter, 4)?;
+                crate::retrieval::expand_one_hop(self.store, &seeds, &graph_filter, 16)?;
             let mut attached = 0usize;
             for gh in graph_hits {
                 if attached >= 4 {
@@ -3157,6 +3157,13 @@ impl<'a> ProtocolExecutor<'a> {
                     continue;
                 };
                 if !is_eligible(&rec) || !self.ctx.is_repo_authorized(rec.repo_id) {
+                    continue;
+                }
+                // Skip structural 1-line `file:` placeholder stubs so the 4 graph-neighbor
+                // slots attach substantive code callers/callees/siblings instead of bare paths.
+                if rec.memory_kind == "file"
+                    || (rec.content.starts_with("file: ") && !rec.content.contains('\n'))
+                {
                     continue;
                 }
                 if !emitted_ids.insert(rec.id) {
@@ -3222,9 +3229,10 @@ impl<'a> ProtocolExecutor<'a> {
         ))
     }
 
-    /// Expand a `#chunkK` hit by locating `#chunk(K-1)` and `#chunk(K+1)` via exact scoped
-    /// symbol lookup respecting `(tenant_id, repo_id, as_of_ts, prefix)`, deduplicating only
-    /// actual overlapping boundary lines, and returning each neighbor with its own true source ID.
+    /// Expand a `#chunkK` or `#partK` hit by locating its `(K-1)` and `(K+1)` sibling chunks
+    /// via exact scoped symbol lookup respecting `(tenant_id, repo_id, as_of_ts, prefix)`,
+    /// deduplicating only actual overlapping boundary lines, and returning each neighbor with
+    /// its own true source ID.
     fn expand_chunk_window(
         &self,
         hit: &CitedHit,
@@ -3232,7 +3240,16 @@ impl<'a> ProtocolExecutor<'a> {
         prefix: Option<&str>,
         emitted_ids: &mut HashSet<i64>,
     ) -> Vec<NeighborSpan> {
-        let Some((file_prefix, idx_str)) = hit.symbol_path.rsplit_once("#chunk") else {
+        let Some((file_prefix, marker, idx_str)) = hit
+            .symbol_path
+            .rsplit_once("#chunk")
+            .map(|(p, i)| (p, "#chunk", i))
+            .or_else(|| {
+                hit.symbol_path
+                    .rsplit_once("#part")
+                    .map(|(p, i)| (p, "#part", i))
+            })
+        else {
             return Vec::new();
         };
         let Ok(chunk_idx) = idx_str.parse::<usize>() else {
@@ -3254,7 +3271,7 @@ impl<'a> ProtocolExecutor<'a> {
         }
 
         for (nb_idx, is_prev) in candidates {
-            let nb_sym = format!("{file_prefix}#chunk{nb_idx}");
+            let nb_sym = format!("{file_prefix}{marker}{nb_idx}");
             if let Some(pfx) = prefix {
                 if !nb_sym.starts_with(pfx) {
                     continue;

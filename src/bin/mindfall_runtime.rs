@@ -6192,7 +6192,7 @@ fn main() {
     if cli.batch_exec_jsonl {
         let stdin = io::stdin();
         let stdout = io::stdout();
-        match mindfall::batch_replay::run_batch_exec_jsonl(
+        match mindfall::batch_replay::run_batch_exec_jsonl_with_options(
             stdin.lock(),
             stdout.lock(),
             &store,
@@ -6203,6 +6203,11 @@ fn main() {
             cli.now_ns,
             evidence_format,
             cli.parent_window,
+            mindfall::batch_replay::BatchReplayOptions {
+                use_bm25: cli.enable_bm25,
+                expand_graph_neighbors: cli.graph_expand,
+                pack_order: cli.pack_order,
+            },
         ) {
             Ok(_) => return,
             Err(e) => {
@@ -6295,9 +6300,33 @@ fn main() {
                 format!("exec-{}-{}", std::process::id(), cli.now_ns),
                 Arc::new(std::sync::atomic::AtomicU32::new(0)),
             );
+        let query_text = match mindfall::protocol::parse_control_span(span) {
+            Ok(mindfall::protocol::MemoryControlOp::Query(q)) => q.query,
+            _ => String::new(),
+        };
         match exec.execute_span(span) {
             Ok(outcome) => {
-                println!("{}", outcome.to_xml());
+                let presented = match outcome {
+                    mindfall::protocol::ProtocolOutcome::Query {
+                        mode,
+                        hits,
+                        low_confidence,
+                    } if cli.pack_order != mindfall::protocol::HitPackOrder::Forward
+                        && hits.len() > 1 =>
+                    {
+                        mindfall::protocol::ProtocolOutcome::Query {
+                            mode,
+                            hits: mindfall::protocol::reorder_cited_hits_for_presentation(
+                                &hits,
+                                cli.pack_order,
+                                &query_text,
+                            ),
+                            low_confidence,
+                        }
+                    }
+                    other => other,
+                };
+                println!("{}", presented.to_xml());
                 return;
             }
             Err(e) => {
