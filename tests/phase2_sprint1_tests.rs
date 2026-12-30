@@ -696,6 +696,7 @@ fn graph_expand_skips_file_stubs_and_batch_replay_honors_pack_order() {
             use_bm25: true,
             expand_graph_neighbors: false,
             pack_order: HitPackOrder::UShape,
+            ..Default::default()
         },
         &req,
     );

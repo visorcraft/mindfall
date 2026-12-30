@@ -116,6 +116,24 @@ fn print_usage() {
         "  --enable-bm25         Opt in to MongrelDB 0.71.0 in-engine BM25 fusion alongside dense + sparse (default: off)"
     );
     println!(
+        "  --dense-weight <F32>  Override dense retriever RRF weight (finite >= 0.0, default: 1.0)"
+    );
+    println!(
+        "  --sparse-weight <F32> Override sparse retriever RRF weight (finite >= 0.0, default: 1.0)"
+    );
+    println!(
+        "  --bm25-weight <F32>   Override BM25 retriever RRF weight (finite >= 0.0, default: 1.0 when enabled)"
+    );
+    println!(
+        "  --bm25-lexical-gate   Opt in to dynamic lexical-query BM25 gating (higher weight on code literals, reduced on pure NL)"
+    );
+    println!(
+        "  --source-first-pack   Opt in to wider-pool #partN symbol reassembly and source-first char budgeting"
+    );
+    println!(
+        "  --source-first-budget <N>  Total <mem_result> char budget for --source-first-pack (default: 9000)"
+    );
+    println!(
         "  --guarded-supersede   Enforce conflict-checked commit_guarded_supersede on <mem_supersede>"
     );
     println!(
@@ -440,6 +458,12 @@ struct CliArgs {
     parent_window: bool,
     graph_expand: bool,
     enable_bm25: bool,
+    dense_weight: Option<f32>,
+    sparse_weight: Option<f32>,
+    bm25_weight: Option<f32>,
+    bm25_lexical_gate: bool,
+    source_first_pack: bool,
+    source_first_budget: Option<usize>,
     guarded_supersede: bool,
     verify_answer: bool,
     ordinal_aliases: bool,
@@ -588,6 +612,12 @@ where
         parent_window: false,
         graph_expand: false,
         enable_bm25: false,
+        dense_weight: None,
+        sparse_weight: None,
+        bm25_weight: None,
+        bm25_lexical_gate: false,
+        source_first_pack: false,
+        source_first_budget: None,
         guarded_supersede: false,
         verify_answer: false,
         ordinal_aliases: false,
@@ -761,6 +791,61 @@ where
             }
             "--enable-bm25" => {
                 cli.enable_bm25 = true;
+            }
+            "--dense-weight" => {
+                let v = args
+                    .next()
+                    .ok_or("--dense-weight requires a non-negative finite float")?;
+                let w: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --dense-weight '{v}'"))?;
+                if !w.is_finite() || w < 0.0 {
+                    return Err(format!("--dense-weight must be finite and >= 0.0, got {v}"));
+                }
+                cli.dense_weight = Some(w);
+            }
+            "--sparse-weight" => {
+                let v = args
+                    .next()
+                    .ok_or("--sparse-weight requires a non-negative finite float")?;
+                let w: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --sparse-weight '{v}'"))?;
+                if !w.is_finite() || w < 0.0 {
+                    return Err(format!(
+                        "--sparse-weight must be finite and >= 0.0, got {v}"
+                    ));
+                }
+                cli.sparse_weight = Some(w);
+            }
+            "--bm25-weight" => {
+                let v = args
+                    .next()
+                    .ok_or("--bm25-weight requires a non-negative finite float")?;
+                let w: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --bm25-weight '{v}'"))?;
+                if !w.is_finite() || w < 0.0 {
+                    return Err(format!("--bm25-weight must be finite and >= 0.0, got {v}"));
+                }
+                cli.bm25_weight = Some(w);
+            }
+            "--bm25-lexical-gate" => {
+                cli.bm25_lexical_gate = true;
+            }
+            "--source-first-pack" => {
+                cli.source_first_pack = true;
+            }
+            "--source-first-budget" => {
+                let v = args
+                    .next()
+                    .ok_or("--source-first-budget requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --source-first-budget '{v}'"))?;
+                mindfall::protocol::validate_source_first_budget(n)
+                    .map_err(|e| format!("invalid --source-first-budget: {e}"))?;
+                cli.source_first_budget = Some(n);
             }
             "--guarded-supersede" => {
                 cli.guarded_supersede = true;
@@ -5445,11 +5530,40 @@ fn main() {
         );
         process::exit(1);
     }
-    let store = match open_or_create_store(&db_path, effective_dim) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            eprintln!("failed to open/create MindfallStore: {e}");
-            process::exit(1);
+    let standalone_read_only_batch = cli.batch_exec_jsonl
+        && !cli.allow_writes
+        && cli.register_repo.is_none()
+        && cli.ingest_repo.is_none()
+        && cli.sync_repo.is_none()
+        && !cli.consolidate
+        && cli.import_scip.is_none()
+        && cli.archive_media.is_none()
+        && cli.archive_tool_json.is_none()
+        && cli.exec_span.is_none()
+        && cli.watch_repo.is_none()
+        && auto_repo_root.is_none()
+        && !cli.mcp
+        && cli.serve.is_none()
+        && !cli.repl
+        && cli.scripted.is_none()
+        && cli.sleep_maintenance.is_none()
+        && cli.qualify_a2.is_none()
+        && cli.pack_cartridge.is_none();
+    let store = if standalone_read_only_batch {
+        match MindfallStore::open_existing_read_only(&db_path) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                eprintln!("failed to open MindfallStore read-only: {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        match open_or_create_store(&db_path, effective_dim) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                eprintln!("failed to open/create MindfallStore: {e}");
+                process::exit(1);
+            }
         }
     };
     // P0.5 / Codex R10B P1-03: verify persisted schema dim, populated legacy adoption guard, and fingerprint compatibility.
@@ -5457,6 +5571,7 @@ fn main() {
         store.check_or_persist_embedder_fingerprint(&embedder_fp, cli.allow_embedder_migrate)
     {
         eprintln!("embedder fingerprint check failed: {e}");
+        drop(store);
         process::exit(1);
     }
 
@@ -6110,6 +6225,15 @@ fn main() {
         }
     }
 
+    let effective_use_bm25 =
+        cli.enable_bm25 || cli.bm25_weight.is_some_and(|w| w > 0.0) || cli.bm25_lexical_gate;
+    let hybrid_search = mindfall::protocol::HybridSearchOptions {
+        dense_weight: cli.dense_weight,
+        sparse_weight: cli.sparse_weight,
+        bm25_weight: cli.bm25_weight,
+        bm25_lexical_gate: cli.bm25_lexical_gate,
+    };
+
     if cli.canary {
         let questions: Vec<CanaryQuestion> = if let Some(ref path) = cli.canary_file {
             let raw = match std::fs::read_to_string(path) {
@@ -6142,7 +6266,10 @@ fn main() {
             default_repo_id: cli.repo_id,
             now_ns: cli.now_ns,
             expand_parent_window: cli.parent_window,
-            use_bm25: cli.enable_bm25,
+            use_bm25: effective_use_bm25,
+            hybrid_search,
+            source_first_pack: cli.source_first_pack,
+            source_first_budget_chars: cli.source_first_budget,
             touch_stats_on_query: false,
             allow_mutations: false,
             allow_retire: false,
@@ -6204,14 +6331,18 @@ fn main() {
             evidence_format,
             cli.parent_window,
             mindfall::batch_replay::BatchReplayOptions {
-                use_bm25: cli.enable_bm25,
+                use_bm25: effective_use_bm25,
+                hybrid_search,
                 expand_graph_neighbors: cli.graph_expand,
+                source_first_pack: cli.source_first_pack,
+                source_first_budget_chars: cli.source_first_budget,
                 pack_order: cli.pack_order,
             },
         ) {
             Ok(_) => return,
             Err(e) => {
                 eprintln!("batch-exec-jsonl error: {e}");
+                drop(store);
                 process::exit(1);
             }
         }
@@ -6286,7 +6417,10 @@ fn main() {
             repo_map: store.repo_slug_map(cli.tenant_id).unwrap_or_default(),
             expand_parent_window: cli.parent_window,
             expand_graph_neighbors: cli.graph_expand,
-            use_bm25: cli.enable_bm25,
+            use_bm25: effective_use_bm25,
+            hybrid_search,
+            source_first_pack: cli.source_first_pack,
+            source_first_budget_chars: cli.source_first_budget,
             guarded_supersede: cli.guarded_supersede,
             evidence_format,
             allow_mutations: true,
@@ -6356,7 +6490,10 @@ fn main() {
         speculative_prefetch: cli.reranker_dir.is_some(),
         expand_parent_window: cli.parent_window,
         expand_graph_neighbors: cli.graph_expand,
-        use_bm25: cli.enable_bm25,
+        use_bm25: effective_use_bm25,
+        hybrid_search,
+        source_first_pack: cli.source_first_pack,
+        source_first_budget_chars: cli.source_first_budget,
         guarded_supersede: cli.guarded_supersede,
         evidence_format,
         pack_order: cli.pack_order,
@@ -7782,8 +7919,71 @@ mod tests {
     fn parses_enable_bm25_flag_default_off() {
         let default_cli = parse_args_from(std::iter::empty::<String>()).unwrap();
         assert!(!default_cli.enable_bm25);
+        assert_eq!(default_cli.dense_weight, None);
+        assert_eq!(default_cli.sparse_weight, None);
+        assert_eq!(default_cli.bm25_weight, None);
+        assert!(!default_cli.bm25_lexical_gate);
+        assert!(!default_cli.source_first_pack);
+        assert_eq!(default_cli.source_first_budget, None);
+
         let enabled_cli = parse_args_from(["--enable-bm25"].into_iter().map(String::from)).unwrap();
         assert!(enabled_cli.enable_bm25);
+
+        let weighted_cli = parse_args_from(
+            [
+                "--bm25-weight",
+                "0.30",
+                "--sparse-weight",
+                "0.75",
+                "--dense-weight",
+                "1.0",
+                "--bm25-lexical-gate",
+                "--source-first-pack",
+                "--source-first-budget",
+                "9000",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(weighted_cli.bm25_weight, Some(0.30));
+        assert_eq!(weighted_cli.sparse_weight, Some(0.75));
+        assert_eq!(weighted_cli.dense_weight, Some(1.0));
+        assert!(weighted_cli.bm25_lexical_gate);
+        assert!(weighted_cli.source_first_pack);
+        assert_eq!(weighted_cli.source_first_budget, Some(9000));
+
+        for bad in ["-0.1", "NaN", "inf", "-inf", "abc"] {
+            assert!(
+                parse_args_from(["--bm25-weight", bad].into_iter().map(String::from)).is_err(),
+                "expected --bm25-weight {bad} to fail"
+            );
+            assert!(
+                parse_args_from(["--sparse-weight", bad].into_iter().map(String::from)).is_err(),
+                "expected --sparse-weight {bad} to fail"
+            );
+            assert!(
+                parse_args_from(["--dense-weight", bad].into_iter().map(String::from)).is_err(),
+                "expected --dense-weight {bad} to fail"
+            );
+        }
+        assert!(
+            parse_args_from(["--source-first-budget", "0"].into_iter().map(String::from)).is_err()
+        );
+        // P1-03: reject budgets smaller than the empty <mem_result> wrapper.
+        assert!(parse_args_from(
+            ["--source-first-budget", "100"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        // P2-03: reject excessively large budgets above MAX_SOURCE_FIRST_BUDGET_CHARS.
+        assert!(parse_args_from(
+            ["--source-first-budget", "999999999"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
     }
 
     #[test]
@@ -7972,7 +8172,7 @@ mod tests {
             head_dim: 64,
             rope_dim: 32,
             ssm_conv_kernel: 3,
-            ssm_inner_size: 6,
+            ssm_inner_size: 4,
             ssm_n_groups: 1,
             ssm_state_size: 2,
             ssm_n_heads: 2,

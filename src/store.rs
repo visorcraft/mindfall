@@ -11,8 +11,8 @@ use mongreldb_core::query::{
 use mongreldb_core::retention::OwnedSnapshotGuard;
 use mongreldb_core::schema::{AnnQuantization, ColumnFlags, TypeId};
 use mongreldb_core::{
-    Database, EmbeddingProvider, GeneratedEmbeddingSpec, Row, RowId, Snapshot, UpsertAction,
-    UpsertActionKind, Value,
+    Database, EmbeddingProvider, GeneratedEmbeddingSpec, OpenOptions as MongrelOpenOptions, Row,
+    RowId, Snapshot, UpsertAction, UpsertActionKind, Value,
 };
 use serde::{Deserialize, Serialize};
 
@@ -453,11 +453,30 @@ impl OutboxReceipt {
     }
 }
 
+static RO_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for the isolated ephemeral staging directory backing a read-only
+/// `MindfallStore`. Dropped AFTER `MindfallStore::db` so all file descriptors
+/// and locks are released before removing the staged copy and its sibling lock.
+struct ReadOnlyStagingDir {
+    parent_dir: PathBuf,
+}
+
+impl Drop for ReadOnlyStagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.parent_dir);
+    }
+}
+
 /// Native Rust handle owning the 3-table Mindfall MongrelDB store
 /// (plus the gated `memory_edges` table and `turn_ledger_outbox` table).
 pub struct MindfallStore {
     root: PathBuf,
     db: Database,
+    read_only: bool,
+    // Declared AFTER `db` so Rust drops `db` (closing descriptors & locks)
+    // before removing the ephemeral read-only staging directory.
+    _read_only_staging: Option<ReadOnlyStagingDir>,
     stats_lock: Mutex<()>,
     mutation_lock: Mutex<()>,
     id_lease_lock: Mutex<()>,
@@ -787,6 +806,8 @@ impl MindfallStore {
         Ok(Self {
             root: root_buf,
             db,
+            read_only: false,
+            _read_only_staging: None,
             stats_lock: Mutex::new(()),
             mutation_lock: Mutex::new(()),
             id_lease_lock: Mutex::new(()),
@@ -885,6 +906,8 @@ impl MindfallStore {
         Ok(Self {
             root: root_buf,
             db,
+            read_only: false,
+            _read_only_staging: None,
             stats_lock: Mutex::new(()),
             mutation_lock: Mutex::new(()),
             id_lease_lock: Mutex::new(()),
@@ -904,6 +927,218 @@ impl MindfallStore {
             has_bm25_column: AtomicBool::new(has_bm25_column),
             has_bm25_index: AtomicBool::new(has_bm25_index),
         })
+    }
+
+    fn validate_existing_store_root(root: &Path) -> Result<()> {
+        let md = fs::metadata(root).map_err(|e| {
+            MindfallError::Validation(format!(
+                "existing MindfallStore root '{}' does not exist or is not accessible: {e}",
+                root.display()
+            ))
+        })?;
+        if !md.is_dir() {
+            return Err(MindfallError::Validation(format!(
+                "existing MindfallStore root '{}' is not a directory",
+                root.display()
+            )));
+        }
+        let meta_dir = root.join("_meta");
+        let meta_md = fs::symlink_metadata(&meta_dir).map_err(|e| {
+            MindfallError::Validation(format!(
+                "existing MindfallStore '{}' is missing _meta directory: {e}",
+                root.display()
+            ))
+        })?;
+        if !meta_md.is_dir() {
+            return Err(MindfallError::Validation(format!(
+                "existing MindfallStore '{}' has non-directory _meta",
+                root.display()
+            )));
+        }
+        let catalog_path = root.join("CATALOG");
+        let catalog_md = fs::symlink_metadata(&catalog_path).map_err(|e| {
+            MindfallError::Validation(format!(
+                "existing MindfallStore '{}' is missing CATALOG file: {e}",
+                root.display()
+            ))
+        })?;
+        if !catalog_md.is_file() {
+            return Err(MindfallError::Validation(format!(
+                "existing MindfallStore '{}' has non-file CATALOG",
+                root.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn create_private_dir(path: &Path) -> Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path).map_err(|e| {
+            MindfallError::Runtime(format!("create directory {}: {e}", path.display()))
+        })
+    }
+
+    fn copy_file_owner_rw(src: &Path, dst: &Path) -> Result<()> {
+        let mut reader = fs::File::open(src)
+            .map_err(|e| MindfallError::Runtime(format!("open source {}: {e}", src.display())))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut writer = opts
+            .open(dst)
+            .map_err(|e| MindfallError::Runtime(format!("create staged {}: {e}", dst.display())))?;
+        std::io::copy(&mut reader, &mut writer).map_err(|e| {
+            MindfallError::Runtime(format!("copy {} -> {}: {e}", src.display(), dst.display()))
+        })?;
+        Ok(())
+    }
+
+    fn copy_dir_tree_for_read_only(src_root: &Path, src_dir: &Path, dst_dir: &Path) -> Result<()> {
+        let entries = fs::read_dir(src_dir)
+            .map_err(|e| MindfallError::Runtime(format!("read_dir {}: {e}", src_dir.display())))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                MindfallError::Runtime(format!("read_dir entry {}: {e}", src_dir.display()))
+            })?;
+            let src_path = entry.path();
+            let ft = entry.file_type().map_err(|e| {
+                MindfallError::Runtime(format!("file_type {}: {e}", src_path.display()))
+            })?;
+            if ft.is_symlink() {
+                return Err(MindfallError::Validation(format!(
+                    "refusing to stage symlink '{}' inside read-only MindfallStore",
+                    src_path.display()
+                )));
+            }
+            let dst_path = dst_dir.join(entry.file_name());
+            if ft.is_dir() {
+                Self::create_private_dir(&dst_path)?;
+                Self::copy_dir_tree_for_read_only(src_root, &src_path, &dst_path)?;
+            } else if ft.is_file() {
+                if let Ok(rel) = src_path.strip_prefix(src_root) {
+                    if rel == Path::new("_meta").join(".lock") {
+                        continue;
+                    }
+                }
+                Self::copy_file_owner_rw(&src_path, &dst_path)?;
+            } else {
+                return Err(MindfallError::Validation(format!(
+                    "refusing to stage non-regular file '{}' inside read-only MindfallStore",
+                    src_path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_existing_store_read_only(source_root: &Path) -> Result<(ReadOnlyStagingDir, PathBuf)> {
+        Self::validate_existing_store_root(source_root)?;
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut last_err = None;
+        for attempt in 0..64u64 {
+            let seq = RO_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let parent_dir = base.join(format!("mindfall_ro_{pid}_{nanos}_{seq}_{attempt}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&parent_dir) {
+                Ok(()) => {
+                    let guard = ReadOnlyStagingDir {
+                        parent_dir: parent_dir.clone(),
+                    };
+                    let staged_db = parent_dir.join("db");
+                    Self::create_private_dir(&staged_db)?;
+                    Self::copy_dir_tree_for_read_only(source_root, source_root, &staged_db)?;
+                    return Ok((guard, staged_db));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    return Err(MindfallError::Runtime(format!(
+                        "create read-only staging dir {}: {e}",
+                        parent_dir.display()
+                    )));
+                }
+            }
+        }
+        Err(MindfallError::Runtime(format!(
+            "exhausted retries creating unique read-only staging directory: {:?}",
+            last_err
+        )))
+    }
+
+    fn open_store_read_only(
+        root_buf: PathBuf,
+        db: Database,
+        staging: ReadOnlyStagingDir,
+    ) -> Result<Self> {
+        // Verify core tables exist without creating tables, adding columns,
+        // touching history retention, or advancing _mindfall_id_seq.json.
+        let _ = db.table(MEMORY_STATS_TABLE)?;
+        let (has_trust_ring_column, has_bm25_column, has_bm25_index) = {
+            let handle = db.table(MEMORIES_TABLE)?;
+            let guard = handle.lock();
+            let schema = guard.schema();
+            let has_trust_ring = schema.columns.iter().any(|c| c.id == mem_col::TRUST_RING);
+            let has_bm25_col = schema.columns.iter().any(|c| c.id == mem_col::BM25_TEXT);
+            let has_bm25_idx = has_bm25_col
+                && schema.indexes.iter().any(|i| {
+                    i.column_id == mem_col::BM25_TEXT
+                        && i.kind == mongreldb_core::schema::IndexKind::Bm25
+                });
+            (has_trust_ring, has_bm25_col, has_bm25_idx)
+        };
+        Ok(Self {
+            root: root_buf,
+            db,
+            read_only: true,
+            _read_only_staging: Some(staging),
+            stats_lock: Mutex::new(()),
+            mutation_lock: Mutex::new(()),
+            id_lease_lock: Mutex::new(()),
+            next_id: AtomicI64::new(0),
+            next_outbox_id: AtomicI64::new(0),
+            outbox_id_trusted: AtomicBool::new(false),
+            next_kv_inv_id: AtomicI64::new(0),
+            allocated_until: AtomicI64::new(0),
+            id_to_rowid: Mutex::new(HashMap::new()),
+            rowid_cache_hits: AtomicU64::new(0),
+            rowid_fallback_scans: AtomicU64::new(0),
+            stats_id_to_rowid: Mutex::new(HashMap::new()),
+            stats_rowid_cache_hits: AtomicU64::new(0),
+            stats_rowid_fallback_scans: AtomicU64::new(0),
+            has_generated_embeddings: false,
+            has_trust_ring_column: AtomicBool::new(has_trust_ring_column),
+            has_bm25_column: AtomicBool::new(has_bm25_column),
+            has_bm25_index: AtomicBool::new(has_bm25_index),
+        })
+    }
+
+    fn ensure_writable(&self, op: &str) -> Result<()> {
+        if self.read_only {
+            return Err(MindfallError::Validation(format!(
+                "cannot execute '{op}' on a read-only MindfallStore"
+            )));
+        }
+        Ok(())
     }
 
     fn persist_id_seq(root: &Path, seq: &IdSequenceState) -> Result<()> {
@@ -1006,6 +1241,53 @@ impl MindfallStore {
         Self::open_store(root_buf, db)
     }
 
+    /// Open an existing Mindfall store in genuine read-only mode (Codex P1-06).
+    ///
+    /// Fails closed if `root`, `_meta`, or `CATALOG` does not already exist (never creates
+    /// a new database). Because `mongreldb-core 0.71.0` performs open-generation bookkeeping
+    /// (`_meta/generation`, `_wal/HEAD`, `_meta/replica_epoch`) even under
+    /// `OpenOptions::offline_validation`, this stages an isolated ephemeral copy under the
+    /// system temp directory and opens the staged copy with `offline_validation = true`,
+    /// guaranteeing the source directory remains 100% byte-for-byte untouched while also
+    /// skipping ID lease advancement, schema migrations, and embedder fingerprint writes.
+    pub fn open_existing_read_only(root: impl AsRef<Path>) -> Result<Self> {
+        let root_buf = root.as_ref().to_path_buf();
+        let (staging, staged_db) = Self::stage_existing_store_read_only(&root_buf)?;
+        let opts = MongrelOpenOptions::default().with_offline_validation(true);
+        let db = Database::open_with_options(&staged_db, opts)?;
+        Self::open_store_read_only(root_buf, db, staging)
+    }
+
+    /// Open an existing credentialed Mindfall store in genuine read-only mode (Codex P1-06).
+    pub fn open_existing_read_only_with_credentials(
+        root: impl AsRef<Path>,
+        username: &str,
+        password: &str,
+    ) -> Result<Self> {
+        let root_buf = root.as_ref().to_path_buf();
+        let (staging, staged_db) = Self::stage_existing_store_read_only(&root_buf)?;
+        let opts = MongrelOpenOptions::default().with_offline_validation(true);
+        let db = Database::open_with_credentials_and_options(&staged_db, username, password, opts)?;
+        Self::open_store_read_only(root_buf, db, staging)
+    }
+
+    /// Open an existing Mindfall store in genuine read-only mode and verify embedder
+    /// compatibility without ever persisting or modifying `_mindfall_embedder_fp.json`.
+    pub fn open_existing_read_only_with_embedder(
+        root: impl AsRef<Path>,
+        fp: &EmbedderFingerprint,
+        allow_unfingerprinted: bool,
+    ) -> Result<Self> {
+        let store = Self::open_existing_read_only(root)?;
+        store.verify_embedder_fingerprint_read_only(fp, allow_unfingerprinted)?;
+        Ok(store)
+    }
+
+    /// Returns `true` when this handle was opened via `open_existing_read_only*`.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Open an existing Mindfall store authenticated as a specific principal.
     pub fn open_with_credentials(
         root: impl AsRef<Path>,
@@ -1104,16 +1386,58 @@ impl MindfallStore {
         Ok(!rows.is_empty())
     }
 
+    /// Verify embedder fingerprint compatibility without ever writing
+    /// `_mindfall_embedder_fp.json` (Codex P1-06).
+    pub fn verify_embedder_fingerprint_read_only(
+        &self,
+        fp: &EmbedderFingerprint,
+        allow_unfingerprinted: bool,
+    ) -> Result<()> {
+        let persisted_dim = self.stored_embedding_dim()?;
+        if persisted_dim != fp.dimension {
+            return Err(MindfallError::Validation(format!(
+                "embedder fingerprint dimension {} does not match persisted memories schema dimension {persisted_dim}; create a fresh store and re-index",
+                fp.dimension
+            )));
+        }
+        let path = self.root.join(EMBEDDER_FP_FILENAME);
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", path.display())))?;
+            let existing: EmbedderFingerprint = serde_json::from_str(&raw)?;
+            if existing.dimension != fp.dimension {
+                return Err(MindfallError::Validation(format!(
+                    "embedder fingerprint dimension {} cannot be migrated to {} in place; create a fresh store and re-index",
+                    existing.dimension, fp.dimension
+                )));
+            }
+            existing.validate_compatible(fp)?;
+            Ok(())
+        } else if !allow_unfingerprinted && self.has_any_memory()? {
+            Err(MindfallError::Validation(
+                "legacy populated store is missing _mindfall_embedder_fp.json; pass --allow-embedder-migrate to explicitly adopt this embedder fingerprint"
+                    .into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Verify or persist `_mindfall_embedder_fp.json` inside the store root (P0.5, R10B P1-03).
     ///
     /// Always checks `stored_embedding_dim() == fp.dimension`. Refuses silently adopting
     /// a fingerprint onto a populated legacy store missing `_mindfall_embedder_fp.json`
     /// unless `allow_migrate = true`. Refuses cross-dimension migration even with `allow_migrate`.
+    /// On a read-only handle (`is_read_only()`), verifies compatibility strictly without writing.
     pub fn check_or_persist_embedder_fingerprint(
         &self,
         fp: &EmbedderFingerprint,
         allow_migrate: bool,
     ) -> Result<bool> {
+        if self.read_only {
+            self.verify_embedder_fingerprint_read_only(fp, allow_migrate)?;
+            return Ok(false);
+        }
         let persisted_dim = self.stored_embedding_dim()?;
         if persisted_dim != fp.dimension {
             return Err(MindfallError::Validation(format!(
@@ -1251,6 +1575,7 @@ impl MindfallStore {
     /// Fallible durable memory ID allocator extending the persisted high-water lease
     /// in strides of 64 (P1.1). Fails closed on `i64::MAX` overflow or I/O error.
     pub fn try_next_memory_id(&self) -> Result<i64> {
+        self.ensure_writable("try_next_memory_id")?;
         loop {
             let cur = self.next_id.load(Ordering::SeqCst);
             let next = cur.checked_add(1).ok_or_else(|| {
@@ -1294,6 +1619,7 @@ impl MindfallStore {
 
     /// Idempotently create the gated P2 `memory_edges` table.
     pub fn enable_edges_table(&self) -> Result<()> {
+        self.ensure_writable("enable_edges_table")?;
         if self.db.table(MEMORY_EDGES_TABLE).is_err() {
             self.db
                 .create_table(MEMORY_EDGES_TABLE, memory_edges_schema())?;
@@ -1308,6 +1634,7 @@ impl MindfallStore {
 
     /// Idempotently create the multi-repo registry table (`repos`).
     pub fn enable_repos_table(&self) -> Result<()> {
+        self.ensure_writable("enable_repos_table")?;
         if self.db.table(REPOS_TABLE).is_err() {
             self.db.create_table(REPOS_TABLE, repos_schema())?;
         }
@@ -1320,6 +1647,7 @@ impl MindfallStore {
     /// an existing slug to a different `repo_id` fails closed). New slugs either
     /// claim an unused explicit `repo_id` or receive the next tenant-scoped ID.
     pub fn register_repo(&self, reg: &RepoRegistration) -> Result<RepoRecord> {
+        self.ensure_writable("register_repo")?;
         if reg.tenant_id <= 0 {
             return Err(MindfallError::Validation(format!(
                 "repo registration tenant_id must be > 0 (got {})",
@@ -1513,10 +1841,19 @@ impl MindfallStore {
 
     /// List all registered repositories visible to `tenant_id`, ordered by `(repo_id, slug)`.
     pub fn list_repos(&self, tenant_id: i64) -> Result<Vec<RepoRecord>> {
+        self.list_repos_at(tenant_id, None)
+    }
+
+    /// Snapshot-pinned variant of `list_repos` (Codex P1-07).
+    pub fn list_repos_at(
+        &self,
+        tenant_id: i64,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Vec<RepoRecord>> {
         if self.db.table(REPOS_TABLE).is_err() {
             return Ok(Vec::new());
         }
-        let rows = self.db.query_for_current_principal(
+        let rows = self.query_for_current_principal_at(
             REPOS_TABLE,
             &Query {
                 conditions: vec![Condition::BitmapEq {
@@ -1527,6 +1864,7 @@ impl MindfallStore {
                 offset: 0,
             },
             None,
+            snapshot,
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -1558,8 +1896,17 @@ impl MindfallStore {
 
     /// Build a `slug -> repo_id` map for all repositories registered in `tenant_id`.
     pub fn repo_slug_map(&self, tenant_id: i64) -> Result<BTreeMap<String, i64>> {
+        self.repo_slug_map_at(tenant_id, None)
+    }
+
+    /// Snapshot-pinned variant of `repo_slug_map` (Codex P1-07).
+    pub fn repo_slug_map_at(
+        &self,
+        tenant_id: i64,
+        snapshot: Option<Snapshot>,
+    ) -> Result<BTreeMap<String, i64>> {
         let mut map = BTreeMap::new();
-        for repo in self.list_repos(tenant_id)? {
+        for repo in self.list_repos_at(tenant_id, snapshot)? {
             map.insert(repo.slug, repo.repo_id);
         }
         Ok(map)
@@ -1883,6 +2230,16 @@ impl MindfallStore {
         self.find_by_symbol_path_at(tenant_id, repo_id, symbol_path, as_of_ts, None)
     }
 
+    fn has_symbol_bitmap_index(&self) -> bool {
+        self.db.table(MEMORIES_TABLE).ok().is_some_and(|tbl| {
+            let guard = tbl.lock();
+            guard.schema().indexes.iter().any(|ix| {
+                ix.column_id == mem_col::SYMBOL_PATH
+                    && ix.kind == mongreldb_core::schema::IndexKind::Bitmap
+            })
+        })
+    }
+
     /// Snapshot-pinned variant of `find_by_symbol_path` (P1.2).
     pub fn find_by_symbol_path_at(
         &self,
@@ -1891,6 +2248,43 @@ impl MindfallStore {
         symbol_path: &str,
         as_of_ts: Option<i64>,
         snapshot: Option<Snapshot>,
+    ) -> Result<Vec<MemoryRecord>> {
+        self.find_by_symbol_path_internal(tenant_id, repo_id, symbol_path, as_of_ts, snapshot, None)
+    }
+
+    /// Bounded exact-symbol lookup (Codex P1-05): uses exact `BitmapEq` on `symbol_path` when
+    /// indexed (preventing `foo#part1` from scanning `foo#part10`/`foo#part100`) and enforces a
+    /// hard DB-side row limit before materializing records. Fails closed on empty symbol or 0 limit.
+    pub fn find_by_symbol_path_bounded_at(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        symbol_path: &str,
+        as_of_ts: Option<i64>,
+        snapshot: Option<Snapshot>,
+        max_rows: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        if symbol_path.is_empty() || max_rows == 0 {
+            return Ok(Vec::new());
+        }
+        self.find_by_symbol_path_internal(
+            tenant_id,
+            repo_id,
+            symbol_path,
+            as_of_ts,
+            snapshot,
+            Some(max_rows),
+        )
+    }
+
+    fn find_by_symbol_path_internal(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        symbol_path: &str,
+        as_of_ts: Option<i64>,
+        snapshot: Option<Snapshot>,
+        limit: Option<usize>,
     ) -> Result<Vec<MemoryRecord>> {
         let mut conditions = vec![
             Condition::BitmapEq {
@@ -1922,28 +2316,101 @@ impl MindfallStore {
                 });
             }
         }
-        if !symbol_path.is_empty() {
-            conditions.push(Condition::BytesPrefix {
-                column_id: mem_col::SYMBOL_PATH,
-                prefix: symbol_path.as_bytes().to_vec(),
-            });
-        }
-        let query = Query {
-            conditions,
-            limit: None,
-            offset: 0,
+        let exact_index_filter = if !symbol_path.is_empty() {
+            if self.has_symbol_bitmap_index() {
+                conditions.push(Condition::BitmapEq {
+                    column_id: mem_col::SYMBOL_PATH,
+                    value: symbol_path.as_bytes().to_vec(),
+                });
+                true
+            } else {
+                conditions.push(Condition::FmContains {
+                    column_id: mem_col::SYMBOL_PATH,
+                    pattern: symbol_path.as_bytes().to_vec(),
+                });
+                false
+            }
+        } else {
+            false
         };
-        let rows = self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
-        let mut out = Vec::new();
-        for row in &rows {
-            if let Some(rec) = MemoryRecord::from_row(row) {
-                if rec.symbol_path == symbol_path {
-                    out.push(rec);
+        if exact_index_filter {
+            let query = Query {
+                conditions,
+                limit,
+                offset: 0,
+            };
+            let rows =
+                self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
+            let mut out = Vec::new();
+            for row in &rows {
+                if let Some(rec) = MemoryRecord::from_row(row) {
+                    if rec.symbol_path == symbol_path {
+                        out.push(rec);
+                    }
                 }
             }
+            out.sort_by_key(|r| r.id);
+            Ok(out)
+        } else {
+            // FmContains (when the symbol bitmap index is absent) or empty symbol_path can
+            // match substring/prefix collisions before exact equality filtering. Page on a pinned
+            // snapshot until `limit` exact matches are collected or the scan is exhausted so
+            // collisions can never suppress exact matches.
+            const PAGE_SIZE: usize = 64;
+            let owned_snap = if snapshot.is_none() {
+                Some(self.begin_turn_snapshot())
+            } else {
+                None
+            };
+            let page_snapshot = snapshot.or_else(|| owned_snap.as_ref().map(|s| s.snapshot()));
+            let mut out = Vec::new();
+            let mut offset = 0usize;
+            loop {
+                let page_limit = match limit {
+                    Some(max_rows) => {
+                        if out.len() >= max_rows {
+                            break;
+                        }
+                        Some(PAGE_SIZE.max(max_rows))
+                    }
+                    None => None,
+                };
+                let query = Query {
+                    conditions: conditions.clone(),
+                    limit: page_limit,
+                    offset,
+                };
+                let rows = self.query_for_current_principal_at(
+                    MEMORIES_TABLE,
+                    &query,
+                    None,
+                    page_snapshot,
+                )?;
+                let fetched = rows.len();
+                for row in &rows {
+                    if let Some(rec) = MemoryRecord::from_row(row) {
+                        if rec.symbol_path == symbol_path {
+                            out.push(rec);
+                            if limit.is_some_and(|max_rows| out.len() >= max_rows) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if page_limit.is_none()
+                    || fetched < page_limit.unwrap_or(0)
+                    || limit.is_some_and(|max_rows| out.len() >= max_rows)
+                {
+                    break;
+                }
+                offset = offset.saturating_add(fetched);
+            }
+            out.sort_by_key(|r| r.id);
+            if let Some(max_rows) = limit {
+                out.truncate(max_rows);
+            }
+            Ok(out)
         }
-        out.sort_by_key(|r| r.id);
-        Ok(out)
     }
 
     /// Atomically check active scoped duplicates/collisions under `mutation_lock` and
@@ -1963,6 +2430,7 @@ impl MindfallStore {
         input: &MemoryInput,
         make_outbox: impl FnOnce(Option<i64>) -> Result<Option<OutboxReceipt>>,
     ) -> Result<DedupWriteOutcome> {
+        self.ensure_writable("insert_memory_dedup_with_outbox")?;
         let _guard = self
             .mutation_lock
             .lock()
@@ -2007,6 +2475,7 @@ impl MindfallStore {
         min_group_size: usize,
         now_ns: i64,
     ) -> Result<ConsolidationReport> {
+        self.ensure_writable("consolidate_episodes")?;
         use crate::tokenizer::{encode_boosted_sparse_terms, tokenize_code};
 
         let min_group = min_group_size.max(2);
@@ -2316,6 +2785,7 @@ impl MindfallStore {
 
     fn ensure_outbox_table(&self) -> Result<()> {
         if self.db.table(TURN_OUTBOX_TABLE).is_err() {
+            self.ensure_writable("ensure_outbox_table")?;
             self.db
                 .create_table(TURN_OUTBOX_TABLE, turn_outbox_schema())?;
         }
@@ -2439,6 +2909,7 @@ impl MindfallStore {
     /// Mark the specified `kv_invalidation_outbox` receipts flushed in one transaction
     /// after durable `PrefixKvCacheIndex` invalidation succeeds.
     pub fn ack_kv_invalidation_receipts(&self, outbox_ids: &[i64]) -> Result<()> {
+        self.ensure_writable("ack_kv_invalidation_receipts")?;
         if outbox_ids.is_empty() {
             return Ok(());
         }
@@ -2494,6 +2965,7 @@ impl MindfallStore {
     /// Allocate the next monotonic outbox receipt ID (must be called under `mutation_lock`
     /// with a trusted outbox ID allocator).
     pub fn try_next_outbox_id(&self) -> Result<i64> {
+        self.ensure_writable("try_next_outbox_id")?;
         if !self.outbox_id_trusted.load(Ordering::SeqCst) {
             return Err(MindfallError::Authorization(
                 "turn_ledger_outbox ID allocator is untrusted for this principal".to_string(),
@@ -2559,6 +3031,7 @@ impl MindfallStore {
         now_ns: i64,
         allow_clear: bool,
     ) -> Result<(usize, usize, usize)> {
+        self.ensure_writable("reconcile_edges_atomic_checked")?;
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         self.enable_edges_table()?;
 
@@ -2872,6 +3345,9 @@ impl MindfallStore {
     /// Return all uncommitted-to-ledger outbox receipts (`flushed == 0`), ordered ascending by `outbox_id`.
     /// Fails closed on any malformed pending row (Codex R8 P1-02).
     pub fn pending_outbox_receipts(&self) -> Result<Vec<OutboxReceipt>> {
+        if self.read_only && self.db.table(TURN_OUTBOX_TABLE).is_err() {
+            return Ok(Vec::new());
+        }
         self.ensure_outbox_table()?;
         let query = Query {
             conditions: vec![Condition::BitmapEq {
@@ -2895,6 +3371,7 @@ impl MindfallStore {
 
     /// Mark an outbox receipt flushed (`flushed = 1`) after `TurnLedger` durably synced it.
     pub fn mark_outbox_flushed(&self, outbox_id: i64) -> Result<()> {
+        self.ensure_writable("mark_outbox_flushed")?;
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         self.ensure_outbox_table()?;
         let query = Query {
@@ -2928,6 +3405,7 @@ impl MindfallStore {
         &self,
         ledger: &mut crate::ledger::TurnLedger,
     ) -> Result<usize> {
+        self.ensure_writable("reconcile_turn_ledger_outbox")?;
         let pending = self.pending_outbox_receipts()?;
         let mut flushed = 0usize;
         for receipt in pending {
@@ -2958,6 +3436,7 @@ impl MindfallStore {
         input: &MemoryInput,
         outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
+        self.ensure_writable("insert_memory_with_outbox")?;
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         self.insert_memory_batch_locked_with_outbox(std::slice::from_ref(input), outbox)
     }
@@ -2965,6 +3444,7 @@ impl MindfallStore {
     /// Insert a batch of memories and their companion `memory_stats` rows in a
     /// single transaction for high-throughput bulk ingest.
     pub fn insert_memory_batch(&self, inputs: &[MemoryInput]) -> Result<()> {
+        self.ensure_writable("insert_memory_batch")?;
         if inputs.is_empty() {
             return Ok(());
         }
@@ -2998,19 +3478,21 @@ impl MindfallStore {
         } else {
             None
         };
-        let mut txn = self.db.begin();
+        let mut mem_rows = Vec::with_capacity(inputs.len());
+        let mut stats_rows = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let mem_cells = self.build_memory_cells(input)?;
-            let stats_cells = vec![
+            mem_rows.push(self.build_memory_cells(input)?);
+            stats_rows.push(vec![
                 (stats_col::MEMORY_ID, Value::Int64(input.id)),
                 (stats_col::ACCESS_COUNT, Value::Int64(0)),
                 (stats_col::LAST_ACCESSED_AT, Value::Int64(input.ingested_at)),
                 (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
                 (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
-            ];
-            txn.put(MEMORIES_TABLE, mem_cells)?;
-            txn.put(MEMORY_STATS_TABLE, stats_cells)?;
+            ]);
         }
+        let mut txn = self.db.begin();
+        txn.put_batch(MEMORIES_TABLE, mem_rows)?;
+        txn.put_batch(MEMORY_STATS_TABLE, stats_rows)?;
         if let Some(ref receipt) = resolved_outbox {
             txn.put(TURN_OUTBOX_TABLE, Self::build_outbox_cells(receipt)?)?;
         }
@@ -3080,14 +3562,43 @@ impl MindfallStore {
         proposed_content: &str,
         expected_base_id: Option<i64>,
     ) -> Result<Vec<MutationConflict>> {
+        self.detect_active_conflicts_at(
+            tenant_id,
+            repo_id,
+            symbol_path,
+            proposed_content,
+            expected_base_id,
+            None,
+        )
+    }
+
+    /// Snapshot-pinned variant of `detect_active_conflicts` (Codex P0-04 / P1-07).
+    ///
+    /// Enforces application scope `(tenant_id, repo_id)` BEFORE checking active state so
+    /// out-of-scope IDs produce an indistinguishable missing-or-unauthorized conflict
+    /// without disclosing foreign `symbol_path`, `state`, or `superseded_by`.
+    pub fn detect_active_conflicts_at(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        symbol_path: &str,
+        proposed_content: &str,
+        expected_base_id: Option<i64>,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Vec<MutationConflict>> {
         let mut conflicts = Vec::new();
         if let Some(base_id) = expected_base_id {
-            match self.get_memory(base_id)? {
+            let scoped = self
+                .get_memory_at(base_id, snapshot)?
+                .filter(|rec| rec.tenant_id == tenant_id && rec.repo_id == repo_id);
+            match scoped {
                 None => conflicts.push(MutationConflict {
                     kind: ConflictKind::StaleBaseRevision,
                     existing_id: base_id,
                     symbol_path: symbol_path.to_string(),
-                    detail: format!("expected base memory {base_id} does not exist"),
+                    detail: format!(
+                        "expected base memory {base_id} does not exist or is not accessible in scope"
+                    ),
                 }),
                 Some(rec) if rec.state != "active" => conflicts.push(MutationConflict {
                     kind: ConflictKind::StaleBaseRevision,
@@ -3098,19 +3609,12 @@ impl MindfallStore {
                         rec.state, rec.superseded_by
                     ),
                 }),
-                Some(rec) if rec.tenant_id != tenant_id || rec.repo_id != repo_id => {
-                    conflicts.push(MutationConflict {
-                        kind: ConflictKind::StaleBaseRevision,
-                        existing_id: base_id,
-                        symbol_path: rec.symbol_path,
-                        detail: "expected base memory belongs to a different tenant/repo".to_string(),
-                    });
-                }
                 Some(_) => {}
             }
         }
         if !symbol_path.trim().is_empty() {
-            let active = self.find_by_symbol_path(tenant_id, repo_id, symbol_path, None)?;
+            let active =
+                self.find_by_symbol_path_at(tenant_id, repo_id, symbol_path, None, snapshot)?;
             let prop_trimmed = proposed_content.trim();
             for rec in active {
                 if expected_base_id == Some(rec.id) {
@@ -3159,10 +3663,12 @@ impl MindfallStore {
         ts_ns: i64,
         outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
+        self.ensure_writable("commit_guarded_supersede_with_outbox")?;
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         Self::validate_trust_ring_on_write(new_input)?;
         let existing = self
             .get_memory(expected_base_id)?
+            .filter(|rec| rec.tenant_id == new_input.tenant_id && rec.repo_id == new_input.repo_id)
             .ok_or(MindfallError::NotFound(expected_base_id))?;
         if new_input.trust_ring < existing.trust_ring {
             return Err(MindfallError::Authorization(format!(
@@ -3224,6 +3730,7 @@ impl MindfallStore {
         ts_ns: i64,
         outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
+        self.ensure_writable("supersede_memory_with_outbox")?;
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         self.supersede_memory_locked_with_outbox(old_id, new_input, ts_ns, outbox)
     }
@@ -3390,6 +3897,7 @@ impl MindfallStore {
         ts_ns: i64,
         outbox: Option<&OutboxReceipt>,
     ) -> Result<()> {
+        self.ensure_writable("retire_memory_with_trust_and_outbox")?;
         let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let existing = self
             .get_memory(old_id)?
@@ -3466,6 +3974,7 @@ impl MindfallStore {
         now_ns: i64,
         utility_observation: Option<f64>,
     ) -> Result<()> {
+        self.ensure_writable("touch_memory_stats")?;
         let _guard = self.stats_lock.lock().expect("stats lock poisoned");
         let existing = self.read_stats(memory_id)?;
         let (next_count, next_last, next_utility, next_feedback) = match existing {
@@ -3526,6 +4035,7 @@ impl MindfallStore {
     /// Increment `memory_stats.access_count` for a deduplicated batch of IDs in a single
     /// `stats_lock` acquisition and single database transaction (zero re-embedding).
     pub fn touch_memory_stats_batch(&self, memory_ids: &[i64], now_ns: i64) -> Result<()> {
+        self.ensure_writable("touch_memory_stats_batch")?;
         if memory_ids.is_empty() {
             return Ok(());
         }
@@ -3587,6 +4097,7 @@ impl MindfallStore {
         now_ns: i64,
         utility_observation: f64,
     ) -> Result<()> {
+        self.ensure_writable("record_citation_feedback")?;
         let _guard = self.stats_lock.lock().expect("stats lock poisoned");
         let existing = self.read_stats(memory_id)?;
         let (access_count, next_last, next_utility, next_feedback) = match existing {
@@ -3950,7 +4461,17 @@ impl MindfallStore {
         &self,
         req: &MindfallSearch,
     ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
-        self.search_with_records_at(req, None)
+        self.search_with_records_weighted_at(req, RetrieverWeights::default(), None)
+    }
+
+    /// Execute an authorized hybrid search with explicit per-retriever RRF weights,
+    /// projecting all `MemoryRecord` fields directly on the read snapshot.
+    pub fn search_with_records_weighted(
+        &self,
+        req: &MindfallSearch,
+        weights: RetrieverWeights,
+    ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
+        self.search_with_records_weighted_at(req, weights, None)
     }
 
     /// Snapshot-pinned variant of `search_with_records` (P1.2).
@@ -3959,8 +4480,20 @@ impl MindfallStore {
         req: &MindfallSearch,
         snapshot: Option<Snapshot>,
     ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
-        let effective = self.effective_search_for_store(req, RetrieverWeights::default())?;
-        let mut search_req = build_search_request_with_content(&effective)?;
+        self.search_with_records_weighted_at(req, RetrieverWeights::default(), snapshot)
+    }
+
+    /// Snapshot-pinned weighted variant of `search_with_records` (Sprint 1C).
+    /// Validates `weights` fail-closed before issuing any query.
+    pub fn search_with_records_weighted_at(
+        &self,
+        req: &MindfallSearch,
+        weights: RetrieverWeights,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
+        let weights = weights.validate()?;
+        let effective = self.effective_search_for_store(req, weights)?;
+        let mut search_req = build_search_request_with_content_weighted(&effective, weights)?;
         if !self.has_trust_ring_column.load(Ordering::Acquire) {
             if let Some(proj) = search_req.projection.as_mut() {
                 proj.retain(|&cid| cid != mem_col::TRUST_RING);
@@ -3989,6 +4522,7 @@ impl MindfallStore {
     }
 
     pub fn flush_all(&self) -> Result<()> {
+        self.ensure_writable("flush_all")?;
         self.db.table(MEMORIES_TABLE)?.lock().flush()?;
         self.db.table(MEMORY_STATS_TABLE)?.lock().flush()?;
         self.db.table(RECALL_TELEMETRY_TABLE)?.lock().flush()?;
@@ -4286,7 +4820,15 @@ pub fn build_search_request_weighted(
 /// and metadata, omitting heavy `DENSE_VEC`, `SPARSE_TERMS`, and `SHINGLES`) so
 /// authorized callers avoid follow-up `get_memories` round-trips.
 pub fn build_search_request_with_content(req: &MindfallSearch) -> Result<SearchRequest> {
-    let mut search_req = build_search_request(req)?;
+    build_search_request_with_content_weighted(req, RetrieverWeights::default())
+}
+
+/// Weighted variant of `build_search_request_with_content` (Sprint 1C).
+pub fn build_search_request_with_content_weighted(
+    req: &MindfallSearch,
+    weights: RetrieverWeights,
+) -> Result<SearchRequest> {
+    let mut search_req = build_search_request_weighted(req, weights)?;
     search_req.projection = Some(vec![
         mem_col::ID,
         mem_col::TENANT_ID,

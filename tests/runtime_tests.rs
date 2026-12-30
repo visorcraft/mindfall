@@ -8564,7 +8564,7 @@ fn s3_chsp_page(n_pos: u32, tmax: u32) -> Vec<u8> {
         head_dim: 64,
         rope_dim: 32,
         ssm_conv_kernel: 3,
-        ssm_inner_size: 6,
+        ssm_inner_size: 4,
         ssm_n_groups: 1,
         ssm_state_size: 2,
         ssm_n_heads: 2,
@@ -8644,6 +8644,8 @@ fn s3_mhsp_page(n_pos: u32, tmax: u32) -> Vec<u8> {
     let pool_stride = 2u32;
     let n_pool = n_pos / pool_stride;
     let pooled_el = n_pool as usize * h.idx_hd as usize;
+    let tok_hist: Vec<i32> = (0..n_pos as i32).collect();
+    let prefix_sha = mindfall::qwen4_state_page::compute_mhsp_prefix_token_sha256(&tok_hist);
     Qwen4StatePage {
         envelope: HybridEnvelope::new(
             HybridFamily::Qwen4,
@@ -8652,7 +8654,7 @@ fn s3_mhsp_page(n_pos: u32, tmax: u32) -> Vec<u8> {
             [0x11u8; 32],
             [0x22u8; 32],
             [0u8; 32],
-            [0xABu8; 32],
+            prefix_sha,
         ),
         layers: vec![
             Qwen4LayerState {
@@ -8705,7 +8707,7 @@ fn s3_mhsp_page(n_pos: u32, tmax: u32) -> Vec<u8> {
             },
         ],
         ple_conv: vec![0.125; h.ple_conv_elements().unwrap()],
-        tok_hist: (0..n_pos as i32).collect(),
+        tok_hist,
         last_h_nextn: vec![2.0; h.nextn_elements().unwrap()],
         header: h,
     }
@@ -8835,6 +8837,8 @@ fn s3_spawn_mock(cfg: S3MockCfg) -> (u16, S3Seen) {
                     page.extend(std::iter::repeat_n(0u8, 128 * 1024));
                 }
                 let sha = mindfall::memory_page::sha256_bytes_hex(&page);
+                let prefix_hex: String =
+                    page[120..152].iter().map(|b| format!("{b:02x}")).collect();
                 let mut hdrs: Vec<(String, String)> = vec![
                     ("Content-Type".into(), "application/octet-stream".into()),
                     ("Content-Length".into(), page.len().to_string()),
@@ -8842,7 +8846,7 @@ fn s3_spawn_mock(cfg: S3MockCfg) -> (u16, S3Seen) {
                     ("X-TriPi-Hybrid-Model".into(), "mock-model".into()),
                     ("X-TriPi-Hybrid-Sha256".into(), sha.clone()),
                     ("X-TriPi-Hybrid-N-Pos".into(), cfg.n_pos.to_string()),
-                    ("X-TriPi-Hybrid-Prefix-Sha256".into(), "ab".repeat(32)),
+                    ("X-TriPi-Hybrid-Prefix-Sha256".into(), prefix_hex),
                 ];
                 match cfg.capture_mode {
                     2 => hdrs.retain(|(k, _)| k != "Content-Length"),
@@ -9669,7 +9673,12 @@ fn s3_authorization_validation_and_security_guards_fail_closed() {
             valid_to_ts: 10_000_000,
             repo_id: 1,
         }],
-        prefix_token_sha256: Some("ab".repeat(32)),
+        prefix_token_sha256: Some(
+            qwen_lat[120..152]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        ),
         n_pos: Some(8),
         tmax: Some(4096),
         enable_thinking: Some(false),

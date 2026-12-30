@@ -11,7 +11,7 @@ use crate::error::{MindfallError, Result};
 use crate::ledger::TurnLedger;
 use crate::reranker::{LexicalSymbolReranker, RerankCandidate, Reranker};
 use crate::schema::VALID_OPEN_END;
-use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore};
+use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore, RetrieverWeights};
 use crate::tokenizer::encode_query_sparse_terms;
 
 const MAX_QUERY_LIMIT: usize = 50;
@@ -831,6 +831,338 @@ pub fn reorder_cited_hits_for_presentation(
     reorder_hits(hits, eff)
 }
 
+/// Default BM25 weight applied by `--bm25-lexical-gate` when the query contains
+/// explicit code identifiers or literals and no explicit `bm25_weight` override is set.
+pub const DEFAULT_LEXICAL_GATE_BM25_WEIGHT: f32 = 0.30;
+
+/// Reduced BM25 weight applied by `--bm25-lexical-gate` for purely behavioral
+/// natural-language queries without explicit code identifiers or literals.
+pub const DEFAULT_LEXICAL_GATE_NL_BM25_WEIGHT: f32 = 0.10;
+
+/// Default total `<mem_result>` Unicode character budget when `--source-first-pack` is enabled
+/// without an explicit `--source-first-budget` override.
+pub const DEFAULT_SOURCE_FIRST_BUDGET_CHARS: usize = 9_000;
+
+/// Minimum valid `--source-first-budget` in Unicode characters.
+/// Must be large enough to hold the worst-case empty `<mem_result>` wrapper (121 chars).
+pub const MIN_SOURCE_FIRST_BUDGET_CHARS: usize = 128;
+
+/// Maximum valid `--source-first-budget` in Unicode characters (4 MiB chars),
+/// preventing arithmetic overflow and pathological memory reservation.
+pub const MAX_SOURCE_FIRST_BUDGET_CHARS: usize = 4 * 1024 * 1024;
+
+/// Maximum sibling `#partN` / `#chunkN` chunks grouped into a single source-first symbol group.
+const MAX_REASSEMBLED_SYMBOL_PARTS: usize = 8;
+
+/// Validate a configured `--source-first-budget` fail-closed against empty-wrapper and upper bounds.
+pub fn validate_source_first_budget(budget_chars: usize) -> Result<usize> {
+    if budget_chars < MIN_SOURCE_FIRST_BUDGET_CHARS {
+        return Err(MindfallError::Validation(format!(
+            "source_first_budget_chars must be >= {MIN_SOURCE_FIRST_BUDGET_CHARS} to fit an empty <mem_result> wrapper, got {budget_chars}"
+        )));
+    }
+    if budget_chars > MAX_SOURCE_FIRST_BUDGET_CHARS {
+        return Err(MindfallError::Validation(format!(
+            "source_first_budget_chars must be <= {MAX_SOURCE_FIRST_BUDGET_CHARS}, got {budget_chars}"
+        )));
+    }
+    Ok(budget_chars)
+}
+
+/// Configurable per-retriever RRF weights and opt-in lexical-query BM25 gate (Sprint 1C).
+///
+/// All fields default to `None` / `false`, preserving legacy symmetric `(1.0, 1.0, 1.0)`
+/// weights identically unless explicitly configured.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HybridSearchOptions {
+    /// Optional dense retriever RRF weight override (`None` => `1.0`).
+    pub dense_weight: Option<f32>,
+    /// Optional sparse retriever RRF weight override (`None` => `1.0`).
+    pub sparse_weight: Option<f32>,
+    /// Optional BM25 retriever RRF weight override (`None` => `1.0` when `use_bm25` is true).
+    pub bm25_weight: Option<f32>,
+    /// Opt-in lexical-query gate: uses configured `bm25_weight` (default `0.30`) for queries
+    /// with explicit code identifiers/literals, and reduces BM25 weight to at most `0.10`
+    /// for purely behavioral natural-language descriptions without code literals.
+    pub bm25_lexical_gate: bool,
+}
+
+impl HybridSearchOptions {
+    /// Validate that all configured weights are finite and `>= 0.0`.
+    pub fn validate(self) -> Result<Self> {
+        for (name, opt) in [
+            ("dense", self.dense_weight),
+            ("sparse", self.sparse_weight),
+            ("bm25", self.bm25_weight),
+        ] {
+            if let Some(w) = opt {
+                if !w.is_finite() || w < 0.0 {
+                    return Err(MindfallError::Validation(format!(
+                        "{name} retriever weight must be finite and >= 0.0, got {w}"
+                    )));
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Resolve concrete `RetrieverWeights` for a query, validating fail-closed.
+    pub fn resolve_weights(
+        self,
+        use_bm25: bool,
+        query: &str,
+        symbols: &[String],
+    ) -> Result<RetrieverWeights> {
+        self.validate()?;
+        let dense = self.dense_weight.map(f64::from).unwrap_or(1.0);
+        let sparse = self.sparse_weight.map(f64::from).unwrap_or(1.0);
+        let bm25 = if !use_bm25 {
+            0.0
+        } else if self.bm25_lexical_gate {
+            let high = f64::from(self.bm25_weight.unwrap_or(DEFAULT_LEXICAL_GATE_BM25_WEIGHT));
+            if query_has_lexical_code_signals(query, symbols) {
+                high
+            } else {
+                high.min(f64::from(DEFAULT_LEXICAL_GATE_NL_BM25_WEIGHT))
+            }
+        } else {
+            self.bm25_weight.map(f64::from).unwrap_or(1.0)
+        };
+        RetrieverWeights {
+            dense,
+            sparse,
+            bm25,
+            minhash: 1.0,
+        }
+        .validate()
+    }
+}
+
+/// Returns `true` when `query` or `symbols` contains explicit lexical code signals:
+/// `camelCase`, `PascalCase`, `snake_case`, leading-underscore identifiers, `::`, `->`, `=>`,
+/// backticked spans, explicit file paths/extensions, exception/error class names,
+/// dotted code attributes (`a.b`), or direct call syntax (`foo(`).
+///
+/// Returns `false` for purely behavioral natural-language descriptions without code literals.
+pub fn query_has_lexical_code_signals(query: &str, symbols: &[String]) -> bool {
+    if symbols.iter().any(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    if query.contains("::") || query.contains("->") || query.contains("=>") {
+        return true;
+    }
+
+    let bytes = query.as_bytes();
+    let len = bytes.len();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_path = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    let right_wb = |e: usize| e == len || !is_word(bytes[e]);
+
+    // 1. Non-empty backticked code span: `...`
+    let mut bq = 0usize;
+    while bq < len {
+        if bytes[bq] == b'`' {
+            if let Some(rel) = bytes[bq + 1..].iter().position(|&b| b == b'`') {
+                let close = bq + 1 + rel;
+                if bytes[bq + 1..close]
+                    .iter()
+                    .any(|b| !b.is_ascii_whitespace())
+                {
+                    return true;
+                }
+                bq = close + 1;
+                continue;
+            }
+            break;
+        }
+        bq += 1;
+    }
+
+    // 2. Direct function call syntax with no intervening space: `ident(`
+    for idx in 1..len {
+        if bytes[idx] == b'(' && is_word(bytes[idx - 1]) {
+            let mut start = idx;
+            while start > 0 && is_word(bytes[start - 1]) {
+                start -= 1;
+            }
+            let ident_len = idx - start;
+            let starts_ident = bytes[start].is_ascii_alphabetic() || bytes[start] == b'_';
+            if starts_ident
+                && (ident_len >= 2 || (ident_len == 1 && idx + 1 < len && bytes[idx + 1] == b')'))
+            {
+                return true;
+            }
+        }
+    }
+
+    // 3. Explicit code/config file extension: `foo.rs`, `trans.py`, `Cargo.toml`, etc.
+    const CODE_EXTS: &[&[u8]] = &[
+        b"py", b"rs", b"ts", b"tsx", b"js", b"jsx", b"go", b"c", b"cc", b"cpp", b"h", b"hpp",
+        b"java", b"kt", b"toml", b"json", b"yaml", b"yml", b"md", b"sh", b"sql", b"proto", b"rb",
+        b"php", b"cs", b"swift", b"scala", b"xml", b"html", b"css", b"cfg", b"ini",
+    ];
+    for dot in 1..len {
+        if bytes[dot] != b'.' || !is_path(bytes[dot - 1]) {
+            continue;
+        }
+        let rest = &bytes[dot + 1..];
+        let ext_ok = CODE_EXTS
+            .iter()
+            .any(|ext| rest.starts_with(ext) && right_wb(dot + 1 + ext.len()));
+        if ext_ok {
+            let mut left = dot;
+            while left > 0 && is_path(bytes[left - 1]) {
+                left -= 1;
+            }
+            if bytes[left..dot].iter().any(|b| b.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+
+    // 4. Slash-separated file paths (multi-slash `a/b/c` or single-slash with path marker/prefix;
+    //    avoids natural-language pairs like `input/output` or `and/or`).
+    const PATH_PREFIXES: &[&str] = &[
+        "src",
+        "lib",
+        "pkg",
+        "cmd",
+        "internal",
+        "test",
+        "tests",
+        "include",
+        "crates",
+        "app",
+        "apps",
+        "core",
+        "util",
+        "utils",
+        "bin",
+        "docs",
+        "scripts",
+        "config",
+        "vendor",
+        "modules",
+        "packages",
+        "components",
+        "services",
+        "handlers",
+        "models",
+        "views",
+        "controllers",
+    ];
+    for tok in query.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| !is_path(c as u8) && c != '/');
+        let slash_count = trimmed.bytes().filter(|&b| b == b'/').count();
+        if slash_count >= 2 {
+            let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() >= 3 && segs.iter().all(|s| s.bytes().all(is_path)) {
+                return true;
+            }
+        } else if slash_count == 1 {
+            if let Some((lhs, rhs)) = trimmed.split_once('/') {
+                if !lhs.is_empty()
+                    && !rhs.is_empty()
+                    && lhs.bytes().all(is_path)
+                    && rhs.bytes().all(is_path)
+                    && (lhs.contains('_')
+                        || lhs.contains('.')
+                        || rhs.contains('_')
+                        || rhs.contains('.')
+                        || PATH_PREFIXES.contains(&lhs.to_ascii_lowercase().as_str()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 5. Dotted qualified code identifier: `self.store`, `os.path`, `GsonBuilder.setDateFormat`
+    for dot in 1..len.saturating_sub(1) {
+        if bytes[dot] == b'.' && is_word(bytes[dot - 1]) && is_word(bytes[dot + 1]) {
+            let mut l = dot;
+            while l > 0 && is_word(bytes[l - 1]) {
+                l -= 1;
+            }
+            let mut r = dot + 1;
+            while r < len && is_word(bytes[r]) {
+                r += 1;
+            }
+            let lhs = &bytes[l..dot];
+            let rhs = &bytes[dot + 1..r];
+            let lhs_ident = !lhs.is_empty() && (lhs[0].is_ascii_alphabetic() || lhs[0] == b'_');
+            let rhs_ident = !rhs.is_empty() && (rhs[0].is_ascii_alphabetic() || rhs[0] == b'_');
+            if lhs_ident && rhs_ident && !(lhs.len() == 1 && rhs.len() == 1) {
+                return true;
+            }
+        }
+    }
+
+    // 6. Identifier & exception class checks over maximal ASCII word runs.
+    const EXCEPTION_SUFFIXES: &[&[u8]] = &[b"Error", b"Exception", b"Fault", b"Panic"];
+    let mut wi = 0usize;
+    while wi < len {
+        if is_word(bytes[wi]) {
+            let s = wi;
+            while wi < len && is_word(bytes[wi]) {
+                wi += 1;
+            }
+            let w = &bytes[s..wi];
+
+            // 6a. snake_case / SCREAMING_SNAKE_CASE / leading-underscore identifier
+            if let Some(u) = w.iter().position(|&b| b == b'_') {
+                if u > 0 && u + 1 < w.len() && w.iter().any(|b| b.is_ascii_alphabetic()) {
+                    return true;
+                }
+                if u == 0 && w.len() >= 3 && w[1].is_ascii_alphabetic() {
+                    return true;
+                }
+            }
+
+            // 6b. Case-sensitive exception / error class name (`ValueError`, `IOException`, etc.)
+            for suffix in EXCEPTION_SUFFIXES {
+                if w.len() > suffix.len() && w.ends_with(suffix) {
+                    return true;
+                }
+            }
+
+            // 6c. camelCase (`setDateFormat`) or multi-hump PascalCase (`HashMap`, `IOError`, `JSONParser`)
+            if w.iter().all(|b| b.is_ascii_alphanumeric()) {
+                if w[0].is_ascii_lowercase() && w.iter().any(|b| b.is_ascii_uppercase()) {
+                    return true;
+                }
+                if w.len() >= 3 && w[0].is_ascii_uppercase() && w[1].is_ascii_lowercase() {
+                    let mut k = 1usize;
+                    while k < w.len() && w[k].is_ascii_lowercase() {
+                        k += 1;
+                    }
+                    if k < w.len() && w[k].is_ascii_uppercase() {
+                        return true;
+                    }
+                }
+                // Acronym-prefixed PascalCase (`HTTPResponse`, `JSONParser`, `SQLiteConnection`)
+                if w.len() >= 4 && w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() {
+                    let mut k = 0usize;
+                    while k < w.len() && w[k].is_ascii_uppercase() {
+                        k += 1;
+                    }
+                    if k >= 2
+                        && k + 1 < w.len()
+                        && w[k].is_ascii_lowercase()
+                        && w[k + 1].is_ascii_lowercase()
+                    {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            wi += 1;
+        }
+    }
+
+    false
+}
+
 /// Evidence formatting mode for `<mem_result>` hit bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EvidenceFormat {
@@ -1008,7 +1340,27 @@ impl ProtocolOutcome {
                         hits.len()
                     );
                 }
+                let write_neighbor = |out: &mut String, hit: &CitedHit, nb: &NeighborSpan| {
+                    if let Some(&alias) = id_to_alias.get(&nb.id) {
+                        let _ = write!(out, "[{alias}] ");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "[mem:{} kind=\"context\" symbol=\"{}\" repo=\"{}\" parent_of=\"{}\"]",
+                        nb.id,
+                        xml_escape_attr(&nb.symbol_path),
+                        hit.repo_id,
+                        hit.id
+                    );
+                    let _ = writeln!(out, "{}", sanitize_evidence_body(&nb.content));
+                    let _ = writeln!(out, "[/mem:{}]", nb.id);
+                };
                 for hit in hits {
+                    let (before_parts, after_parts, other_neighbors) =
+                        partition_hit_neighbors_for_source_order(hit);
+                    for nb in before_parts {
+                        write_neighbor(&mut out, hit, nb);
+                    }
                     if let Some(&alias) = id_to_alias.get(&hit.id) {
                         let _ = write!(out, "[{alias}] ");
                     }
@@ -1029,17 +1381,11 @@ impl ProtocolOutcome {
                     }
                     let _ = writeln!(out, "{}", sanitize_evidence_body(&hit.content));
                     let _ = writeln!(out, "[/mem:{}]", hit.id);
-                    for nb in &hit.neighbors {
-                        let _ = writeln!(
-                            out,
-                            "[mem:{} kind=\"context\" symbol=\"{}\" repo=\"{}\" parent_of=\"{}\"]",
-                            nb.id,
-                            xml_escape_attr(&nb.symbol_path),
-                            hit.repo_id,
-                            hit.id
-                        );
-                        let _ = writeln!(out, "{}", sanitize_evidence_body(&nb.content));
-                        let _ = writeln!(out, "[/mem:{}]", nb.id);
+                    for nb in after_parts {
+                        write_neighbor(&mut out, hit, nb);
+                    }
+                    for nb in other_neighbors {
+                        write_neighbor(&mut out, hit, nb);
                     }
                 }
                 out.push_str("</mem_result>");
@@ -2103,6 +2449,16 @@ pub struct ProtocolContext {
     /// into non-exact hybrid/`as_of` queries alongside dense + sparse. Defaults to `false`
     /// until calibrated/benchmarked on `mindfall_bench_retrieval` / `p1_ladder`.
     pub use_bm25: bool,
+    /// Optional per-retriever RRF weights and lexical-query BM25 gate (Sprint 1C).
+    /// Defaults to symmetric `(1.0, 1.0, 1.0)` with gating disabled.
+    pub hybrid_search: HybridSearchOptions,
+    /// Opt-in source-first function-completeness packing (Sprint 1C): expands Stage 1 pool,
+    /// reassembles sibling `#partN` chunks into complete deduplicated symbol bodies, and packs
+    /// source-first under `source_first_budget_chars` before attaching graph neighbors/summaries.
+    pub source_first_pack: bool,
+    /// Optional total `<mem_result>` character budget used when `source_first_pack` is `true`
+    /// (defaults to `DEFAULT_SOURCE_FIRST_BUDGET_CHARS = 9_000`).
+    pub source_first_budget_chars: Option<usize>,
     /// When `true`, execute `<mem_supersede>` via conflict-checked `commit_guarded_supersede`
     /// instead of unconditional `supersede_memory` (P2.8).
     pub guarded_supersede: bool,
@@ -2138,6 +2494,9 @@ impl Default for ProtocolContext {
             expand_parent_window: false,
             expand_graph_neighbors: false,
             use_bm25: false,
+            hybrid_search: HybridSearchOptions::default(),
+            source_first_pack: false,
+            source_first_budget_chars: None,
             guarded_supersede: false,
             evidence_format: EvidenceFormat::Full,
             dedup_on_write: true,
@@ -2757,11 +3116,14 @@ impl<'a> ProtocolExecutor<'a> {
         let limit = q.limit.unwrap_or(self.ctx.default_limit);
         let use_stage2 = self.reranker.is_some() || !q.symbols.is_empty();
         trace.stage2_used = use_stage2;
-        let stage1_limit = if use_stage2 {
+        let mut stage1_limit = if use_stage2 {
             limit.saturating_mul(6).clamp(20, 40).max(limit)
         } else {
             limit
         };
+        if self.ctx.source_first_pack {
+            stage1_limit = stage1_limit.max(limit.saturating_mul(3).max(24));
+        }
 
         let sparse_text = if q.symbols.is_empty() {
             q.query.clone()
@@ -2770,12 +3132,23 @@ impl<'a> ProtocolExecutor<'a> {
         };
         let sparse_query = Self::sparse_terms_for(&sparse_text);
 
+        let sf_budget = if self.ctx.source_first_pack {
+            validate_source_first_budget(
+                self.ctx
+                    .source_first_budget_chars
+                    .unwrap_or(DEFAULT_SOURCE_FIRST_BUDGET_CHARS),
+            )?
+        } else {
+            DEFAULT_SOURCE_FIRST_BUDGET_CHARS
+        };
+
         let as_of_ts = if q.mode == QueryMode::AsOf {
             q.as_of
         } else {
             None
         };
 
+        let skip_file_stubs = self.ctx.source_first_pack && q.mode != QueryMode::Exact;
         let is_eligible = |rec: &MemoryRecord| -> bool {
             if rec.tenant_id != self.ctx.tenant_id {
                 return false;
@@ -2797,7 +3170,7 @@ impl<'a> ProtocolExecutor<'a> {
                     return false;
                 }
             }
-            true
+            !(skip_file_stubs && is_file_placeholder_stub(&rec.memory_kind, &rec.content))
         };
 
         // Strict `mode="exact"` path (P0.4): bypass dense/sparse fusion, Stage 2 reranking,
@@ -2892,6 +3265,9 @@ impl<'a> ProtocolExecutor<'a> {
                 }
                 trace.format_ms = t_fmt.elapsed().as_secs_f64() * 1000.0;
             }
+            if self.ctx.source_first_pack {
+                pack_hits_source_first(&mut cited, q.mode, low_confidence, sf_budget, limit);
+            }
             if self.ctx.touch_stats_on_query {
                 let t_stats = Instant::now();
                 for hit in &cited {
@@ -2926,6 +3302,13 @@ impl<'a> ProtocolExecutor<'a> {
         };
         trace.embed_ms = t_embed.elapsed().as_secs_f64() * 1000.0;
 
+        let weights =
+            self.ctx
+                .hybrid_search
+                .resolve_weights(self.ctx.use_bm25, &q.query, &q.symbols)?;
+        let bm25_query = (self.ctx.use_bm25 && weights.bm25 > 0.0 && !q.query.trim().is_empty())
+            .then(|| q.query.clone());
+
         let mut search_req = MindfallSearch {
             tenant_id: self.ctx.tenant_id,
             repo_id,
@@ -2935,7 +3318,7 @@ impl<'a> ProtocolExecutor<'a> {
             content_contains,
             dense_query,
             sparse_query: Some(sparse_query),
-            bm25_query: (self.ctx.use_bm25 && !q.query.trim().is_empty()).then(|| q.query.clone()),
+            bm25_query,
             minhash_members: None,
             rerank_exact_vector: rerank_exact,
             rerank_metric: VectorMetric::Cosine,
@@ -2946,9 +3329,11 @@ impl<'a> ProtocolExecutor<'a> {
         };
 
         let t_search = Instant::now();
-        let mut primary_hits = self
-            .store
-            .search_with_records_at(&search_req, self.ctx.read_snapshot)?;
+        let mut primary_hits = self.store.search_with_records_weighted_at(
+            &search_req,
+            weights,
+            self.ctx.read_snapshot,
+        )?;
         // Adaptive CMI trust-ring flood guard (P1-2): when Stage 2 is off and any top-`limit`
         // candidate is `ExternalUntrusted`, expand Stage 1 on the same snapshot so repeated P3
         // untrusted copies cannot crowd out higher-trust evidence before dominance runs.
@@ -2961,9 +3346,11 @@ impl<'a> ProtocolExecutor<'a> {
             if expanded_limit > search_req.limit {
                 search_req.limit = expanded_limit;
                 search_req.candidate_k = self.ctx.candidate_k.max(expanded_limit);
-                primary_hits = self
-                    .store
-                    .search_with_records_at(&search_req, self.ctx.read_snapshot)?;
+                primary_hits = self.store.search_with_records_weighted_at(
+                    &search_req,
+                    weights,
+                    self.ctx.read_snapshot,
+                )?;
             }
         }
         trace.search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
@@ -2975,8 +3362,8 @@ impl<'a> ProtocolExecutor<'a> {
         let mut pool: Vec<(MemoryRecord, f64)> = Vec::with_capacity(primary_hits.len());
         for (rec, row_id, score) in primary_hits {
             seen_row_ids.insert(row_id);
-            primary_rids.push((row_id, score));
             if is_eligible(&rec) && seen_ids.insert(rec.id) {
+                primary_rids.push((row_id, score));
                 pool.push((rec, score));
             }
         }
@@ -3074,11 +3461,38 @@ impl<'a> ProtocolExecutor<'a> {
         }
 
         // Deterministic ordering: descending score, ascending id; apply CMI trust-ring
-        // dominance so ExternalUntrusted conflicts never crowd out higher-trust evidence;
-        // then trim to tight top-`limit`.
+        // dominance so ExternalUntrusted conflicts never crowd out higher-trust evidence.
         cited.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         apply_cmi_trust_ring_dominance(&mut cited);
-        cited.truncate(limit);
+
+        let sf_pool_cap = limit.saturating_mul(2).max(16);
+        if self.ctx.source_first_pack {
+            // Sprint 1C (hardened P0-01/P0-02/P1-01/P1-02/P1-05): group contiguous
+            // same-trust-ring `#partN` / in-pool `#chunkN` code chunks as a selection &
+            // budgeting unit. The winning chunk stays the primary `CitedHit` and sibling
+            // constituent chunks attach as source-attributed `NeighborSpan`s preserving
+            // every constituent's TRUE `id`, `symbol_path`, `valid_from_ts`, and verbatim body.
+            let mut groups = self.reassemble_source_first_groups(
+                cited,
+                as_of_ts,
+                q.prefix.as_deref(),
+                sf_pool_cap,
+                sf_budget,
+            )?;
+            groups.sort_by(|a, b| {
+                b.best_score
+                    .total_cmp(&a.best_score)
+                    .then_with(|| a.primary_id.cmp(&b.primary_id))
+            });
+            apply_cmi_trust_ring_dominance_to_groups(&mut groups);
+            groups.truncate(sf_pool_cap);
+            cited = groups
+                .into_iter()
+                .map(SourceFirstGroup::into_primary_hit)
+                .collect();
+        } else {
+            cited.truncate(limit);
+        }
 
         // Compute 2-hop refinement signal when remaining_memory_ops >= 1 and either
         // no hits were returned, top-1 score is very low, or requested exact symbols are absent.
@@ -3086,7 +3500,10 @@ impl<'a> ProtocolExecutor<'a> {
             if cited.is_empty() {
                 true
             } else {
-                let top_score = cited[0].score;
+                let top_score = cited
+                    .iter()
+                    .map(|h| h.score)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let missing_explicit_symbols = !q.symbols.is_empty()
                     && !q.symbols.iter().any(|sym| {
                         let sym_l = sym.to_ascii_lowercase();
@@ -3095,6 +3512,12 @@ impl<'a> ProtocolExecutor<'a> {
                                 &format!("{} {}", h.symbol_path, h.content),
                             );
                             lower_toks.contains(&sym_l)
+                                || h.neighbors.iter().any(|nb| {
+                                    let (_, nb_toks) = crate::reranker::extract_boundary_tokens(
+                                        &format!("{} {}", nb.symbol_path, nb.content),
+                                    );
+                                    nb_toks.contains(&sym_l)
+                                })
                         })
                     });
                 let low_stage2_score = use_stage2 && top_score <= 0.25 + 1e-9;
@@ -3104,16 +3527,23 @@ impl<'a> ProtocolExecutor<'a> {
             false
         };
 
-        let mut emitted_ids: HashSet<i64> = cited.iter().map(|h| h.id).collect();
+        let mut emitted_ids: HashSet<i64> = HashSet::with_capacity(cited.len() * 2);
+        for h in &cited {
+            emitted_ids.insert(h.id);
+            for nb in &h.neighbors {
+                emitted_ids.insert(nb.id);
+            }
+        }
+        let enrich_count = cited.len().min(limit);
         if self.ctx.expand_parent_window {
             let t_pw = Instant::now();
-            for hit in &mut cited {
+            for hit in cited.iter_mut().take(enrich_count) {
                 let neighbors =
                     self.expand_chunk_window(hit, as_of_ts, q.prefix.as_deref(), &mut emitted_ids);
                 for nb in &neighbors {
                     emitted_ids.insert(nb.id);
                 }
-                hit.neighbors = neighbors;
+                hit.neighbors.extend(neighbors);
             }
             trace.parent_window_ms = t_pw.elapsed().as_secs_f64() * 1000.0;
         }
@@ -3123,19 +3553,22 @@ impl<'a> ProtocolExecutor<'a> {
             && self.store.has_edges_table()
             && !cited.is_empty()
         {
-            let seeds: Vec<(i64, f64)> = cited
-                .iter()
-                .map(|h| {
-                    (
-                        h.id,
-                        if h.score.is_finite() {
-                            h.score.max(1e-6)
-                        } else {
-                            1e-6
-                        },
-                    )
-                })
-                .collect();
+            // Include both primary hits AND constituent sibling parts as graph seeds so edges
+            // attached to `#part0` remain reachable when `#part1` wins retrieval (P0-02).
+            let mut seeds: Vec<(i64, f64)> = Vec::new();
+            for h in cited.iter().take(enrich_count) {
+                let w = if h.score.is_finite() {
+                    h.score.max(1e-6)
+                } else {
+                    1e-6
+                };
+                seeds.push((h.id, w));
+                for nb in &h.neighbors {
+                    if is_same_symbol_constituent_neighbor(h, nb) {
+                        seeds.push((nb.id, w));
+                    }
+                }
+            }
             let graph_filter = crate::retrieval::GraphAuthFilter::new(
                 self.ctx.tenant_id,
                 repo_id,
@@ -3161,9 +3594,7 @@ impl<'a> ProtocolExecutor<'a> {
                 }
                 // Skip structural 1-line `file:` placeholder stubs so the 4 graph-neighbor
                 // slots attach substantive code callers/callees/siblings instead of bare paths.
-                if rec.memory_kind == "file"
-                    || (rec.content.starts_with("file: ") && !rec.content.contains('\n'))
-                {
+                if is_file_placeholder_stub(&rec.memory_kind, &rec.content) {
                     continue;
                 }
                 if !emitted_ids.insert(rec.id) {
@@ -3186,7 +3617,7 @@ impl<'a> ProtocolExecutor<'a> {
                 as_of_ts,
                 self.ctx.read_snapshot,
             )?;
-            for hit in &mut cited {
+            for hit in cited.iter_mut().take(enrich_count) {
                 hit.graph_summary =
                     crate::explore::summarize_hit_graph(&typed_graph, hit.id, 2, 12)
                         .to_compact_line();
@@ -3210,11 +3641,24 @@ impl<'a> ProtocolExecutor<'a> {
             trace.format_ms = t_fmt.elapsed().as_secs_f64() * 1000.0;
         }
 
+        if self.ctx.source_first_pack {
+            pack_hits_source_first(&mut cited, q.mode, low_confidence, sf_budget, limit);
+        }
+
         if self.ctx.touch_stats_on_query {
             let t_stats = Instant::now();
+            let mut touched: HashSet<i64> = HashSet::new();
             for hit in &cited {
-                self.store
-                    .touch_memory_stats(hit.id, self.ctx.now_ns, None)?;
+                if touched.insert(hit.id) {
+                    self.store
+                        .touch_memory_stats(hit.id, self.ctx.now_ns, None)?;
+                }
+                for nb in &hit.neighbors {
+                    if is_same_symbol_constituent_neighbor(hit, nb) && touched.insert(nb.id) {
+                        self.store
+                            .touch_memory_stats(nb.id, self.ctx.now_ns, None)?;
+                    }
+                }
             }
             trace.stats_ms = t_stats.elapsed().as_secs_f64() * 1000.0;
         }
@@ -3277,31 +3721,80 @@ impl<'a> ProtocolExecutor<'a> {
                     continue;
                 }
             }
-            let Ok(recs) = self.store.find_by_symbol_path_at(
+            // P1-05: bounded exact-path lookup prevents prefix fanout & unbounded reads.
+            let Ok(recs) = self.store.find_by_symbol_path_bounded_at(
                 self.ctx.tenant_id,
                 hit.repo_id,
                 &nb_sym,
                 as_of_ts,
                 self.ctx.read_snapshot,
+                16,
             ) else {
                 continue;
             };
-            let Some(rec) = recs.into_iter().last() else {
+            let hit_span = parse_file_line_header(&hit.content);
+            let compatible_recs: Vec<MemoryRecord> = recs
+                .into_iter()
+                .filter(|rec| {
+                    if emitted_ids.contains(&rec.id) {
+                        return false;
+                    }
+                    // P0-01: never mix non-code kinds, different memory kinds, or trust rings
+                    // during parent-window expansion (both ordinary and source-first modes).
+                    if !parts_reassembly_compatible(
+                        &hit.memory_kind,
+                        hit.trust_ring,
+                        &rec.memory_kind,
+                        rec.trust_ring,
+                    ) {
+                        return false;
+                    }
+                    if is_file_placeholder_stub(&rec.memory_kind, &rec.content) {
+                        return false;
+                    }
+                    // P1-01/P1-02: enforce strict path match, zero-gap range continuity,
+                    // and verbatim overlap content unconditionally for parent-window expansion.
+                    let nb_span = parse_file_line_header(&rec.content);
+                    if is_prev {
+                        pieces_strictly_contiguous_ref(
+                            Some(nb_idx),
+                            nb_span.as_ref(),
+                            &rec.content,
+                            Some(chunk_idx),
+                            hit_span.as_ref(),
+                            &hit.content,
+                        )
+                    } else {
+                        pieces_strictly_contiguous_ref(
+                            Some(chunk_idx),
+                            hit_span.as_ref(),
+                            &hit.content,
+                            Some(nb_idx),
+                            nb_span.as_ref(),
+                            &rec.content,
+                        )
+                    }
+                })
+                .collect();
+            // Fail closed on ambiguous duplicate active records matching the neighbor symbol.
+            if compatible_recs.len() != 1 {
                 continue;
-            };
+            }
+            let rec = compatible_recs.into_iter().next().unwrap();
             if !emitted_ids.insert(rec.id) {
                 continue;
             }
             let nb_lines: Vec<&str> = rec.content.lines().collect();
             let trimmed_lines: &[&str] = if is_prev {
-                // Trim matching trailing boundary overlap against leading center lines.
+                // Trim matching trailing boundary overlap against leading center lines verbatim
+                // (preserving exact indentation — Codex P1-02).
                 let max_ov = nb_lines.len().min(center_body.len());
                 let mut overlap = 0usize;
                 for k in (1..=max_ov).rev() {
                     if nb_lines[nb_lines.len() - k..]
                         .iter()
                         .zip(&center_body[..k])
-                        .all(|(a, b)| a.trim() == b.trim())
+                        .all(|(a, b)| a == b)
                     {
                         overlap = k;
                         break;
@@ -3309,7 +3802,8 @@ impl<'a> ProtocolExecutor<'a> {
                 }
                 &nb_lines[..nb_lines.len() - overlap]
             } else {
-                // Trim matching leading boundary overlap (after optional `file:` header) against trailing center lines.
+                // Trim matching leading boundary overlap (after optional `file:` header) against
+                // trailing center lines verbatim (preserving exact indentation — Codex P1-02).
                 let body_start =
                     usize::from(nb_lines.first().is_some_and(|l| l.starts_with("file:")));
                 let nb_body = &nb_lines[body_start..];
@@ -3319,7 +3813,7 @@ impl<'a> ProtocolExecutor<'a> {
                     if nb_body[..k]
                         .iter()
                         .zip(&center_body[center_body.len() - k..])
-                        .all(|(a, b)| a.trim() == b.trim())
+                        .all(|(a, b)| a == b)
                     {
                         overlap = k;
                         break;
@@ -3327,8 +3821,8 @@ impl<'a> ProtocolExecutor<'a> {
                 }
                 &nb_lines[body_start + overlap..]
             };
-            let body = trimmed_lines.join("\n").trim().to_string();
-            if !body.is_empty() {
+            let body = trimmed_lines.join("\n");
+            if !body.trim().is_empty() {
                 neighbors.push(NeighborSpan {
                     id: rec.id,
                     symbol_path: rec.symbol_path,
@@ -3338,6 +3832,308 @@ impl<'a> ProtocolExecutor<'a> {
             }
         }
         neighbors
+    }
+
+    /// Group contiguous sibling `#partN` chunks (via bounded seed-centered exact
+    /// `find_by_symbol_path_at` probes on the same snapshot) and adjacent in-pool `#chunkN`
+    /// chunks sharing `(repo_id, memory_kind == "code", identical trust_ring, base_symbol)`
+    /// into source-ordered selection & budgeting groups.
+    ///
+    /// Preserves every constituent chunk's TRUE `id`, `symbol_path`, `valid_from_ts`,
+    /// `valid_to_ts`, `trust_ring`, and original verbatim stored body (P0-01, P0-02, P1-01,
+    /// P1-02, P1-05).
+    fn reassemble_source_first_groups(
+        &self,
+        candidates: Vec<CitedHit>,
+        as_of_ts: Option<i64>,
+        prefix: Option<&str>,
+        max_groups: usize,
+        budget_chars: usize,
+    ) -> Result<Vec<SourceFirstGroup>> {
+        if candidates.is_empty() || max_groups == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Bounded collection limits in both Unicode characters and raw UTF-8 heap bytes (P1-04/P1-05).
+        let max_group_chars = budget_chars.clamp(4_096, MAX_SOURCE_FIRST_BUDGET_CHARS);
+        let max_group_bytes = max_group_chars.saturating_mul(4).min(1024 * 1024);
+
+        // Cache exact `find_by_symbol_path_at` lookups keyed by `(repo_id, exact_symbol_path)`.
+        let mut exact_path_cache: HashMap<(i64, String), Vec<MemoryRecord>> = HashMap::new();
+        let mut consumed_ids: HashSet<i64> = HashSet::new();
+        let mut out: Vec<SourceFirstGroup> = Vec::with_capacity(candidates.len().min(max_groups));
+
+        for (idx, seed) in candidates.iter().enumerate() {
+            if out.len() >= max_groups {
+                break;
+            }
+            if !consumed_ids.insert(seed.id) {
+                continue;
+            }
+
+            // P0-01: restrict automatic source reassembly strictly to `code` records.
+            if seed.memory_kind != "code" {
+                out.push(SourceFirstGroup::single(seed.clone()));
+                continue;
+            }
+
+            let (base_sym, split_opt) = parse_symbol_part(&seed.symbol_path);
+            let Some((marker, seed_part_idx)) = split_opt else {
+                out.push(SourceFirstGroup::single(seed.clone()));
+                continue;
+            };
+            let fetch_missing_from_store = marker == "#part";
+
+            // Lightweight index of in-pool candidate positions by part index (zero content cloning).
+            let mut in_pool_by_part: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (rel_j, other) in candidates[idx + 1..].iter().enumerate() {
+                if other.repo_id != seed.repo_id || consumed_ids.contains(&other.id) {
+                    continue;
+                }
+                if !parts_reassembly_compatible(
+                    &seed.memory_kind,
+                    seed.trust_ring,
+                    &other.memory_kind,
+                    other.trust_ring,
+                ) {
+                    continue;
+                }
+                let (ob, o_split) = parse_symbol_part(&other.symbol_path);
+                if ob == base_sym {
+                    if let Some((om, op_idx)) = o_split {
+                        if om == marker {
+                            in_pool_by_part
+                                .entry(op_idx)
+                                .or_default()
+                                .push(idx + 1 + rel_j);
+                        }
+                    }
+                }
+            }
+
+            // Grow symmetrically outward around `seed_part_idx` (`+1, -1, +2, -2, ...`) using
+            // strictly consecutive part indices and bounded exact-path probes (P1-01, P1-05).
+            let mut left_parts: Vec<CitedHit> = Vec::new();
+            let mut right_parts: Vec<CitedHit> = Vec::new();
+            let mut seen_group_ids: HashSet<i64> = HashSet::new();
+            seen_group_ids.insert(seed.id);
+
+            let mut left_part_idx = seed_part_idx;
+            let mut right_part_idx = seed_part_idx;
+            let mut left_span = parse_file_line_header(&seed.content);
+            let mut right_span = left_span.clone();
+            let mut can_go_left = seed_part_idx > 0;
+            let mut can_go_right = true;
+            let mut step_right = true;
+
+            let mut count = 1usize;
+            let mut total_chars = seed.content.chars().count();
+            let mut total_bytes = seed.content.len();
+            let mut best_score = seed.score;
+            let mut primary_id = seed.id;
+
+            while count < MAX_REASSEMBLED_SYMBOL_PARTS && (can_go_left || can_go_right) {
+                let dir_right = (step_right && can_go_right) || !can_go_left;
+                step_right = !step_right;
+
+                let target_idx = if dir_right {
+                    match right_part_idx.checked_add(1) {
+                        Some(v) => v,
+                        None => {
+                            can_go_right = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    match left_part_idx.checked_sub(1) {
+                        Some(v) => v,
+                        None => {
+                            can_go_left = false;
+                            continue;
+                        }
+                    }
+                };
+
+                let target_sym = format!("{base_sym}{marker}{target_idx}");
+                if let Some(pfx) = prefix {
+                    if !target_sym.starts_with(pfx) {
+                        if dir_right {
+                            can_go_right = false;
+                        } else {
+                            can_go_left = false;
+                        }
+                        continue;
+                    }
+                }
+
+                let (anchor_part_idx, anchor_span, anchor_content) = if dir_right {
+                    let a = right_parts.last().unwrap_or(seed);
+                    (right_part_idx, &right_span, a.content.as_str())
+                } else {
+                    let a = left_parts.last().unwrap_or(seed);
+                    (left_part_idx, &left_span, a.content.as_str())
+                };
+
+                let is_contiguous_with_anchor =
+                    |cand_span: &Option<(String, usize, usize)>, cand_content: &str| -> bool {
+                        if dir_right {
+                            pieces_strictly_contiguous_ref(
+                                Some(anchor_part_idx),
+                                anchor_span.as_ref(),
+                                anchor_content,
+                                Some(target_idx),
+                                cand_span.as_ref(),
+                                cand_content,
+                            )
+                        } else {
+                            pieces_strictly_contiguous_ref(
+                                Some(target_idx),
+                                cand_span.as_ref(),
+                                cand_content,
+                                Some(anchor_part_idx),
+                                anchor_span.as_ref(),
+                                anchor_content,
+                            )
+                        }
+                    };
+
+                // 1. Check in-pool candidates at `target_idx` first (zero DB query if unambiguous match).
+                type FileLineSpan = (String, usize, usize);
+                let mut pool_matches: Vec<(usize, Option<FileLineSpan>)> = Vec::new();
+                if let Some(pool_idxs) = in_pool_by_part.get(&target_idx) {
+                    for &cand_idx in pool_idxs {
+                        let cand = &candidates[cand_idx];
+                        if seen_group_ids.contains(&cand.id) || consumed_ids.contains(&cand.id) {
+                            continue;
+                        }
+                        let c_span = parse_file_line_header(&cand.content);
+                        if is_contiguous_with_anchor(&c_span, &cand.content) {
+                            pool_matches.push((cand_idx, c_span));
+                        }
+                    }
+                }
+
+                let mut chosen: Option<(CitedHit, Option<FileLineSpan>, bool)> = None;
+                if pool_matches.len() == 1 {
+                    let (cand_idx, c_span) = pool_matches.remove(0);
+                    chosen = Some((candidates[cand_idx].clone(), c_span, true));
+                } else if pool_matches.is_empty() && fetch_missing_from_store {
+                    // 2. Bounded exact-path probe centered on `seed_part_idx` (Codex P1-05):
+                    // uses exact BitmapEq + DB-side row cap (16) so `foo#part1` never scans
+                    // `foo#part10`/`foo#part100` or unbounded duplicate rows.
+                    const MAX_EXACT_SYMBOL_PROBE_ROWS: usize = 16;
+                    let cache_key = (seed.repo_id, target_sym.clone());
+                    if !exact_path_cache.contains_key(&cache_key) {
+                        let fetched = self.store.find_by_symbol_path_bounded_at(
+                            self.ctx.tenant_id,
+                            seed.repo_id,
+                            &target_sym,
+                            as_of_ts,
+                            self.ctx.read_snapshot,
+                            MAX_EXACT_SYMBOL_PROBE_ROWS,
+                        )?;
+                        exact_path_cache.insert(cache_key.clone(), fetched);
+                    }
+                    if let Some(fetched) = exact_path_cache.get(&cache_key) {
+                        // Scan borrowed records without cloning non-matching bodies.
+                        let mut store_matches: Vec<(&MemoryRecord, Option<FileLineSpan>)> =
+                            Vec::new();
+                        for rec in fetched {
+                            if seen_group_ids.contains(&rec.id) || consumed_ids.contains(&rec.id) {
+                                continue;
+                            }
+                            if !parts_reassembly_compatible(
+                                &seed.memory_kind,
+                                seed.trust_ring,
+                                &rec.memory_kind,
+                                rec.trust_ring,
+                            ) {
+                                continue;
+                            }
+                            if is_file_placeholder_stub(&rec.memory_kind, &rec.content) {
+                                continue;
+                            }
+                            let c_span = parse_file_line_header(&rec.content);
+                            if is_contiguous_with_anchor(&c_span, &rec.content) {
+                                store_matches.push((rec, c_span));
+                            }
+                        }
+                        if store_matches.len() == 1 {
+                            let (rec, c_span) = store_matches.remove(0);
+                            // Preserve exact stored identity, revision, trust ring, and verbatim body;
+                            // inherit group seed score so graph seed weighting stays balanced.
+                            chosen = Some((cited_from_record(rec, seed.score), c_span, false));
+                        }
+                    }
+                }
+
+                let Some((cand_hit, cand_span, from_pool)) = chosen else {
+                    if dir_right {
+                        can_go_right = false;
+                    } else {
+                        can_go_left = false;
+                    }
+                    continue;
+                };
+
+                let cand_chars = cand_hit.content.chars().count();
+                let cand_bytes = cand_hit.content.len();
+                if total_chars.saturating_add(cand_chars) > max_group_chars
+                    || total_bytes.saturating_add(cand_bytes) > max_group_bytes
+                {
+                    if dir_right {
+                        can_go_right = false;
+                    } else {
+                        can_go_left = false;
+                    }
+                    continue;
+                }
+
+                seen_group_ids.insert(cand_hit.id);
+                consumed_ids.insert(cand_hit.id);
+                if from_pool
+                    && (cand_hit.score.total_cmp(&best_score).is_gt()
+                        || (cand_hit.score.total_cmp(&best_score).is_eq()
+                            && cand_hit.id < primary_id))
+                {
+                    best_score = cand_hit.score;
+                    primary_id = cand_hit.id;
+                }
+                total_chars += cand_chars;
+                total_bytes += cand_bytes;
+                count += 1;
+
+                if dir_right {
+                    right_part_idx = target_idx;
+                    right_span = cand_span;
+                    right_parts.push(cand_hit);
+                } else {
+                    left_part_idx = target_idx;
+                    left_span = cand_span;
+                    left_parts.push(cand_hit);
+                    if left_part_idx == 0 {
+                        // Part index 0 is always a declaration start boundary (P1-01).
+                        can_go_left = false;
+                    }
+                }
+            }
+
+            left_parts.reverse();
+            let mut ordered_parts = Vec::with_capacity(count);
+            ordered_parts.extend(left_parts);
+            ordered_parts.push(seed.clone());
+            ordered_parts.extend(right_parts);
+
+            out.push(SourceFirstGroup {
+                base_symbol: base_sym.to_string(),
+                trust_ring: seed.trust_ring,
+                best_score,
+                primary_id,
+                parts: ordered_parts,
+            });
+        }
+
+        Ok(out)
     }
 
     fn exec_write(&self, w: &MemWriteOp) -> Result<ProtocolOutcome> {
@@ -3825,6 +4621,1021 @@ pub fn budget_query_hits(
         hits[0].content =
             format_match_centered_excerpt(&hits[0].content, query, symbols, hit0_budget);
     }
+}
+
+/// Returns `true` for 1-line structural `file:` placeholder stubs carrying no code body.
+fn is_file_placeholder_stub(memory_kind: &str, content: &str) -> bool {
+    memory_kind == "file" || (content.starts_with("file: ") && !content.contains('\n'))
+}
+
+/// Parse a `#part<N>` or `#chunk<N>` suffix from `symbol_path`, returning `(base_symbol, Some((marker, N)))`.
+pub fn parse_symbol_part(symbol_path: &str) -> (&str, Option<(&str, usize)>) {
+    if let Some((base, idx_str)) = symbol_path.rsplit_once("#part") {
+        if !base.is_empty() && !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                return (base, Some(("#part", idx)));
+            }
+        }
+    }
+    if let Some((base, idx_str)) = symbol_path.rsplit_once("#chunk") {
+        if !base.is_empty() && !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                return (base, Some(("#chunk", idx)));
+            }
+        }
+    }
+    (symbol_path, None)
+}
+
+/// Parse leading `file: <path> (lines <start>-<end>)` header from chunk content.
+pub fn parse_file_line_header(content: &str) -> Option<(String, usize, usize)> {
+    let first = content.lines().next()?.trim();
+    let rest = first.strip_prefix("file: ")?;
+    let (path, tail) = rest.rsplit_once(" (lines ")?;
+    let range_str = tail.strip_suffix(')')?;
+    let (s_str, e_str) = range_str.split_once('-')?;
+    let start: usize = s_str.trim().parse().ok()?;
+    let end: usize = e_str.trim().parse().ok()?;
+    if path.trim().is_empty() || start == 0 || end < start {
+        return None;
+    }
+    Some((path.trim().to_string(), start, end))
+}
+
+/// Selection & budgeting group for source-first retrieval packing (P0-02).
+/// Retains every constituent `CitedHit` with its true `id`, `symbol_path`,
+/// `valid_from_ts`, `trust_ring`, and original stored body in ascending source order.
+#[derive(Debug, Clone)]
+struct SourceFirstGroup {
+    base_symbol: String,
+    trust_ring: crate::store::MemoryTrustRing,
+    best_score: f64,
+    primary_id: i64,
+    parts: Vec<CitedHit>,
+}
+
+impl SourceFirstGroup {
+    fn single(hit: CitedHit) -> Self {
+        let base_symbol = parse_symbol_part(&hit.symbol_path).0.to_string();
+        Self {
+            base_symbol,
+            trust_ring: hit.trust_ring,
+            best_score: hit.score,
+            primary_id: hit.id,
+            parts: vec![hit],
+        }
+    }
+
+    /// Convert this group into its winning primary `CitedHit` with all other constituent
+    /// parts attached as source-attributed `NeighborSpan`s preserving each constituent's
+    /// TRUE `id`, `symbol_path`, `valid_from_ts`, and verbatim stored body (P0-02).
+    fn into_primary_hit(self) -> CitedHit {
+        let primary_pos = self
+            .parts
+            .iter()
+            .position(|p| p.id == self.primary_id)
+            .unwrap_or(0);
+        let mut primary = self.parts[primary_pos].clone();
+        primary.score = self.best_score;
+        for (idx, part) in self.parts.into_iter().enumerate() {
+            if idx == primary_pos {
+                continue;
+            }
+            primary.neighbors.push(NeighborSpan {
+                id: part.id,
+                symbol_path: part.symbol_path,
+                content: part.content,
+                valid_from_ts: part.valid_from_ts,
+            });
+        }
+        primary
+    }
+}
+
+fn apply_cmi_trust_ring_dominance_to_groups(groups: &mut Vec<SourceFirstGroup>) {
+    if groups.len() <= 1 {
+        return;
+    }
+    let untrusted_rank = crate::store::MemoryTrustRing::ExternalUntrusted.rank();
+    let mut max_rank_by_symbol: HashMap<String, i64> = HashMap::new();
+    for g in groups.iter() {
+        let r = g.trust_ring.rank();
+        let base = g.base_symbol.trim().to_ascii_lowercase();
+        if !base.is_empty() {
+            max_rank_by_symbol
+                .entry(base)
+                .and_modify(|cur| *cur = (*cur).max(r))
+                .or_insert(r);
+        }
+        for part in &g.parts {
+            let sym = part.symbol_path.trim().to_ascii_lowercase();
+            if !sym.is_empty() {
+                max_rank_by_symbol
+                    .entry(sym)
+                    .and_modify(|cur| *cur = (*cur).max(r))
+                    .or_insert(r);
+            }
+        }
+    }
+    let is_dominated = |g: &SourceFirstGroup| -> bool {
+        if g.trust_ring.rank() > untrusted_rank {
+            return false;
+        }
+        let base = g.base_symbol.trim().to_ascii_lowercase();
+        if !base.is_empty()
+            && max_rank_by_symbol
+                .get(&base)
+                .is_some_and(|&mr| mr > untrusted_rank)
+        {
+            return true;
+        }
+        g.parts.iter().any(|p| {
+            let sym = p.symbol_path.trim().to_ascii_lowercase();
+            !sym.is_empty()
+                && max_rank_by_symbol
+                    .get(&sym)
+                    .is_some_and(|&mr| mr > untrusted_rank)
+        })
+    };
+    if !groups.iter().any(is_dominated) {
+        return;
+    }
+    let mut primary = Vec::with_capacity(groups.len());
+    let mut demoted = Vec::new();
+    for g in groups.drain(..) {
+        if is_dominated(&g) {
+            demoted.push(g);
+        } else {
+            primary.push(g);
+        }
+    }
+    primary.extend(demoted);
+    *groups = primary;
+}
+
+/// P0-01: automatic source reassembly is restricted strictly to `code` records with
+/// identical trust rings and memory kinds.
+fn parts_reassembly_compatible(
+    seed_kind: &str,
+    seed_ring: crate::store::MemoryTrustRing,
+    other_kind: &str,
+    other_ring: crate::store::MemoryTrustRing,
+) -> bool {
+    seed_kind == "code" && other_kind == seed_kind && other_ring == seed_ring
+}
+
+/// One constituent chunk part participating in symbol-level reassembly.
+#[derive(Debug, Clone)]
+pub struct SymbolPartPiece {
+    pub id: i64,
+    pub part_idx: Option<usize>,
+    pub line_span: Option<(String, usize, usize)>,
+    pub content: String,
+}
+
+fn body_lines_without_file_header(content: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = content.lines().collect();
+    if lines.first().is_some_and(|l| l.starts_with("file: ")) {
+        lines.remove(0);
+    }
+    lines
+}
+
+/// Strictly verify whether `next` is the immediate valid continuation of `prev`
+/// within a single declaration/chunk sequence (P1-01 & P1-02):
+/// - Strictly consecutive part indices (`next_part == prev_part + 1`; a reset to 0 is a boundary).
+/// - When parsed `file: <path> (lines s-e)` headers are present, both pieces must carry headers
+///   with identical file paths (no fallback to numeric adjacency), zero-gap forward continuity
+///   (`sb <= ea + 1`, `sb >= sa`, `eb >= ea`, advancing span), and exact verbatim line match
+///   (including indentation) for any metadata-claimed overlap (`sb <= ea`).
+/// - When neither piece carries a parsed line-span header, allow strictly consecutive part indices.
+fn pieces_strictly_contiguous_ref(
+    prev_part_idx: Option<usize>,
+    prev_span: Option<&(String, usize, usize)>,
+    prev_content: &str,
+    next_part_idx: Option<usize>,
+    next_span: Option<&(String, usize, usize)>,
+    next_content: &str,
+) -> bool {
+    let (Some(pa), Some(pb)) = (prev_part_idx, next_part_idx) else {
+        return false;
+    };
+    if pa.checked_add(1) != Some(pb) {
+        return false;
+    }
+    match (prev_span, next_span) {
+        (Some((path_a, sa, ea)), Some((path_b, sb, eb))) => {
+            if path_a != path_b {
+                return false;
+            }
+            if *sb > ea.saturating_add(1) || *sb < *sa || *eb < *ea {
+                return false;
+            }
+            if *sb == *sa && *eb == *ea {
+                return false;
+            }
+            if *sb <= *ea {
+                let overlap = ea - sb + 1;
+                let prev_body = body_lines_without_file_header(prev_content);
+                let next_body = body_lines_without_file_header(next_content);
+                if overlap > prev_body.len()
+                    || overlap > next_body.len()
+                    || prev_body[prev_body.len() - overlap..] != next_body[..overlap]
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `nb` is a same-symbol constituent `#partN` / `#chunkN` span of `hit`
+/// (matching base symbol, suffix marker, and file path when parsed headers exist).
+pub fn is_same_symbol_constituent_neighbor(hit: &CitedHit, nb: &NeighborSpan) -> bool {
+    let (hit_base, hit_part) = parse_symbol_part(&hit.symbol_path);
+    let (nb_base, nb_part) = parse_symbol_part(&nb.symbol_path);
+    let (Some((hm, hi)), Some((nm, ni))) = (hit_part, nb_part) else {
+        return false;
+    };
+    if hit_base != nb_base || hm != nm || hi == ni {
+        return false;
+    }
+    match (
+        parse_file_line_header(&hit.content),
+        parse_file_line_header(&nb.content),
+    ) {
+        (Some((hp, _, _)), Some((np, _, _))) => hp == np,
+        _ => true,
+    }
+}
+
+/// Partition `hit.neighbors` into:
+/// - `before_parts`: same-symbol preceding `#partN`/`#chunkN` spans (sorted ascending by part idx)
+/// - `after_parts`: same-symbol following `#partN`/`#chunkN` spans (sorted ascending by part idx)
+/// - `other_neighbors`: graph neighbors & cross-symbol context spans (in existing order)
+fn partition_hit_neighbors_for_source_order(
+    hit: &CitedHit,
+) -> (Vec<&NeighborSpan>, Vec<&NeighborSpan>, Vec<&NeighborSpan>) {
+    let mut before: Vec<(usize, &NeighborSpan)> = Vec::new();
+    let mut after: Vec<(usize, &NeighborSpan)> = Vec::new();
+    let mut other: Vec<&NeighborSpan> = Vec::new();
+
+    let (hit_base, hit_part) = parse_symbol_part(&hit.symbol_path);
+    for nb in &hit.neighbors {
+        if let (Some((hm, hi)), (nb_base, Some((nm, ni)))) =
+            (hit_part, parse_symbol_part(&nb.symbol_path))
+        {
+            if hit_base == nb_base && hm == nm && hi != ni {
+                let path_ok = match (
+                    parse_file_line_header(&hit.content),
+                    parse_file_line_header(&nb.content),
+                ) {
+                    (Some((hp, _, _)), Some((np, _, _))) => hp == np,
+                    _ => true,
+                };
+                if path_ok {
+                    if ni < hi {
+                        before.push((ni, nb));
+                    } else {
+                        after.push((ni, nb));
+                    }
+                    continue;
+                }
+            }
+        }
+        other.push(nb);
+    }
+
+    before.sort_by_key(|(idx, nb)| (*idx, nb.id));
+    after.sort_by_key(|(idx, nb)| (*idx, nb.id));
+    (
+        before.into_iter().map(|(_, nb)| nb).collect(),
+        after.into_iter().map(|(_, nb)| nb).collect(),
+        other,
+    )
+}
+
+/// Merge an arbitrary set of constituent `#partN` / `#chunkN` pieces in line-range / part
+/// order, deduplicating ONLY verified exact overlapping lines (preserving indentation) and
+/// preserving all pieces verbatim whenever metadata and content disagree (P1-02).
+pub fn merge_ordered_symbol_parts(pieces: &[SymbolPartPiece]) -> String {
+    if pieces.is_empty() {
+        return String::new();
+    }
+    // Lightweight index sorting (P1-05): avoid cloning all pieces before ordering.
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    order.sort_by_key(|&i| {
+        let p = &pieces[i];
+        (
+            p.line_span
+                .as_ref()
+                .map(|(_, s, _)| *s)
+                .unwrap_or(usize::MAX),
+            p.part_idx.unwrap_or(usize::MAX),
+            p.id,
+        )
+    });
+    if order.len() == 1 {
+        return pieces[order[0]].content.clone();
+    }
+
+    let mut can_unify_header = pieces[order[0]].line_span.is_some();
+    let mut header_path: Option<String> = None;
+    let mut raw_first_file_hdr: Option<String> = None;
+    let mut min_start: Option<usize> = None;
+    let mut max_end: Option<usize> = None;
+    let mut merged_lines: Vec<&str> = Vec::new();
+    let mut had_disagreement = false;
+
+    for (pos, &piece_idx) in order.iter().enumerate() {
+        let piece = &pieces[piece_idx];
+        let mut lines: Vec<&str> = piece.content.lines().collect();
+        let file_hdr = if lines.first().is_some_and(|l| l.starts_with("file: ")) {
+            Some(lines.remove(0))
+        } else {
+            None
+        };
+        if pos == 0 {
+            if let Some(h) = file_hdr {
+                raw_first_file_hdr = Some(h.to_string());
+            }
+            if let Some((ref path, s, e)) = piece.line_span {
+                header_path = Some(path.clone());
+                min_start = Some(s);
+                max_end = Some(e);
+            }
+            merged_lines.extend(lines);
+            continue;
+        }
+
+        match (header_path.as_deref(), max_end, &piece.line_span) {
+            (Some(cur_path), Some(cur_end), Some((next_path, s, e))) => {
+                if cur_path != next_path || *s > cur_end.saturating_add(1) {
+                    // Path mismatch or line gap: preserve both pieces separately without loss.
+                    had_disagreement = true;
+                    can_unify_header = false;
+                    break;
+                }
+                let skip = if *s <= cur_end {
+                    let claimed = cur_end - *s + 1;
+                    // P1-02: verify alleged overlap matches preceding lines EXACTLY (including indentation).
+                    if claimed <= merged_lines.len()
+                        && claimed <= lines.len()
+                        && merged_lines[merged_lines.len() - claimed..] == lines[..claimed]
+                    {
+                        claimed
+                    } else {
+                        // Metadata and content disagree: NEVER drop non-matching lines;
+                        // preserve every piece separately!
+                        had_disagreement = true;
+                        can_unify_header = false;
+                        break;
+                    }
+                } else {
+                    0
+                };
+                max_end = Some(cur_end.max(*e));
+                if skip < lines.len() {
+                    merged_lines.extend(&lines[skip..]);
+                }
+            }
+            (None, None, None) => {
+                // Headerless pieces: deduplicate maximal exact (NOT trimmed!) suffix-prefix line overlap.
+                let max_ov = merged_lines.len().min(lines.len());
+                let mut overlap = 0usize;
+                for k in (1..=max_ov).rev() {
+                    if merged_lines[merged_lines.len() - k..] == lines[..k] {
+                        overlap = k;
+                        break;
+                    }
+                }
+                if overlap < lines.len() {
+                    merged_lines.extend(&lines[overlap..]);
+                }
+            }
+            _ => {
+                had_disagreement = true;
+                can_unify_header = false;
+                break;
+            }
+        }
+    }
+
+    if had_disagreement {
+        return order
+            .iter()
+            .map(|&i| pieces[i].content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let body = merged_lines.join("\n");
+    if can_unify_header {
+        if let (Some(path), Some(s), Some(e)) = (header_path, min_start, max_end) {
+            return format!("file: {path} (lines {s}-{e})\n{body}");
+        }
+    }
+    if let Some(hdr) = raw_first_file_hdr {
+        format!("{hdr}\n{body}")
+    } else {
+        body
+    }
+}
+
+fn hit_primary_xml_overhead_chars(hit: &CitedHit, alias: Option<u32>) -> usize {
+    let alias_prefix_chars = alias
+        .map(|a| format!("[{a}] ").chars().count())
+        .unwrap_or(0);
+    let hdr = format!(
+        "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" state=\"{}\" trust_ring=\"{}\" score=\"{:.4}\"]\n",
+        hit.id,
+        xml_escape_attr(&hit.memory_kind),
+        xml_escape_attr(&hit.symbol_path),
+        hit.repo_id,
+        hit.valid_from_ts,
+        xml_escape_attr(&hit.state),
+        hit.trust_ring.as_str(),
+        hit.score
+    );
+    let ftr = format!("\n[/mem:{}]\n", hit.id);
+    alias_prefix_chars + hdr.chars().count() + ftr.chars().count()
+}
+
+fn neighbor_xml_overhead_chars(
+    nb: &NeighborSpan,
+    parent_id: i64,
+    repo_id: i64,
+    alias: Option<u32>,
+) -> usize {
+    let alias_prefix_chars = alias
+        .map(|a| format!("[{a}] ").chars().count())
+        .unwrap_or(0);
+    let hdr = format!(
+        "[mem:{} kind=\"context\" symbol=\"{}\" repo=\"{}\" parent_of=\"{}\"]\n",
+        nb.id,
+        xml_escape_attr(&nb.symbol_path),
+        repo_id,
+        parent_id
+    );
+    let ftr = format!("\n[/mem:{}]\n", nb.id);
+    alias_prefix_chars + hdr.chars().count() + ftr.chars().count()
+}
+
+fn query_outer_wrapper_chars(mode: QueryMode, low_confidence: bool, count: usize) -> usize {
+    let open = if low_confidence {
+        format!(
+            "<mem_result op=\"query\" mode=\"{}\" count=\"{}\" low_confidence=\"true\" hint=\"refine query with exact symbols\">\n",
+            mode.as_str(),
+            count
+        )
+    } else {
+        format!(
+            "<mem_result op=\"query\" mode=\"{}\" count=\"{}\">\n",
+            mode.as_str(),
+            count
+        )
+    };
+    open.chars().count() + "</mem_result>".chars().count()
+}
+
+/// Exact per-character output width produced by `sanitize_evidence_body` at UTF-8 byte index `i`.
+/// Single-pass O(1) lookahead matching `sanitize_evidence_body` identically (P1-04 & P2-03).
+fn sanitized_char_cost_at(bytes: &[u8], i: usize) -> usize {
+    const RESERVED_TAGS: [&str; 8] = [
+        "mem_query",
+        "mem_load",
+        "mem_count",
+        "mem_write",
+        "mem_supersede",
+        "mem_retire",
+        "mem_result",
+        "mem_noop",
+    ];
+    match bytes[i] {
+        b'<' => {
+            let mut rest = &bytes[i + 1..];
+            if rest.starts_with(b"/") {
+                rest = &rest[1..];
+            }
+            if RESERVED_TAGS.iter().any(|tag| {
+                rest.len() >= tag.len() && rest[..tag.len()].eq_ignore_ascii_case(tag.as_bytes())
+            }) {
+                return 4; // "&lt;"
+            }
+        }
+        b'[' => {
+            let rest = &bytes[i + 1..];
+            if (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"mem:"))
+                || (rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"/mem:"))
+                || (rest.len() >= 15 && rest[..15].eq_ignore_ascii_case(b"turn_provenance"))
+            {
+                return 5; // "&#91;"
+            }
+        }
+        _ => {}
+    }
+    1
+}
+
+/// Compute `sanitize_evidence_body(text).chars().count()` in a single O(N) zero-allocation pass.
+fn sanitized_char_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut total = 0usize;
+    for (i, _) in text.char_indices() {
+        total += sanitized_char_cost_at(bytes, i);
+    }
+    total
+}
+
+/// Checked percentage calculation avoiding multiplication overflow for large budgets (P2-03).
+fn checked_budget_pct(avail: usize, pct: usize) -> usize {
+    avail
+        .checked_mul(pct)
+        .map(|v| v / 100)
+        .unwrap_or_else(|| (avail / 100).saturating_mul(pct))
+}
+
+/// Truncate `body` cleanly on a UTF-8 boundary in a single O(N) pass (preferring a newline
+/// boundary within the final quarter of the retained prefix) so
+/// `sanitize_evidence_body(&out).chars().count() <= max_chars` (P1-04 & P2-03).
+fn truncate_body_to_max_sanitized_chars(body: &str, max_chars: usize) -> String {
+    if max_chars == 0 || body.is_empty() {
+        return String::new();
+    }
+    let bytes = body.as_bytes();
+    let mut used = 0usize;
+    let mut end = body.len();
+    let mut exceeded = false;
+    for (i, _) in body.char_indices() {
+        let cost = sanitized_char_cost_at(bytes, i);
+        if used.saturating_add(cost) > max_chars {
+            end = i;
+            exceeded = true;
+            break;
+        }
+        used += cost;
+    }
+    if !exceeded {
+        return body.to_string();
+    }
+    // Prefer a clean line boundary within the last 25% of the slice to avoid mid-identifier cuts.
+    let min_nl_pos = (end / 4).saturating_mul(3);
+    if let Some(nl) = body[..end].rfind('\n') {
+        if nl >= min_nl_pos && nl > 0 {
+            end = nl;
+        }
+    }
+    let out = body[..end].trim_end();
+    debug_assert!(sanitized_char_len(out) <= max_chars);
+    out.to_string()
+}
+
+/// Source-first function-completeness packer (Sprint 1C, hardened for P0-02/P1-03/P1-04/P2-03).
+///
+/// Allocates `budget_chars` (Unicode scalar values, matching Python `len(str)`) in descending
+/// symbol-group rank order prioritizing complete primary source bodies over truncated stubs
+/// and graph noise:
+/// 1. Treats contiguous multi-part `#partN` / `#chunkN` hits as a single selection & budgeting
+///    symbol group while preserving every constituent's own `CitedHit` identity, revision
+///    timestamp, trust ring, and verbatim stored body.
+/// 2. Holds `graph_summary` and `neighbors` aside during primary source allocation so they
+///    never displace primary source characters.
+/// 3. Skips any candidate whose wrapper alone exceeds remaining budget (never overflowing).
+/// 4. Admits whole symbol groups intact first, tops up capped primary groups, fills meaningful
+///    residual space (`>= 256` chars), and attaches `graph_summary` / `neighbors` ONLY with
+///    spare budget remaining.
+///
+/// Strictly guarantees `ProtocolOutcome::Query { mode, hits, low_confidence }.to_xml().chars().count() <= budget_chars`
+/// whenever `budget_chars` fits the empty `<mem_result>` wrapper.
+pub fn pack_hits_source_first(
+    hits: &mut Vec<CitedHit>,
+    mode: QueryMode,
+    low_confidence: bool,
+    budget_chars: usize,
+    max_hits: usize,
+) {
+    pack_hits_source_first_with_aliases(hits, mode, low_confidence, budget_chars, max_hits, None);
+}
+
+/// Alias-aware variant of `pack_hits_source_first` accounting for `[N] ` ordinal alias prefixes
+/// when `--ordinal-aliases` is enabled in `MindfallRuntime` (P1-03).
+pub fn pack_hits_source_first_with_aliases(
+    hits: &mut Vec<CitedHit>,
+    mode: QueryMode,
+    low_confidence: bool,
+    budget_chars: usize,
+    max_hits: usize,
+    id_to_alias: Option<&HashMap<i64, u32>>,
+) {
+    if hits.is_empty() || max_hits == 0 {
+        hits.clear();
+        return;
+    }
+
+    let empty_outer = query_outer_wrapper_chars(mode, low_confidence, 0);
+    if budget_chars < empty_outer {
+        hits.clear();
+        return;
+    }
+    let single_outer = query_outer_wrapper_chars(mode, low_confidence, 1);
+    if budget_chars <= single_outer {
+        hits.clear();
+        return;
+    }
+
+    let n = hits.len();
+    let max_count = n.min(max_hits);
+    let reserve_outer = query_outer_wrapper_chars(mode, low_confidence, max_count);
+    let outer = if reserve_outer < budget_chars {
+        reserve_outer
+    } else {
+        single_outer
+    };
+    let avail = budget_chars.saturating_sub(outer);
+
+    // Separate primary source constituent `#partN`/`#chunkN` spans (budgeted TOGETHER with
+    // the primary hit in Passes 1-3) from graph summaries and graph/context neighbors (held
+    // aside for Pass 4 so graph noise never displaces primary source code).
+    let saved_graphs: Vec<Option<String>> =
+        hits.iter_mut().map(|h| h.graph_summary.take()).collect();
+    let mut constituent_parts: Vec<Vec<NeighborSpan>> = Vec::with_capacity(n);
+    let mut saved_context_neighbors: Vec<Vec<NeighborSpan>> = Vec::with_capacity(n);
+    for hit in hits.iter_mut() {
+        let all_nbs = std::mem::take(&mut hit.neighbors);
+        let mut parts = Vec::new();
+        let mut ctx_nbs = Vec::new();
+        for nb in all_nbs {
+            if is_same_symbol_constituent_neighbor(hit, &nb) {
+                parts.push(nb);
+            } else {
+                ctx_nbs.push(nb);
+            }
+        }
+        constituent_parts.push(parts);
+        saved_context_neighbors.push(ctx_nbs);
+    }
+
+    let overheads: Vec<usize> = hits
+        .iter()
+        .map(|h| hit_primary_xml_overhead_chars(h, id_to_alias.and_then(|m| m.get(&h.id).copied())))
+        .collect();
+    let full_lens: Vec<usize> = hits
+        .iter()
+        .map(|h| sanitized_char_len(&h.content))
+        .collect();
+    let part_costs: Vec<Vec<(usize, usize)>> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            constituent_parts[i]
+                .iter()
+                .map(|nb| {
+                    let w = neighbor_xml_overhead_chars(
+                        nb,
+                        h.id,
+                        h.repo_id,
+                        id_to_alias.and_then(|m| m.get(&nb.id).copied()),
+                    );
+                    let l = sanitized_char_len(&nb.content);
+                    (w, l)
+                })
+                .collect()
+        })
+        .collect();
+
+    // Order constituent parts outward from the primary hit's part index so partial admission
+    // under tight budgets always retains immediate neighbors around the winning part first.
+    let outward_part_order = |i: usize| -> Vec<usize> {
+        let hit_idx = parse_symbol_part(&hits[i].symbol_path)
+            .1
+            .map(|(_, k)| k)
+            .unwrap_or(0);
+        let mut idxs: Vec<(usize, usize, usize)> = constituent_parts[i]
+            .iter()
+            .enumerate()
+            .map(|(p_pos, nb)| {
+                let nb_idx = parse_symbol_part(&nb.symbol_path)
+                    .1
+                    .map(|(_, k)| k)
+                    .unwrap_or(usize::MAX);
+                (nb_idx.abs_diff(hit_idx), nb_idx, p_pos)
+            })
+            .collect();
+        idxs.sort_by_key(|&(dist, nb_idx, p_pos)| (dist, nb_idx, p_pos));
+        idxs.into_iter().map(|(_, _, p_pos)| p_pos).collect()
+    };
+
+    const MIN_PARTIAL_BODY_CHARS: usize = 256;
+    let mut rem = avail;
+    // `(orig_hit_idx, primary_body_alloc, Vec<(part_pos, part_body_alloc)>)`
+    type SelectedSourceEntry = (usize, usize, Vec<(usize, usize)>);
+    let mut selected: Vec<SelectedSourceEntry> = Vec::with_capacity(max_count);
+    let mut deferred: Vec<usize> = Vec::new();
+
+    // Pass 1: Whole-function (primary + all constituent parts) source-first admission in rank order.
+    for i in 0..n {
+        if selected.len() >= max_count {
+            break;
+        }
+        let wrap = overheads[i];
+        // P1-03: skip candidates whose primary wrapper alone exceeds remaining budget.
+        if wrap > rem {
+            continue;
+        }
+        let cap = if n == 1 {
+            avail
+        } else if i == 0 {
+            avail.min(2_400.max(checked_budget_pct(avail, 60)))
+        } else if i == 1 {
+            avail.min(2_000.max(checked_budget_pct(avail, 45)))
+        } else {
+            avail.min(1_800.max(checked_budget_pct(avail, 35)))
+        };
+
+        let parts_wrap: usize = part_costs[i]
+            .iter()
+            .map(|(w, _)| *w)
+            .fold(0usize, usize::saturating_add);
+        let parts_body: usize = part_costs[i]
+            .iter()
+            .map(|(_, l)| *l)
+            .fold(0usize, usize::saturating_add);
+        let unit_body = full_lens[i].saturating_add(parts_body);
+        let unit_total = wrap.saturating_add(parts_wrap).saturating_add(unit_body);
+
+        if unit_body <= cap && unit_total <= rem {
+            let admitted_parts: Vec<(usize, usize)> = part_costs[i]
+                .iter()
+                .enumerate()
+                .map(|(p_pos, (_, l))| (p_pos, *l))
+                .collect();
+            selected.push((i, full_lens[i], admitted_parts));
+            rem -= unit_total;
+            continue;
+        }
+
+        if constituent_parts[i].is_empty() {
+            let target = full_lens[i].min(cap);
+            if wrap.saturating_add(target) <= rem {
+                selected.push((i, target, Vec::new()));
+                rem -= wrap + target;
+            } else if selected.is_empty() {
+                let take = rem - wrap;
+                if take > 0 || full_lens[i] == 0 {
+                    selected.push((i, take, Vec::new()));
+                    rem = 0;
+                    break;
+                }
+            } else {
+                deferred.push(i);
+            }
+            continue;
+        }
+
+        // Multi-part symbol larger than `(cap, rem)`:
+        if selected.is_empty() {
+            // Admit primary hit (within cap/rem) plus immediate constituent parts outward.
+            let prim_usable = (rem - wrap).min(cap);
+            let prim_take = full_lens[i].min(prim_usable);
+            if prim_take > 0 || full_lens[i] == 0 {
+                rem -= wrap + prim_take;
+                let mut body_rem = cap.saturating_sub(prim_take);
+                let mut admitted_parts = Vec::new();
+                for p_pos in outward_part_order(i) {
+                    let (pw, pl) = part_costs[i][p_pos];
+                    if pw > rem || body_rem == 0 {
+                        continue;
+                    }
+                    let usable = (rem - pw).min(body_rem);
+                    if usable >= pl {
+                        admitted_parts.push((p_pos, pl));
+                        rem -= pw + pl;
+                        body_rem = body_rem.saturating_sub(pl);
+                    } else if usable >= MIN_PARTIAL_BODY_CHARS {
+                        admitted_parts.push((p_pos, usable));
+                        rem -= pw + usable;
+                        break;
+                    }
+                }
+                admitted_parts.sort_by_key(|(p_pos, _)| *p_pos);
+                selected.push((i, prim_take, admitted_parts));
+            }
+        } else {
+            deferred.push(i);
+        }
+    }
+
+    // Pass 2: Top up any capped primary hit and admit omitted constituent sibling parts if spare budget exists.
+    if rem > 0 {
+        for (orig_i, prim_alloc, admitted_parts) in &mut selected {
+            let need = full_lens[*orig_i].saturating_sub(*prim_alloc);
+            if need > 0 && rem > 0 {
+                let give = need.min(rem);
+                *prim_alloc += give;
+                rem -= give;
+            }
+            for (p_pos, p_alloc) in admitted_parts.iter_mut() {
+                let p_need = part_costs[*orig_i][*p_pos].1.saturating_sub(*p_alloc);
+                if p_need > 0 && rem > 0 {
+                    let give = p_need.min(rem);
+                    *p_alloc += give;
+                    rem -= give;
+                }
+            }
+            if admitted_parts.len() < constituent_parts[*orig_i].len() && rem > 0 {
+                let seen_p: HashSet<usize> = admitted_parts.iter().map(|(p, _)| *p).collect();
+                let mut added = false;
+                for p_pos in outward_part_order(*orig_i) {
+                    if seen_p.contains(&p_pos) {
+                        continue;
+                    }
+                    let (pw, pl) = part_costs[*orig_i][p_pos];
+                    if pw > rem {
+                        continue;
+                    }
+                    let usable = rem - pw;
+                    if usable >= pl {
+                        admitted_parts.push((p_pos, pl));
+                        rem -= pw + pl;
+                        added = true;
+                    } else if usable >= MIN_PARTIAL_BODY_CHARS {
+                        admitted_parts.push((p_pos, usable));
+                        rem -= pw + usable;
+                        added = true;
+                        break;
+                    }
+                }
+                if added {
+                    admitted_parts.sort_by_key(|(p_pos, _)| *p_pos);
+                }
+            }
+        }
+    }
+
+    // Pass 3: Use meaningful residual budget (>= 256 chars body) for highest-ranked deferred hits.
+    if rem > 0 && selected.len() < max_count {
+        for orig_i in deferred {
+            if selected.len() >= max_count {
+                break;
+            }
+            let wrap = overheads[orig_i];
+            if wrap > rem {
+                continue;
+            }
+            let usable = rem - wrap;
+            let full = full_lens[orig_i];
+            if usable >= full || usable >= MIN_PARTIAL_BODY_CHARS {
+                let take = full.min(usable);
+                rem -= wrap + take;
+                let mut admitted_parts = Vec::new();
+                for p_pos in outward_part_order(orig_i) {
+                    let (pw, pl) = part_costs[orig_i][p_pos];
+                    if pw <= rem && rem - pw >= pl {
+                        admitted_parts.push((p_pos, pl));
+                        rem -= pw + pl;
+                    }
+                }
+                admitted_parts.sort_by_key(|(p_pos, _)| *p_pos);
+                selected.push((orig_i, take, admitted_parts));
+            }
+        }
+    }
+
+    // Restore original rank order (descending score) before applying truncations and `--pack-order`.
+    selected.sort_by_key(|(orig_i, _, _)| *orig_i);
+
+    let mut final_hits: Vec<CitedHit> = Vec::with_capacity(selected.len());
+    let mut final_orig_indices: Vec<usize> = Vec::with_capacity(selected.len());
+    for (orig_i, prim_alloc, admitted_parts) in selected {
+        let mut hit = hits[orig_i].clone();
+        if prim_alloc < full_lens[orig_i] {
+            hit.content = truncate_body_to_max_sanitized_chars(&hit.content, prim_alloc);
+        }
+        for (p_pos, p_alloc) in admitted_parts {
+            let mut nb = constituent_parts[orig_i][p_pos].clone();
+            if p_alloc < part_costs[orig_i][p_pos].1 {
+                nb.content = truncate_body_to_max_sanitized_chars(&nb.content, p_alloc);
+            }
+            hit.neighbors.push(nb);
+        }
+        final_hits.push(hit);
+        final_orig_indices.push(orig_i);
+    }
+
+    let measure_xml_chars = |cur_hits: &[CitedHit]| -> usize {
+        let out = ProtocolOutcome::Query {
+            mode,
+            hits: cur_hits.to_vec(),
+            low_confidence,
+        };
+        match id_to_alias {
+            Some(map) => out.to_xml_with_aliases(map).chars().count(),
+            None => out.to_xml().chars().count(),
+        }
+    };
+
+    // Pass 4: Attach graph summaries and graph/context neighbors ONLY if exact spare Unicode chars remain.
+    let current_chars = measure_xml_chars(&final_hits);
+    let mut exact_rem = budget_chars.saturating_sub(current_chars);
+
+    if exact_rem > 0 {
+        for (pos, &orig_i) in final_orig_indices.iter().enumerate() {
+            if let Some(ref gs) = saved_graphs[orig_i] {
+                let gs_cost = "graph: ".len() + sanitized_char_len(gs) + 1;
+                if gs_cost <= exact_rem {
+                    final_hits[pos].graph_summary = Some(gs.clone());
+                    exact_rem -= gs_cost;
+                }
+            }
+        }
+    }
+
+    const MIN_NEIGHBOR_BODY_CHARS: usize = 160;
+    if exact_rem > 0 {
+        for (pos, &orig_i) in final_orig_indices.iter().enumerate() {
+            let parent_id = final_hits[pos].id;
+            let repo_id = final_hits[pos].repo_id;
+            for nb in &saved_context_neighbors[orig_i] {
+                let nb_wrap = neighbor_xml_overhead_chars(
+                    nb,
+                    parent_id,
+                    repo_id,
+                    id_to_alias.and_then(|m| m.get(&nb.id).copied()),
+                );
+                if exact_rem <= nb_wrap {
+                    continue;
+                }
+                let nb_full = sanitized_char_len(&nb.content);
+                if nb_wrap + nb_full <= exact_rem {
+                    final_hits[pos].neighbors.push(nb.clone());
+                    exact_rem -= nb_wrap + nb_full;
+                } else if exact_rem - nb_wrap >= MIN_NEIGHBOR_BODY_CHARS {
+                    let mut trimmed = nb.clone();
+                    trimmed.content =
+                        truncate_body_to_max_sanitized_chars(&nb.content, exact_rem - nb_wrap);
+                    let actual = sanitized_char_len(&trimmed.content);
+                    if actual >= MIN_NEIGHBOR_BODY_CHARS && nb_wrap + actual <= exact_rem {
+                        final_hits[pos].neighbors.push(trimmed);
+                        exact_rem -= nb_wrap + actual;
+                    }
+                }
+            }
+        }
+    }
+
+    // Final hard safety invariant (P1-03 & P1-04): ensure serialized XML never exceeds
+    // `budget_chars` Unicode characters, dropping any hit whose wrapper alone overflows.
+    while !final_hits.is_empty() {
+        let xml_chars = measure_xml_chars(&final_hits);
+        if xml_chars <= budget_chars {
+            break;
+        }
+        let overflow = xml_chars - budget_chars;
+        let hit_count = final_hits.len();
+        let mut pop_last = false;
+        if let Some(last) = final_hits.last_mut() {
+            // Shed non-constituent context/graph neighbors first before touching primary source.
+            if let Some(ctx_pos) = last
+                .neighbors
+                .iter()
+                .rposition(|nb| !is_same_symbol_constituent_neighbor(last, nb))
+            {
+                last.neighbors.remove(ctx_pos);
+                continue;
+            }
+            if last.graph_summary.is_some() {
+                last.graph_summary = None;
+                continue;
+            }
+            if !last.neighbors.is_empty() {
+                last.neighbors.pop();
+                continue;
+            }
+            let cur_body = sanitized_char_len(&last.content);
+            if hit_count > 1 && cur_body <= overflow.saturating_add(64) {
+                pop_last = true;
+            } else if cur_body < overflow {
+                // Even emptying the body cannot fit this hit's wrapper -> pop it cleanly.
+                pop_last = true;
+            } else {
+                let target = cur_body - overflow;
+                let truncated = truncate_body_to_max_sanitized_chars(&last.content, target);
+                if truncated == last.content {
+                    pop_last = true;
+                } else {
+                    last.content = truncated;
+                }
+            }
+        }
+        if pop_last {
+            final_hits.pop();
+        }
+    }
+
+    *hits = final_hits;
 }
 
 fn is_excerpt_stopword(tok: &str) -> bool {

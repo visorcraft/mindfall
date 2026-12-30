@@ -3633,6 +3633,12 @@ pub struct RuntimeConfig {
     /// into live hybrid/`as_of` retrieval alongside dense + sparse. Defaults to `false`
     /// until calibrated/benchmarked on `mindfall_bench_retrieval` / `p1_ladder`.
     pub use_bm25: bool,
+    /// Optional per-retriever RRF weights and lexical-query BM25 gate (Sprint 1C).
+    pub hybrid_search: crate::protocol::HybridSearchOptions,
+    /// Opt-in source-first function-completeness packing (Sprint 1C).
+    pub source_first_pack: bool,
+    /// Optional total `<mem_result>` character budget used when `source_first_pack` is `true`.
+    pub source_first_budget_chars: Option<usize>,
     /// When `true`, execute `<mem_supersede>` through conflict-checked
     /// `commit_guarded_supersede` instead of unconditional `supersede_memory` (P2.8).
     pub guarded_supersede: bool,
@@ -3715,6 +3721,9 @@ impl Default for RuntimeConfig {
             expand_parent_window: false,
             expand_graph_neighbors: false,
             use_bm25: false,
+            hybrid_search: crate::protocol::HybridSearchOptions::default(),
+            source_first_pack: false,
+            source_first_budget_chars: None,
             guarded_supersede: false,
             evidence_format: crate::protocol::EvidenceFormat::Full,
             pack_order: crate::protocol::HitPackOrder::Forward,
@@ -4484,6 +4493,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     .and_then(|r| r.vectors.into_iter().next())
                 });
                 let sparse = encode_query_sparse_terms(retrieval_query, 2.5);
+                let weights = self.config.hybrid_search.resolve_weights(
+                    self.config.use_bm25,
+                    retrieval_query,
+                    &[],
+                )?;
                 let req = MindfallSearch {
                     tenant_id: self.config.tenant_id,
                     repo_id: repo_filter,
@@ -4493,8 +4507,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     content_contains: None,
                     dense_query: dense.clone(),
                     sparse_query: Some(sparse),
-                    bm25_query: (self.config.use_bm25 && !retrieval_query.trim().is_empty())
-                        .then(|| retrieval_query.to_string()),
+                    bm25_query: (self.config.use_bm25
+                        && weights.bm25 > 0.0
+                        && !retrieval_query.trim().is_empty())
+                    .then(|| retrieval_query.to_string()),
                     minhash_members: None,
                     rerank_exact_vector: dense.is_some(),
                     rerank_metric: VectorMetric::Cosine,
@@ -4503,7 +4519,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     limit: 15,
                     candidate_k: self.config.candidate_k.max(32),
                 };
-                let hits = self.store.search_with_records_at(&req, Some(snapshot))?;
+                let hits =
+                    self.store
+                        .search_with_records_weighted_at(&req, weights, Some(snapshot))?;
                 let mut rank_map = std::collections::HashMap::new();
                 let mut rank_idx = 0usize;
                 for (rec, _, _) in hits {
@@ -5031,6 +5049,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 let repo_id = self.config.default_repo_id;
                 let candidate_k = self.config.candidate_k.max(32);
                 let use_bm25 = self.config.use_bm25;
+                let hybrid_search = self.config.hybrid_search;
                 let prompt_bg = prompt.to_string();
                 if thread::Builder::new()
                     .name("mindfall-prefetch".into())
@@ -5053,6 +5072,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             return;
                         }
                         let sparse = encode_query_sparse_terms(&prompt_bg, 2.5);
+                        let Ok(weights) = hybrid_search.resolve_weights(use_bm25, &prompt_bg, &[])
+                        else {
+                            return;
+                        };
                         let req = MindfallSearch {
                             tenant_id,
                             repo_id: Some(repo_id),
@@ -5062,8 +5085,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             content_contains: None,
                             dense_query: dense.clone(),
                             sparse_query: Some(sparse),
-                            bm25_query: (use_bm25 && !prompt_bg.trim().is_empty())
-                                .then(|| prompt_bg.clone()),
+                            bm25_query: (use_bm25
+                                && weights.bm25 > 0.0
+                                && !prompt_bg.trim().is_empty())
+                            .then(|| prompt_bg.clone()),
                             minhash_members: None,
                             rerank_exact_vector: dense.is_some(),
                             rerank_metric: VectorMetric::Cosine,
@@ -5072,7 +5097,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             limit: 15,
                             candidate_k,
                         };
-                        let Ok(hits) = store_bg.search(&req) else {
+                        let Ok(hits) = store_bg.search_weighted(&req, weights) else {
                             return;
                         };
                         if cancel_bg.load(Ordering::Acquire) {
@@ -5393,6 +5418,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             expand_parent_window: self.config.expand_parent_window,
                             expand_graph_neighbors: self.config.expand_graph_neighbors,
                             use_bm25: self.config.use_bm25,
+                            hybrid_search: self.config.hybrid_search,
+                            source_first_pack: self.config.source_first_pack,
+                            source_first_budget_chars: self.config.source_first_budget_chars,
                             guarded_supersede: self.config.guarded_supersede,
                             evidence_format: self.config.evidence_format,
                             dedup_on_write: self.config.dedup_on_write,
@@ -5708,6 +5736,55 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                                         }
                                                     }
                                                     if !presented_hits.is_empty() {
+                                                        // Codex P1-03: enforce source-first Unicode-character
+                                                        // ceiling (including ordinal aliases) on compact SCIP
+                                                        // XML BEFORE registering evidence or touching stats.
+                                                        if self.config.source_first_pack {
+                                                            let sf_budget = self
+                                                                .config
+                                                                .source_first_budget_chars
+                                                                .unwrap_or(
+                                                                    crate::protocol::DEFAULT_SOURCE_FIRST_BUDGET_CHARS,
+                                                                );
+                                                            while !presented_hits.is_empty() {
+                                                                let rendered_ids: HashSet<i64> =
+                                                                    presented_hits
+                                                                        .iter()
+                                                                        .map(|h| h.id)
+                                                                        .collect();
+                                                                let aliases = if self
+                                                                    .config
+                                                                    .enable_ordinal_aliases
+                                                                {
+                                                                    let mut probe_map =
+                                                                        evidence_map.clone();
+                                                                    probe_map.register_hits(
+                                                                        &presented_hits,
+                                                                    );
+                                                                    Some(
+                                                                        probe_map
+                                                                            .id_to_alias()
+                                                                            .clone(),
+                                                                    )
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                let candidate_xml =
+                                                                    render_scip_mem_result_xml(
+                                                                        &bundle.blocks,
+                                                                        &rendered_ids,
+                                                                        aliases.as_ref(),
+                                                                    );
+                                                                if candidate_xml.chars().count()
+                                                                    <= sf_budget
+                                                                {
+                                                                    break;
+                                                                }
+                                                                presented_hits.pop();
+                                                            }
+                                                        }
+                                                    }
+                                                    if !presented_hits.is_empty() {
                                                         *hits = presented_hits;
                                                         evidence_map.register_hits(hits);
                                                         let rendered_ids: HashSet<i64> =
@@ -5795,14 +5872,59 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                             hits.clear();
                                         }
                                     }
+                                    if self.config.source_first_pack && !hits.is_empty() {
+                                        let sf_budget =
+                                            self.config.source_first_budget_chars.unwrap_or(
+                                                crate::protocol::DEFAULT_SOURCE_FIRST_BUDGET_CHARS,
+                                            );
+                                        let max_hits =
+                                            q.limit.unwrap_or(self.config.default_query_limit);
+                                        if self.config.enable_ordinal_aliases {
+                                            // P1-03: include ordinal alias `[N] ` overhead BEFORE
+                                            // registering hits so dropped hits never pollute aliases.
+                                            let mut probe_map = evidence_map.clone();
+                                            probe_map.register_hits(hits);
+                                            crate::protocol::pack_hits_source_first_with_aliases(
+                                                hits,
+                                                q.mode,
+                                                *low_confidence,
+                                                sf_budget,
+                                                max_hits,
+                                                Some(probe_map.id_to_alias()),
+                                            );
+                                        } else {
+                                            crate::protocol::pack_hits_source_first(
+                                                hits,
+                                                q.mode,
+                                                *low_confidence,
+                                                sf_budget,
+                                                max_hits,
+                                            );
+                                        }
+                                    }
                                     evidence_map.register_hits(hits);
                                 }
                                 // A2: Record access updates in a single batch transaction
                                 // only for primary hits actually presented after budgeting,
                                 // compact SCIP selection, or empty fallback (zero re-embedding).
                                 if !hits.is_empty() {
-                                    let presented_ids: Vec<i64> =
-                                        hits.iter().map(|h| h.id).collect();
+                                    let mut presented_ids: Vec<i64> =
+                                        Vec::with_capacity(hits.len());
+                                    let mut seen_pres: HashSet<i64> =
+                                        HashSet::with_capacity(hits.len());
+                                    for h in hits.iter() {
+                                        if seen_pres.insert(h.id) {
+                                            presented_ids.push(h.id);
+                                        }
+                                        for nb in &h.neighbors {
+                                            if crate::protocol::is_same_symbol_constituent_neighbor(
+                                                h, nb,
+                                            ) && seen_pres.insert(nb.id)
+                                            {
+                                                presented_ids.push(nb.id);
+                                            }
+                                        }
+                                    }
                                     if let Err(e) =
                                         self.store.touch_memory_stats_batch(&presented_ids, op_ts)
                                     {
@@ -8145,6 +8267,9 @@ pub fn pack_ordered_hybrid_prefix(
         .and_then(|r| r.vectors.into_iter().next())
     });
     let sparse = encode_query_sparse_terms(retrieval_query, 2.5);
+    let weights = config
+        .hybrid_search
+        .resolve_weights(config.use_bm25, retrieval_query, &[])?;
     let req = MindfallSearch {
         tenant_id: config.tenant_id,
         repo_id: repo_filter,
@@ -8154,7 +8279,7 @@ pub fn pack_ordered_hybrid_prefix(
         content_contains: None,
         dense_query: dense.clone(),
         sparse_query: Some(sparse),
-        bm25_query: (config.use_bm25 && !retrieval_query.trim().is_empty())
+        bm25_query: (config.use_bm25 && weights.bm25 > 0.0 && !retrieval_query.trim().is_empty())
             .then(|| retrieval_query.to_string()),
         minhash_members: None,
         rerank_exact_vector: dense.is_some(),
@@ -8164,7 +8289,7 @@ pub fn pack_ordered_hybrid_prefix(
         limit: 15,
         candidate_k: config.candidate_k.max(32),
     };
-    let hits = store.search_with_records_at(&req, Some(snapshot))?;
+    let hits = store.search_with_records_weighted_at(&req, weights, Some(snapshot))?;
     let mut seen: HashSet<i64> = HashSet::new();
     let mut authorized: Vec<HybridPrefixHit> = Vec::new();
     for (rec, _row_id, score) in hits {

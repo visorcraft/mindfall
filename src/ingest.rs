@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -73,6 +73,7 @@ const DEFAULT_CHUNK_CHARS: usize = 1200;
 const DEFAULT_OVERLAP_CHARS: usize = 160;
 const EMBED_BATCH_SIZE: usize = 16;
 pub const COMMIT_BATCH_SIZE: usize = 64;
+pub const STRUCTURAL_COMMIT_BATCH_SIZE: usize = 256;
 
 /// Progress snapshot emitted after each bounded embed+commit batch during `sync_repo_with_progress`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1032,7 +1033,17 @@ pub fn chunk_source_declaration_aware(
     }
 
     let mut out = Vec::new();
+    let mut decl_occurrences: HashMap<String, usize> = HashMap::new();
     for (st, end, decl_name) in sections {
+        let disambiguated_decl = decl_name.as_ref().map(|n| {
+            let count = decl_occurrences.entry(n.clone()).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                n.clone()
+            } else {
+                format!("{n}@{count}")
+            }
+        });
         let mut cursor = st;
         let mut part = 0usize;
         while cursor < end {
@@ -1041,7 +1052,7 @@ pub fn chunk_source_declaration_aware(
             let header = format!("file: {rel_path} (lines {}-{})", cursor + 1, win_end);
             let content = format!("{header}\n{body}");
             let sha = content_sha256_hex(&content);
-            let symbol_path = match (&decl_name, end - st > cap) {
+            let symbol_path = match (&disambiguated_decl, end - st > cap) {
                 (Some(n), false) => format!("{rel_path}::{n}"),
                 (Some(n), true) => format!("{rel_path}::{n}#part{part}"),
                 (None, _) => format!("{rel_path}#chunk{part}"),
@@ -1108,7 +1119,7 @@ pub fn sync_repo_structural_with_edges(
         None,
     )?;
 
-    let mut active_by_sym: BTreeMap<String, MemoryRecord> = BTreeMap::new();
+    let mut active_by_sym: BTreeMap<String, Vec<MemoryRecord>> = BTreeMap::new();
     let mut active_by_body_sha: HashMap<String, Vec<MemoryRecord>> = HashMap::new();
     for row in &existing_rows {
         if let Some(rec) = MemoryRecord::from_row(row) {
@@ -1124,9 +1135,18 @@ pub fn sync_repo_structural_with_edges(
                         .or_default()
                         .push(rec.clone());
                 }
-                active_by_sym.insert(rec.symbol_path.clone(), rec);
+                active_by_sym
+                    .entry(rec.symbol_path.clone())
+                    .or_default()
+                    .push(rec);
             }
         }
+    }
+    for recs in active_by_sym.values_mut() {
+        recs.sort_unstable_by_key(|r| r.id);
+    }
+    for recs in active_by_body_sha.values_mut() {
+        recs.sort_unstable_by_key(|r| r.id);
     }
 
     let mut files_scanned = 0usize;
@@ -1170,9 +1190,11 @@ pub fn sync_repo_structural_with_edges(
         }
     }
 
-    let mut desired_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (_, ch) in &desired_chunks {
+    let mut desired_syms: HashSet<String> = HashSet::with_capacity(desired_chunks.len());
+    let mut desired_file_paths: HashSet<String> = HashSet::new();
+    for (rel_str, ch) in &desired_chunks {
         desired_syms.insert(ch.symbol_path.clone());
+        desired_file_paths.insert(rel_str.clone());
     }
 
     let mut chunks_unchanged = 0usize;
@@ -1200,79 +1222,130 @@ pub fn sync_repo_structural_with_edges(
     let control = ExecutionControl::new(None);
     let mut embed_texts_batch: Vec<(String, StructuralChunk, Option<MemoryRecord>, bool)> =
         Vec::new();
+    let mut consumed_active_ids: HashSet<i64> = HashSet::new();
 
     // Ensure one active file-level node per scanned file for structural edges.
+    let mut missing_file_nodes: Vec<(String, String)> = Vec::new();
+    let mut queued_file_paths: HashSet<String> = HashSet::new();
     for rel in &rel_paths {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if !desired_chunks.iter().any(|(r, _)| r == &rel_str) {
+        if !desired_file_paths.contains(&rel_str) {
             continue;
         }
-        if let Some(existing_file) = active_by_sym.get(&rel_str) {
-            file_node_ids.insert(rel_str.clone(), existing_file.id);
-        } else {
-            let fid = store.next_memory_id();
+        if let Some(existing_file) = active_by_sym.get(&rel_str).and_then(|recs| {
+            recs.iter()
+                .find(|r| r.memory_kind == "file" && !consumed_active_ids.contains(&r.id))
+        }) {
+            consumed_active_ids.insert(existing_file.id);
+            file_node_ids.insert(rel_str, existing_file.id);
+        } else if queued_file_paths.insert(rel_str.clone()) {
             let content = format!("file: {rel_str}");
-            let emb = embedder
+            missing_file_nodes.push((rel_str, content));
+        }
+    }
+
+    for commit_slice in missing_file_nodes.chunks(STRUCTURAL_COMMIT_BATCH_SIZE) {
+        let mut batch_inputs: Vec<MemoryInput> = Vec::with_capacity(commit_slice.len());
+        let mut batch_file_ids: Vec<(String, i64)> = Vec::with_capacity(commit_slice.len());
+        for embed_slice in commit_slice.chunks(EMBED_BATCH_SIZE) {
+            let texts: Vec<&str> = embed_slice.iter().map(|(_, c)| c.as_str()).collect();
+            let vecs = embedder
                 .embed(EmbeddingRequest {
-                    texts: &[content.as_str()],
+                    texts: &texts,
                     control: &control,
                     trace_id: "mindfall-structural-file",
                 })?
-                .vectors
-                .into_iter()
-                .next();
-            embeddings_computed += usize::from(emb.is_some());
-            store.insert_memory(&MemoryInput {
-                id: fid,
-                tenant_id,
-                repo_id,
-                state: "active".into(),
-                memory_kind: "file".into(),
-                origin_lineage_id: fid,
-                symbol_path: rel_str.clone(),
-                content: content.clone(),
-                dense_vec: emb,
-                sparse_terms: encode_sparse_terms(&content),
-                valid_from_ts: now_ns,
-                valid_to_ts: VALID_OPEN_END,
-                ingested_at: now_ns,
-                superseded_by: None,
-                trust_ring: Default::default(),
-            })?;
+                .vectors;
+            if vecs.len() != embed_slice.len() {
+                return Err(MindfallError::Runtime(format!(
+                    "embedding provider returned {} vectors for {} file nodes",
+                    vecs.len(),
+                    embed_slice.len()
+                )));
+            }
+            embeddings_computed += vecs.len();
+            for ((rel_str, content), dense) in embed_slice.iter().zip(vecs) {
+                let fid = store.try_next_memory_id()?;
+                batch_inputs.push(MemoryInput {
+                    id: fid,
+                    tenant_id,
+                    repo_id,
+                    state: "active".into(),
+                    memory_kind: "file".into(),
+                    origin_lineage_id: fid,
+                    symbol_path: rel_str.clone(),
+                    content: content.clone(),
+                    dense_vec: Some(dense),
+                    sparse_terms: encode_sparse_terms(content),
+                    valid_from_ts: now_ns,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: now_ns,
+                    superseded_by: None,
+                    trust_ring: Default::default(),
+                });
+                batch_file_ids.push((rel_str.clone(), fid));
+            }
+        }
+        store.insert_memory_batch(&batch_inputs)?;
+        for (rel_str, fid) in batch_file_ids {
             file_node_ids.insert(rel_str, fid);
         }
     }
 
-    let mut consumed_rename_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut chunk_owner_rels: Vec<(String, String)> = Vec::with_capacity(desired_chunks.len());
+    let mut unresolved_after_exact: Vec<(String, StructuralChunk)> = Vec::new();
+
+    // Pass 1: exact same-symbol + content-hash unchanged matches first so duplicate legacy rows
+    // never cause an unchanged chunk to supersede another row when an identical row already exists.
     for (rel_str, ch) in desired_chunks {
         chunk_owner_rels.push((rel_str.clone(), ch.symbol_path.clone()));
+        if let Some(existing) = active_by_sym.get(&ch.symbol_path).and_then(|recs| {
+            recs.iter().find(|r| {
+                r.memory_kind == "code"
+                    && !consumed_active_ids.contains(&r.id)
+                    && content_sha256_hex(&r.content) == ch.content_sha256
+            })
+        }) {
+            consumed_active_ids.insert(existing.id);
+            chunks_unchanged += 1;
+            sym_to_id.insert(ch.symbol_path.clone(), existing.id);
+            continue;
+        }
+        unresolved_after_exact.push((rel_str, ch));
+    }
+
+    // Pass 2a: same-symbol modifications consume at most one unconsumed active record per chunk
+    // so no `memory_id` can ever be superseded twice (even on legacy DBs with duplicate symbols).
+    let mut unresolved_after_same_sym: Vec<(String, StructuralChunk)> = Vec::new();
+    for (rel_str, ch) in unresolved_after_exact {
+        if let Some(existing) = active_by_sym.get(&ch.symbol_path).and_then(|recs| {
+            recs.iter()
+                .find(|r| r.memory_kind == "code" && !consumed_active_ids.contains(&r.id))
+        }) {
+            consumed_active_ids.insert(existing.id);
+            embed_texts_batch.push((rel_str, ch, Some(existing.clone()), false));
+            continue;
+        }
+        unresolved_after_same_sym.push((rel_str, ch));
+    }
+
+    // Pass 2b: rename continuity via unique 1:1 matching body SHA-256 on an unconsumed code
+    // record (disabled during incomplete scans to avoid misclassifying unreadable files as renames).
+    for (rel_str, ch) in unresolved_after_same_sym {
         let body = ch
             .content
             .split_once('\n')
             .map(|(_, b)| b)
             .unwrap_or(&ch.content);
         let body_sha = content_sha256_hex(body);
-
-        if let Some(existing) = active_by_sym.get(&ch.symbol_path) {
-            if content_sha256_hex(&existing.content) == ch.content_sha256 {
-                chunks_unchanged += 1;
-                sym_to_id.insert(ch.symbol_path.clone(), existing.id);
-                continue;
-            }
-            embed_texts_batch.push((rel_str, ch, Some(existing.clone()), false));
-            continue;
-        }
-        // Check rename continuity via unique 1:1 matching body SHA-256 on a disappeared code symbol
-        // (disabled during incomplete scans to avoid misclassifying unreadable files as renames).
         if !incomplete_scan {
             if let Some(cands) = active_by_body_sha.get(&body_sha) {
-                let mut disappeared = cands.iter().filter(|c| {
-                    !desired_syms.contains(&c.symbol_path) && !consumed_rename_ids.contains(&c.id)
-                });
-                if let Some(first) = disappeared.next() {
-                    if disappeared.next().is_none() {
-                        consumed_rename_ids.insert(first.id);
+                let mut unconsumed = cands
+                    .iter()
+                    .filter(|c| !consumed_active_ids.contains(&c.id));
+                if let Some(first) = unconsumed.next() {
+                    if unconsumed.next().is_none() {
+                        consumed_active_ids.insert(first.id);
                         embed_texts_batch.push((rel_str, ch, Some(first.clone()), true));
                         continue;
                     }
@@ -1282,7 +1355,10 @@ pub fn sync_repo_structural_with_edges(
         embed_texts_batch.push((rel_str, ch, None, false));
     }
 
-    // Batch embed strictly changed/new/renamed chunks (zero re-embedding for unchanged!).
+    // Batch embed strictly changed/new/renamed chunks (zero re-embedding for unchanged!),
+    // preserving atomic supersession for modified/renamed chunks and committing new chunks
+    // in bounded `STRUCTURAL_COMMIT_BATCH_SIZE` batches via `insert_memory_batch`.
+    let mut pending_new_inserts: Vec<MemoryInput> = Vec::new();
     for batch in embed_texts_batch.chunks(EMBED_BATCH_SIZE) {
         let texts: Vec<&str> = batch
             .iter()
@@ -1304,7 +1380,7 @@ pub fn sync_repo_structural_with_edges(
         }
         embeddings_computed += vecs.len();
         for ((_rel_str, ch, prev_opt, is_rename), dense) in batch.iter().zip(vecs) {
-            let new_id = store.next_memory_id();
+            let new_id = store.try_next_memory_id()?;
             let lineage = prev_opt
                 .as_ref()
                 .map(|p| p.origin_lineage_id)
@@ -1336,11 +1412,20 @@ pub fn sync_repo_structural_with_edges(
                     chunks_superseded += 1;
                 }
             } else {
-                store.insert_memory(&input)?;
-                chunks_inserted += 1;
+                pending_new_inserts.push(input);
+                if pending_new_inserts.len() >= STRUCTURAL_COMMIT_BATCH_SIZE {
+                    store.insert_memory_batch(&pending_new_inserts)?;
+                    chunks_inserted += pending_new_inserts.len();
+                    pending_new_inserts.clear();
+                }
             }
             sym_to_id.insert(ch.symbol_path.clone(), new_id);
         }
+    }
+    if !pending_new_inserts.is_empty() {
+        store.insert_memory_batch(&pending_new_inserts)?;
+        chunks_inserted += pending_new_inserts.len();
+        pending_new_inserts.clear();
     }
 
     // Build complete desired structural topology from ALL resolved chunks (unchanged + new + renamed)
@@ -1349,6 +1434,35 @@ pub fn sync_repo_structural_with_edges(
         if let (Some(&fid), Some(&cid)) = (file_node_ids.get(rel_str), sym_to_id.get(sym_path)) {
             push_edge(fid, cid, "defines");
             push_edge(cid, fid, "parent_of");
+        }
+    }
+
+    // Precompute stem -> [(rel_path, file_node_id)] in strictly O(F) by iterating the
+    // already-sorted `rel_paths` sequence (avoiding per-bucket `.sort()` calls), preserving
+    // duplicate-stem matching, deterministic edge ordering, and self-edge exclusion.
+    debug_assert!(
+        rel_paths.windows(2).all(|w| w[0] <= w[1]),
+        "list_repo_files must return rel_paths in sorted deterministic order"
+    );
+    let mut file_ids_by_stem: HashMap<String, Vec<(&str, i64)>> = HashMap::new();
+    let mut seen_stem_paths: HashSet<&str> = HashSet::with_capacity(file_node_ids.len());
+    for rel in &rel_paths {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let Some((dst_rel, &dst_id)) = file_node_ids.get_key_value(rel_str.as_str()) else {
+            continue;
+        };
+        if !seen_stem_paths.insert(dst_rel.as_str()) {
+            continue;
+        }
+        let stem = Path::new(dst_rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !stem.is_empty() {
+            file_ids_by_stem
+                .entry(stem.to_string())
+                .or_default()
+                .push((dst_rel.as_str(), dst_id));
         }
     }
 
@@ -1363,15 +1477,14 @@ pub fn sync_repo_structural_with_edges(
                 .next()
                 .unwrap_or(imp)
                 .trim_start_matches("./");
-            for (dst_rel, &dst_id) in &file_node_ids {
-                if dst_rel == src_rel {
-                    continue;
-                }
-                let stem = Path::new(dst_rel)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if !needle.is_empty() && stem == needle {
+            if needle.is_empty() {
+                continue;
+            }
+            if let Some(matches) = file_ids_by_stem.get(needle) {
+                for &(dst_rel, dst_id) in matches {
+                    if dst_rel == src_rel.as_str() {
+                        continue;
+                    }
                     push_edge(src_id, dst_id, "imports");
                 }
             }
@@ -1381,27 +1494,14 @@ pub fn sync_repo_structural_with_edges(
     let mut chunks_deleted = 0usize;
     let mut retired_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
     if !incomplete_scan {
-        let renamed_old_ids: std::collections::HashSet<i64> = embed_texts_batch
-            .iter()
-            .filter_map(|(_, _, prev, is_rename)| {
-                if *is_rename {
-                    prev.as_ref().map(|p| p.id)
-                } else {
-                    None
+        for recs in active_by_sym.values() {
+            for old in recs {
+                if !consumed_active_ids.contains(&old.id) {
+                    store.retire_memory(old.id, now_ns)?;
+                    mutated_memory_ids.push(old.id);
+                    retired_ids.insert(old.id);
+                    chunks_deleted += 1;
                 }
-            })
-            .collect();
-        for (sym, old) in &active_by_sym {
-            let keep = if old.memory_kind == "file" {
-                file_node_ids.contains_key(sym)
-            } else {
-                desired_syms.contains(sym) || renamed_old_ids.contains(&old.id)
-            };
-            if !keep {
-                store.retire_memory(old.id, now_ns)?;
-                mutated_memory_ids.push(old.id);
-                retired_ids.insert(old.id);
-                chunks_deleted += 1;
             }
         }
     }
@@ -1496,9 +1596,7 @@ pub fn sync_repo_structural_with_edges(
     }
     if !obsolete_edge_cells.is_empty() {
         let mut txn = store.db().begin();
-        for cells in obsolete_edge_cells {
-            txn.put(MEMORY_EDGES_TABLE, cells)?;
-        }
+        txn.put_batch(MEMORY_EDGES_TABLE, obsolete_edge_cells)?;
         txn.commit()?;
     }
 
@@ -1616,5 +1714,204 @@ mod security_tests {
             assert!(!rec.rec.content.contains("OUTSIDE_SECRET_TOKEN_9999"));
             assert!(rec.rec.content.contains("9473"));
         }
+    }
+
+    #[test]
+    fn duplicate_declarations_in_same_file_disambiguate_and_resync_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        // Build a Python file with 2 classes BOTH defining `def __init__` and 2 overloaded
+        // `def compute` methods where the second one exceeds 60 lines (multi-part `@2#partN`).
+        let mut long_body = String::new();
+        for i in 0..65 {
+            long_body.push_str(&format!("        total += {i}\n"));
+        }
+        let make_src = |second_init_val: i32| {
+            format!(
+                "\
+class Alpha:
+    def __init__(self):
+        self.value = 1
+
+    def compute(self):
+        return self.value + 10
+
+class Beta:
+    def __init__(self):
+        self.value = {second_init_val}
+
+    def compute(self):
+        total = self.value
+{long_body}        return total
+"
+            )
+        };
+
+        let file_path = repo.join("models.py");
+        let initial_src = make_src(2);
+        fs::write(&file_path, &initial_src).unwrap();
+
+        // Verify declaration disambiguation keeps first occurrence clean and suffixes
+        // subsequent occurrences with `@2` BEFORE `#partN`.
+        let chunks = chunk_source_declaration_aware("models.py", &initial_src, 60);
+        let syms: Vec<&str> = chunks.iter().map(|c| c.symbol_path.as_str()).collect();
+        assert!(syms.contains(&"models.py::__init__"), "{syms:?}");
+        assert!(syms.contains(&"models.py::__init__@2"), "{syms:?}");
+        assert!(syms.contains(&"models.py::compute"), "{syms:?}");
+        assert!(syms.contains(&"models.py::compute@2#part0"), "{syms:?}");
+        assert!(syms.contains(&"models.py::compute@2#part1"), "{syms:?}");
+        let unique_syms: HashSet<&str> = syms.iter().copied().collect();
+        assert_eq!(
+            unique_syms.len(),
+            syms.len(),
+            "all chunk symbols must be unique"
+        );
+
+        let db_dir = tmp.path().join("db");
+        let store = MindfallStore::create(&db_dir, 32).unwrap();
+        let emb = HashEmbeddingProvider::new(32);
+
+        // 1. Initial structural sync succeeds cleanly.
+        let r1 = sync_repo_structural_with_edges(&store, &emb, &repo, 1, 1, 1_000).unwrap();
+        assert_eq!(r1.files_scanned, 1);
+        assert_eq!(r1.chunks_inserted, chunks.len());
+        assert_eq!(r1.chunks_superseded, 0);
+
+        // 2. Unchanged re-sync produces strictly 0 embeddings and 0 writes.
+        let r2 = sync_repo_structural_with_edges(&store, &emb, &repo, 1, 1, 2_000).unwrap();
+        assert_eq!(r2.embeddings_computed, 0);
+        assert_eq!(r2.chunks_inserted, 0);
+        assert_eq!(r2.chunks_superseded, 0);
+        assert_eq!(r2.chunks_renamed, 0);
+        assert_eq!(r2.chunks_deleted, 0);
+        assert_eq!(r2.chunks_unchanged, chunks.len());
+
+        // 3. Edit Beta's `__init__` and re-sync: must supersede ONLY `models.py::__init__@2`
+        //    with zero `cannot supersede non-active memory` error.
+        fs::write(&file_path, make_src(42)).unwrap();
+        let r3 = sync_repo_structural_with_edges(&store, &emb, &repo, 1, 1, 3_000).unwrap();
+        assert_eq!(r3.chunks_superseded, 1);
+        assert_eq!(r3.chunks_inserted, 0);
+        assert_eq!(r3.chunks_deleted, 0);
+        assert_eq!(r3.chunks_unchanged, chunks.len() - 1);
+    }
+
+    #[test]
+    fn legacy_db_with_duplicate_active_symbols_resyncs_and_retires_duplicates_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let src = "\
+class First:
+    def __init__(self):
+        self.x = 1
+
+class Second:
+    def __init__(self):
+        self.y = 2
+";
+        fs::write(repo.join("dup.py"), src).unwrap();
+
+        let db_dir = tmp.path().join("db");
+        let store = MindfallStore::create(&db_dir, 32).unwrap();
+        let emb = HashEmbeddingProvider::new(32);
+
+        // Seed a legacy DB containing TWO active code rows sharing the exact same `symbol_path`
+        // (`dup.py::__init__`), plus an obsolete third duplicate with stale content.
+        let seed_rows = [
+            "file: dup.py (lines 2-3)\n    def __init__(self):\n        self.x = 1",
+            "file: dup.py (lines 6-7)\n    def __init__(self):\n        self.y = 2",
+            "file: dup.py (lines 90-91)\n    def __init__(self):\n        self.stale = 999",
+        ];
+        for body in seed_rows {
+            let id = store.next_memory_id();
+            store
+                .insert_memory(&MemoryInput {
+                    id,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    state: "active".into(),
+                    memory_kind: "code".into(),
+                    origin_lineage_id: id,
+                    symbol_path: "dup.py::__init__".into(),
+                    content: body.into(),
+                    dense_vec: Some(vec![0.1; 32]),
+                    sparse_terms: encode_sparse_terms(body),
+                    valid_from_ts: 500,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: 500,
+                    superseded_by: None,
+                    trust_ring: Default::default(),
+                })
+                .unwrap();
+        }
+
+        // Incremental structural sync must NOT double-supersede any row, must keep/migrate
+        // current declarations cleanly, and must retire the obsolete duplicate row.
+        let rep = sync_repo_structural_with_edges(&store, &emb, &repo, 1, 1, 2_000).unwrap();
+        assert_eq!(rep.files_scanned, 1);
+        assert!(
+            rep.chunks_deleted >= 1,
+            "obsolete legacy duplicate must be retired: {rep:?}"
+        );
+
+        // Verify active code rows now have unique disambiguated symbol paths and no stale duplicate.
+        let active_rows = store
+            .db()
+            .query_for_current_principal(
+                MEMORIES_TABLE,
+                &Query {
+                    conditions: vec![
+                        Condition::BitmapEq {
+                            column_id: mem_col::TENANT_ID,
+                            value: 1i64.to_be_bytes().to_vec(),
+                        },
+                        Condition::BitmapEq {
+                            column_id: mem_col::REPO_ID,
+                            value: 1i64.to_be_bytes().to_vec(),
+                        },
+                        Condition::BitmapEq {
+                            column_id: mem_col::STATE,
+                            value: b"active".to_vec(),
+                        },
+                    ],
+                    limit: None,
+                    offset: 0,
+                },
+                None,
+            )
+            .unwrap();
+        let active_code: Vec<MemoryRecord> = active_rows
+            .iter()
+            .filter_map(MemoryRecord::from_row)
+            .filter(|r| r.memory_kind == "code")
+            .collect();
+        let active_syms: Vec<&str> = active_code.iter().map(|r| r.symbol_path.as_str()).collect();
+        let unique: HashSet<&str> = active_syms.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            active_syms.len(),
+            "post-sync active code symbols must be unique: {active_syms:?}"
+        );
+        assert!(active_syms.contains(&"dup.py::__init__"), "{active_syms:?}");
+        assert!(
+            active_syms.contains(&"dup.py::__init__@2"),
+            "{active_syms:?}"
+        );
+        assert!(
+            active_code
+                .iter()
+                .all(|r| !r.content.contains("self.stale")),
+            "stale legacy duplicate must be retired"
+        );
+
+        // Follow-up unchanged sync must be a clean zero-write no-op.
+        let rep2 = sync_repo_structural_with_edges(&store, &emb, &repo, 1, 1, 3_000).unwrap();
+        assert_eq!(rep2.embeddings_computed, 0);
+        assert_eq!(rep2.chunks_inserted, 0);
+        assert_eq!(rep2.chunks_superseded, 0);
+        assert_eq!(rep2.chunks_deleted, 0);
     }
 }
