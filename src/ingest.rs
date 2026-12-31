@@ -71,7 +71,7 @@ fn encode_sparse_terms(text: &str) -> Vec<(u32, f32)> {
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_CHUNK_CHARS: usize = 1200;
 const DEFAULT_OVERLAP_CHARS: usize = 160;
-const EMBED_BATCH_SIZE: usize = 16;
+const EMBED_BATCH_SIZE: usize = 256;
 pub const COMMIT_BATCH_SIZE: usize = 64;
 pub const STRUCTURAL_COMMIT_BATCH_SIZE: usize = 256;
 

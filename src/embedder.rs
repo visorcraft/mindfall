@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -385,15 +386,10 @@ impl CandleBertEmbeddingProvider {
         })
     }
 
-    pub fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
+    fn embed_encodings_batch(&self, encodings: &[&tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
+        if encodings.is_empty() {
             return Ok(Vec::new());
         }
-        let encodings = self
-            .tokenizer
-            .encode_batch(texts.to_vec(), true)
-            .map_err(|e| MindfallError::Runtime(format!("tokenize batch: {e}")))?;
-
         let batch_size = encodings.len();
         let seq_len = encodings
             .iter()
@@ -404,7 +400,7 @@ impl CandleBertEmbeddingProvider {
         let mut flat_ids = Vec::with_capacity(batch_size * seq_len);
         let mut flat_types = Vec::with_capacity(batch_size * seq_len);
         let mut flat_mask = Vec::with_capacity(batch_size * seq_len);
-        for enc in &encodings {
+        for enc in encodings {
             let ids = enc.get_ids();
             let types = enc.get_type_ids();
             let mask = enc.get_attention_mask();
@@ -472,6 +468,115 @@ impl CandleBertEmbeddingProvider {
                 }
             }
             out.push(v);
+        }
+        Ok(out)
+    }
+
+    pub fn embed_texts(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        const GPU_BATCH_SIZE: usize = 16;
+        const CPU_MICRO_BATCH: usize = 4;
+
+        if !self.device.is_cpu() {
+            let mut out = Vec::with_capacity(texts.len());
+            for chunk in texts.chunks(GPU_BATCH_SIZE) {
+                let encodings = self
+                    .tokenizer
+                    .encode_batch(chunk.to_vec(), true)
+                    .map_err(|e| MindfallError::Runtime(format!("tokenize batch: {e}")))?;
+                let refs: Vec<&tokenizers::Encoding> = encodings.iter().collect();
+                out.extend(self.embed_encodings_batch(&refs)?);
+            }
+            return Ok(out);
+        }
+
+        // Tokenize individually so BatchLongest padding never pads short texts
+        // to the longest outlier before length-sorted micro-batching.
+        let mut indexed: Vec<(usize, tokenizers::Encoding)> = Vec::with_capacity(texts.len());
+        for (orig_idx, text) in texts.iter().enumerate() {
+            let enc = self
+                .tokenizer
+                .encode(*text, true)
+                .map_err(|e| MindfallError::Runtime(format!("tokenize text: {e}")))?;
+            indexed.push((orig_idx, enc));
+        }
+
+        if indexed.len() < CPU_MICRO_BATCH {
+            let refs: Vec<&tokenizers::Encoding> = indexed.iter().map(|(_, e)| e).collect();
+            return self.embed_encodings_batch(&refs);
+        }
+
+        // Sort ascending by true token length so each micro-batch minimizes wasted padding.
+        indexed.sort_by_key(|(orig_idx, enc)| (enc.get_ids().len(), *orig_idx));
+        let batches: Vec<&[(usize, tokenizers::Encoding)]> =
+            indexed.chunks(CPU_MICRO_BATCH).collect();
+
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let inner_threads = candle_core::utils::get_num_threads().max(1);
+        let workers = match std::env::var("MINDFALL_EMBED_WORKERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            Some(w) if w > 0 => w,
+            _ if inner_threads <= 2 => (cpus / inner_threads).clamp(1, 32),
+            _ => (cpus / 2).clamp(2, 16),
+        }
+        .min(batches.len())
+        .max(1);
+
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];
+        if workers == 1 {
+            for batch in &batches {
+                let refs: Vec<&tokenizers::Encoding> = batch.iter().map(|(_, e)| e).collect();
+                let vecs = self.embed_encodings_batch(&refs)?;
+                for ((orig_idx, _), vec) in batch.iter().zip(vecs) {
+                    out[*orig_idx] = vec;
+                }
+            }
+            return Ok(out);
+        }
+
+        type IndexedEmbedding = (usize, Vec<f32>);
+        let next_batch = AtomicUsize::new(0);
+        let worker_results: Vec<Result<Vec<IndexedEmbedding>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| -> Result<Vec<IndexedEmbedding>> {
+                    let mut local = Vec::new();
+                    loop {
+                        let bidx = next_batch.fetch_add(1, Ordering::Relaxed);
+                        if bidx >= batches.len() {
+                            break;
+                        }
+                        let batch = batches[bidx];
+                        let refs: Vec<&tokenizers::Encoding> =
+                            batch.iter().map(|(_, e)| e).collect();
+                        let vecs = self.embed_encodings_batch(&refs)?;
+                        for ((orig_idx, _), vec) in batch.iter().zip(vecs) {
+                            local.push((*orig_idx, vec));
+                        }
+                    }
+                    Ok(local)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(MindfallError::Runtime("embedder worker panicked".into()))
+                    })
+                })
+                .collect()
+        });
+
+        for res in worker_results {
+            for (orig_idx, vec) in res? {
+                out[orig_idx] = vec;
+            }
         }
         Ok(out)
     }

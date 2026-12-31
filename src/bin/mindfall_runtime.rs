@@ -428,6 +428,12 @@ fn print_usage() {
         "  --llama-endpoint <E>  Alias for --tripi-endpoint: chat (/v1/chat/completions, default) or completions"
     );
     println!(
+        "  --lora-gate-id <N>    Opt-in dynamic llama-server LoRA adapter ID (scale=0.0 on plain turns, memory scale only when memory/KV active; rejected with --mcp)"
+    );
+    println!(
+        "  --lora-memory-scale <F>  Memory-turn LoRA scale [0.0..=16.0] (default 1.0 when --lora-gate-id is set; rejected with --mcp)"
+    );
+    println!(
         "  --family-contract <PATH>  Load a recorded Cascade 3 / Qwen4 serving contract (no default path; rejected with --mcp)"
     );
     println!(
@@ -581,6 +587,8 @@ struct CliArgs {
     n_gpu_layers: i32,
     max_tokens_per_step: usize,
     repeat_penalty: Option<f32>,
+    lora_gate_id: Option<u32>,
+    lora_memory_scale: Option<f32>,
     family_contract: Option<PathBuf>,
     /// Explicit `--max-hybrid-page-bytes` cap (1..=256 MiB).
     max_hybrid_page_bytes: Option<usize>,
@@ -740,6 +748,8 @@ where
         n_gpu_layers: 0,
         max_tokens_per_step: 512,
         repeat_penalty: None,
+        lora_gate_id: None,
+        lora_memory_scale: None,
         family_contract: None,
         max_hybrid_page_bytes: None,
         capture_hybrid_state: false,
@@ -1669,10 +1679,37 @@ where
                 }
                 cli.family_contract = Some(PathBuf::from(v));
             }
+            "--lora-gate-id" => {
+                let v = args
+                    .next()
+                    .ok_or("--lora-gate-id requires a non-negative integer adapter ID")?;
+                let id: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --lora-gate-id '{v}' (expected u32 >= 0)"))?;
+                cli.lora_gate_id = Some(id);
+            }
+            "--lora-memory-scale" => {
+                let v = args
+                    .next()
+                    .ok_or("--lora-memory-scale requires a finite float in [0.0, 16.0]")?;
+                let sc: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --lora-memory-scale '{v}'"))?;
+                if !sc.is_finite() || !(0.0..=16.0).contains(&sc) {
+                    return Err("--lora-memory-scale must be a finite float in [0.0, 16.0]".into());
+                }
+                cli.lora_memory_scale = Some(sc);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     if cli.mcp {
+        if cli.lora_gate_id.is_some() {
+            return Err("--lora-gate-id cannot be combined with --mcp".into());
+        }
+        if cli.lora_memory_scale.is_some() {
+            return Err("--lora-memory-scale cannot be combined with --mcp".into());
+        }
         if cli.capture_hybrid_state {
             return Err("--capture-hybrid-state cannot be combined with --mcp".into());
         }
@@ -6646,7 +6683,9 @@ fn main() {
             max_tokens_per_step: cli.max_tokens_per_step,
             repeat_penalty: cli.repeat_penalty,
             effective_context_window: cli.context_window,
-        });
+        })
+        .with_llama_lora_gate_id(cli.lora_gate_id)
+        .with_lora_memory_scale(cli.lora_memory_scale);
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
             .with_turn_ledger(runtime_turn_ledger)
@@ -6710,7 +6749,8 @@ fn main() {
             repeat_penalty: cli.repeat_penalty,
             effective_context_window: cli.context_window,
             extra_cli_args: Vec::new(),
-        });
+        })
+        .with_lora_memory_scale(cli.lora_memory_scale);
         let backend = attach_family_contract(backend, &cli);
         let backend = match cli.max_hybrid_page_bytes {
             Some(cap) => backend.with_max_hybrid_page_bytes(cap),
@@ -6879,7 +6919,8 @@ fn main() {
                     repeat_penalty: cli.repeat_penalty,
                     effective_context_window: cli.context_window,
                     extra_cli_args: Vec::new(),
-                }),
+                })
+                .with_lora_memory_scale(cli.lora_memory_scale),
                 LocalServerKind::Llama => TriPiBackend::llama_server(LlamaServerConfig {
                     host: "127.0.0.1".into(),
                     port,
@@ -6890,7 +6931,9 @@ fn main() {
                     max_tokens_per_step: cli.max_tokens_per_step,
                     repeat_penalty: cli.repeat_penalty,
                     effective_context_window: cli.context_window,
-                }),
+                })
+                .with_llama_lora_gate_id(cli.lora_gate_id)
+                .with_lora_memory_scale(cli.lora_memory_scale),
             };
             let mut rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
                 .with_reranker(reranker)

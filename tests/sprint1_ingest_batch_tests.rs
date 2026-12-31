@@ -443,9 +443,9 @@ fn multi_batch_structural_ingest_preserves_ids_edges_and_batched_embedding() {
     let expected_total_chunks = expected_chunks + (num_files - 1);
     assert_eq!(r1.chunks_inserted, expected_total_chunks);
     assert_eq!(r1.embeddings_computed, num_files + expected_total_chunks);
-    // File nodes must be embedded in batches of 16 -> ceil(36/16) = 3 calls, NEVER 36!
-    assert_eq!(embedder.file_call_count(), 3);
-    assert_eq!(embedder.max_file_batch_size(), 16);
+    // File nodes must be embedded in bounded batches (EMBED_BATCH_SIZE = 256 -> 1 batched call, NEVER 36!).
+    assert_eq!(embedder.file_call_count(), 1);
+    assert_eq!(embedder.max_file_batch_size(), num_files);
 
     let active = active_memories(&store, 1, 1);
     assert_eq!(active.len(), num_files + expected_total_chunks);

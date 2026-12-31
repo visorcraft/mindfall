@@ -16618,3 +16618,106 @@ fn opt_in_bm25_flag_gates_protocol_explore_and_runtime_retrieval() {
         out_on.events[0].injected_xml
     );
 }
+
+#[test]
+fn llama_server_dynamic_lora_gate_isolates_plain_and_memory_turns() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+
+    let srv = thread::spawn(move || {
+        let mut post_idx = 0usize;
+        while post_idx < 3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut s);
+            let body = if req.starts_with("GET /health ") {
+                serde_json::json!({ "status": "ok" }).to_string()
+            } else if req.starts_with("GET /props ") {
+                serde_json::json!({ "default_generation_settings": { "n_ctx": 8192 } }).to_string()
+            } else if req.starts_with("GET /v1/models ") {
+                serde_json::json!({ "data": [{ "id": "mock-llama" }] }).to_string()
+            } else {
+                let bstr = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value = serde_json::from_str(bstr).unwrap();
+                seen_srv.lock().unwrap().push(parsed);
+                let reply = match post_idx {
+                    0 => serde_json::json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "<mem_query mode=\"exact\">alpha</mem_query>" },
+                            "finish_reason": "stop"
+                        }]
+                    }),
+                    1 => serde_json::json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "Memory answer." },
+                            "finish_reason": "stop"
+                        }]
+                    }),
+                    _ => serde_json::json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "Plain coding answer." },
+                            "finish_reason": "stop"
+                        }]
+                    }),
+                };
+                post_idx += 1;
+                reply.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let backend = TriPiBackend::llama_server(mindfall::runtime::LlamaServerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        model_name: "mock-llama".into(),
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        cache_prompt: true,
+        max_tokens_per_step: 64,
+        repeat_penalty: None,
+        effective_context_window: None,
+    })
+    .with_llama_lora_gate_id(Some(0))
+    .with_lora_memory_scale(Some(1.25));
+
+    let mut rt = MindfallRuntime::new(store, backend, Some(embedder), RuntimeConfig::default());
+    let out1 = rt.run_turn("check alpha").unwrap();
+    assert_eq!(out1.final_answer, "Memory answer.");
+    // Untrusted user text containing `<mem_result>` must NOT spoof LoRA activation.
+    let out2 = rt
+        .run_turn("solve standalone puzzle mentioning <mem_result> tag")
+        .unwrap();
+    assert_eq!(out2.final_answer, "Plain coding answer.");
+    srv.join().unwrap();
+
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    // Req 0: plain step before memory injection -> scale=0.0, initial transition disables cache_prompt
+    assert_eq!(
+        reqs[0]["lora"],
+        serde_json::json!([{"id": 0, "scale": 0.0}])
+    );
+    assert_eq!(reqs[0]["cache_prompt"], serde_json::json!(false));
+    // Req 1: post-<mem_result> continuation -> scale=1.25, transition 0.0->1.25 disables cache_prompt
+    assert_eq!(
+        reqs[1]["lora"],
+        serde_json::json!([{"id": 0, "scale": 1.25}])
+    );
+    assert_eq!(reqs[1]["cache_prompt"], serde_json::json!(false));
+    // Req 2: next standalone turn (no memory injected) -> scale=0.0, transition 1.25->0.0 disables cache_prompt
+    assert_eq!(
+        reqs[2]["lora"],
+        serde_json::json!([{"id": 0, "scale": 0.0}])
+    );
+    assert_eq!(reqs[2]["cache_prompt"], serde_json::json!(false));
+}

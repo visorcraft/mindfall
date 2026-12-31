@@ -181,6 +181,9 @@ pub trait LlamaBackend: Send {
     /// backends (e.g. `TriPiBackend` talking to `tripi-server`).
     fn set_chat_history(&mut self, _messages: &[(String, String)], _conversation_id: Option<&str>) {
     }
+    /// Trusted runtime notification of whether the active turn has injected
+    /// memory or KV/hybrid page state (never derived from untrusted user text).
+    fn set_memory_context_active(&mut self, _active: bool) {}
     /// Optional real `(prompt_tokens, completion_tokens)` reported by a remote
     /// inference server across all generation steps in the current turn.
     fn last_usage(&self) -> Option<(usize, usize)> {
@@ -764,6 +767,13 @@ pub struct TriPiBackend {
     pending_literal_hints: Vec<String>,
     runtime_tenant_id: Option<String>,
     lora_memory_scale_override: Option<f32>,
+    /// Optional `llama-server` adapter ID for dynamic per-request LoRA gating:
+    /// sends `lora: [{"id": id, "scale": memory_scale}]` ONLY when trusted
+    /// runtime state has active memory/KV injection, and `scale: 0.0` otherwise.
+    llama_lora_gate_id: Option<u32>,
+    /// Tracks the last `llama-server` dynamic LoRA scale sent on this backend so
+    /// scale transitions disable `cache_prompt` and never cross-contaminate KV slots.
+    last_llama_lora_scale: Option<f32>,
     has_injected_memory_this_turn: bool,
     last_finish_reason: Option<String>,
     pending_hybrid_family: Option<HybridFamily>,
@@ -872,6 +882,8 @@ impl TriPiBackend {
             pending_literal_hints: Vec::new(),
             runtime_tenant_id: None,
             lora_memory_scale_override: None,
+            llama_lora_gate_id: None,
+            last_llama_lora_scale: None,
             has_injected_memory_this_turn: false,
             last_finish_reason: None,
             pending_hybrid_family: None,
@@ -935,6 +947,19 @@ impl TriPiBackend {
 
     pub fn set_lora_memory_scale(&mut self, scale: Option<f32>) {
         self.lora_memory_scale_override = scale;
+    }
+
+    /// Enable opt-in dynamic per-request LoRA gating for `TriPiMode::LlamaServer`:
+    /// gates adapter `gate_id` to `0.0` on non-memory turns (zero regression on
+    /// standalone coding) and `lora_memory_scale_override.unwrap_or(1.0)` ONLY
+    /// when trusted runtime state injects memory or a KV/hybrid page.
+    pub fn with_llama_lora_gate_id(mut self, gate_id: Option<u32>) -> Self {
+        self.llama_lora_gate_id = gate_id;
+        self
+    }
+
+    pub fn set_llama_lora_gate_id(&mut self, gate_id: Option<u32>) {
+        self.llama_lora_gate_id = gate_id;
     }
 
     pub fn discovered_supports_mongrel_kv_v2(&self) -> Option<bool> {
@@ -1450,6 +1475,27 @@ impl TriPiBackend {
                                     serde_json::json!(pending_mongrel_kv_off);
                             }
                         }
+                    }
+                }
+                if let Some(gate_id) = self.llama_lora_gate_id {
+                    let has_memory_ctx = self.has_injected_memory_this_turn
+                        || used_handle.is_some()
+                        || used_inline_fallback
+                        || self.pending_hybrid_page_handle.is_some();
+                    let active_scale = if has_memory_ctx {
+                        self.lora_memory_scale_override
+                            .filter(|s| s.is_finite() && (0.0..=16.0).contains(s))
+                            .unwrap_or(1.0)
+                    } else {
+                        0.0
+                    };
+                    payload_obj["lora"] = serde_json::json!([{
+                        "id": gate_id,
+                        "scale": active_scale,
+                    }]);
+                    if self.last_llama_lora_scale != Some(active_scale) {
+                        payload_obj["cache_prompt"] = serde_json::json!(false);
+                        self.last_llama_lora_scale = Some(active_scale);
                     }
                 }
 
@@ -1979,7 +2025,8 @@ impl TriPiBackend {
                 }
                 let has_memory_ctx = self.has_injected_memory_this_turn
                     || used_handle.is_some()
-                    || used_inline_fallback;
+                    || used_inline_fallback
+                    || self.pending_hybrid_page_handle.is_some();
                 let mut sculpt_sent = false;
                 if (used_handle.is_some() || used_inline_fallback)
                     && self.supports_mongrel_kv_attn_sculpt()
@@ -2777,9 +2824,6 @@ impl LlamaBackend for TriPiBackend {
             }
             self.inline_assistant_turn.push_str(&segment);
             self.inline_assistant_turn.push('\n');
-            if segment.contains("<mem_result") {
-                self.has_injected_memory_this_turn = true;
-            }
             self.chat_messages.push(("user".into(), segment));
             self.in_mid_turn_continuation = true;
         }
@@ -2875,6 +2919,10 @@ impl LlamaBackend for TriPiBackend {
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
             self.session_conversation_id = cid.to_string();
         }
+    }
+
+    fn set_memory_context_active(&mut self, active: bool) {
+        self.has_injected_memory_this_turn = active;
     }
 
     fn last_usage(&self) -> Option<(usize, usize)> {
@@ -5271,6 +5319,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             }
         }
         let decode_start_us = turn_start.elapsed().as_micros() as u64;
+        self.backend
+            .set_memory_context_active(!injected_kv_records.is_empty());
         let prompt_tokens = self.backend.tokenize(prompt, true)?;
         let mut kv_tokens_ingested = prompt_tokens.len();
         self.backend.ingest_tokens(&prompt_tokens)?;
@@ -6021,6 +6071,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     // Inject `<mem_result>` tokens straight into the active KV cache.
                     let result_tokens = self.backend.tokenize(&injected_xml, false)?;
                     let injected_count = result_tokens.len();
+                    self.backend.set_memory_context_active(true);
                     self.backend.ingest_tokens(&result_tokens)?;
                     kv_tokens_ingested += injected_count;
 
