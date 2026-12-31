@@ -26,13 +26,16 @@ pub enum MongrelKvScope {
     Donor23Only,
     #[serde(rename = "generic_global")]
     GenericGlobal,
+    #[serde(rename = "generic_mla")]
+    GenericMla,
 }
 
 impl MongrelKvScope {
     /// Owning decoder layer indices included in this scope, sorted ascending.
     ///
-    /// Returns `&[]` for [`Self::GenericGlobal`] because its `1..=64` strictly ascending
-    /// global full-attention layer IDs are carried dynamically in page descriptors.
+    /// Returns `&[]` for [`Self::GenericGlobal`] (`scope_id = 8`) and [`Self::GenericMla`]
+    /// (`scope_id = 9`) because their `1..=64` strictly ascending global layer IDs are
+    /// carried dynamically in page descriptors.
     pub const fn layer_ids(self) -> &'static [u16] {
         match self {
             Self::Full0To23 => &[
@@ -46,19 +49,30 @@ impl MongrelKvScope {
             Self::FaPlusTop17 => &[5, 11, 17, 18, 19, 20, 21, 22, 23],
             Self::Donor22To23 => &[22, 23],
             Self::Donor23Only => &[23],
-            Self::GenericGlobal => &[],
+            Self::GenericGlobal | Self::GenericMla => &[],
         }
     }
 
-    /// Returns `true` for dynamic global scopes (`generic_global`, `scope_id = 8`).
+    /// Returns `true` for dynamic global scopes (`generic_global` `scope_id = 8`,
+    /// `generic_mla` `scope_id = 9`).
     pub const fn is_dynamic_layer_set(self) -> bool {
-        matches!(self, Self::GenericGlobal)
+        matches!(self, Self::GenericGlobal | Self::GenericMla)
+    }
+
+    /// Returns `true` for K-only 1-plane compressed-latent MLA scopes (`generic_mla`,
+    /// `scope_id = 9`), where each layer stores a single K/latent plane (`v_data` and
+    /// `v_scales_f16` are empty).
+    pub const fn is_k_only_mla(self) -> bool {
+        matches!(self, Self::GenericMla)
     }
 
     /// Returns `true` if this scope includes any local sliding-window attention layer.
     pub const fn has_local_layers(self) -> bool {
         match self {
-            Self::Donor23Only | Self::Fa5To23GlobalOnly | Self::GenericGlobal => false,
+            Self::Donor23Only
+            | Self::Fa5To23GlobalOnly
+            | Self::GenericGlobal
+            | Self::GenericMla => false,
             Self::Full0To23
             | Self::Top11To23
             | Self::FaPlus22
@@ -85,6 +99,7 @@ impl MongrelKvScope {
             Self::Donor22To23 => "donor_22_23",
             Self::Donor23Only => "donor_23_only",
             Self::GenericGlobal => "generic_global",
+            Self::GenericMla => "generic_mla",
         }
     }
 }

@@ -1963,6 +1963,7 @@ fn parse_mongrel_kv_scope_arg(s: &str) -> mindfall::Result<MongrelKvScope> {
         "donor_22_23" => Ok(MongrelKvScope::Donor22To23),
         "donor_23_only" => Ok(MongrelKvScope::Donor23Only),
         "generic_global" => Ok(MongrelKvScope::GenericGlobal),
+        "generic_mla" => Ok(MongrelKvScope::GenericMla),
         other => Err(mindfall::error::MindfallError::Validation(format!(
             "unknown MongrelKV scope '{other}'"
         ))),
@@ -2045,7 +2046,12 @@ fn run_verify_mongrel_kv_parity(
             let v_sha = sha256_bytes_hex(&v_bytes);
             let exp_k_sha = l_exp["k_f32_sha256"].as_str().unwrap_or("");
             let exp_v_sha = l_exp["v_f32_sha256"].as_str().unwrap_or("");
-            if k_sha != exp_k_sha || v_sha != exp_v_sha {
+            let v_ok = if blob.scope.is_k_only_mla() {
+                v_f32.is_empty() && (exp_v_sha.is_empty() || v_sha == exp_v_sha)
+            } else {
+                v_sha == exp_v_sha
+            };
+            if k_sha != exp_k_sha || !v_ok {
                 all_sha_match = false;
                 p_ok = false;
             }
@@ -2099,10 +2105,15 @@ fn run_bench_mongrel_kv_arm(
     let scope = parse_mongrel_kv_scope_arg(scope_s)?;
     let (page, wire, _exp_quant, quant_label) =
         build_synthetic_mongrel_kv_blob(scope, quant_s, n_tokens)?;
+    let planes = if scope.is_k_only_mla() {
+        1usize
+    } else {
+        2usize
+    };
     let total_elements: usize = page
         .layers
         .iter()
-        .map(|l| (n_tokens as usize) * (page.n_kv_heads as usize) * (l.head_dim as usize) * 2)
+        .map(|l| (n_tokens as usize) * (page.n_kv_heads as usize) * (l.head_dim as usize) * planes)
         .sum();
 
     let t_enc0 = std::time::Instant::now();
@@ -2137,15 +2148,23 @@ fn run_bench_mongrel_kv_arm(
         })
         .collect();
     let t_rb0 = std::time::Instant::now();
-    let rope_table = PartialRopeDeltaTable::new(64, geom.global_head_dim, 128, 1_000_000.0)?;
-    rope_table.apply_layers_in_place(&mut layers_k_f32, &global_specs)?;
     let mut rope_checksum = 0.0f64;
-    for &(idx, _hd) in &global_specs {
-        if let Some(&v0) = layers_k_f32[idx].first() {
-            rope_checksum += v0 as f64;
+    if !decoded_meta.scope.is_k_only_mla() {
+        let rope_table = PartialRopeDeltaTable::new(64, geom.global_head_dim, 128, 1_000_000.0)?;
+        rope_table.apply_layers_in_place(&mut layers_k_f32, &global_specs)?;
+        for &(idx, _hd) in &global_specs {
+            if let Some(&v0) = layers_k_f32[idx].first() {
+                rope_checksum += v0 as f64;
+            }
         }
+    } else if let Some(first_k) = layers_k_f32.first().and_then(|v| v.first()) {
+        rope_checksum = *first_k as f64;
     }
-    let rope_rebase_ms = t_rb0.elapsed().as_secs_f64() * 1000.0;
+    let rope_rebase_ms = if decoded_meta.scope.is_k_only_mla() {
+        0.0
+    } else {
+        t_rb0.elapsed().as_secs_f64() * 1000.0
+    };
     let output_bytes = (total_elements * 4) as f64;
     let dequant_gb_s = if decode_dequant_ms > 0.0 {
         (output_bytes / 1e9) / (decode_dequant_ms / 1000.0)
@@ -2192,11 +2211,21 @@ fn build_synthetic_mongrel_kv_blob(
         "l5_17_23q8_l11q4" | "keep_l11q4" => Some("l5_17_23q8_l11q4"),
         _ => None,
     };
-    let synthetic_layer_ids: &[u16] = if scope.is_dynamic_layer_set() {
+    let synthetic_layer_ids: &[u16] = if scope.is_k_only_mla() {
+        &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26,
+        ]
+    } else if scope.is_dynamic_layer_set() {
         &[5, 11, 17, 23, 29]
     } else {
         scope.layer_ids()
     };
+    if scope.is_k_only_mla() && mixed_preset.is_some() {
+        return Err(mindfall::MindfallError::Validation(format!(
+            "mixed 4-bit preset '{qtrim}' is rejected on generic_mla (scope_id=9); use int8 (canonical default) or bf16"
+        )));
+    }
     if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16"))
         && !synthetic_layer_ids.contains(&23)
     {
@@ -2219,11 +2248,19 @@ fn build_synthetic_mongrel_kv_blob(
     }
     let uniform_quant = if mixed_preset.is_some() {
         KvQuantKind::Int4Group32
+    } else if scope.is_k_only_mla() && qtrim.is_empty() {
+        mindfall::DEFAULT_MLA_QUANT
     } else {
-        parse_mongrel_kv_quant_arg(quant_s)?
+        let q = parse_mongrel_kv_quant_arg(quant_s)?;
+        mindfall::validate_mla_production_quant(scope, q)?;
+        q
     };
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
-    let n_kv_heads = geom.global_nkv as u16;
+    let n_kv_heads = if scope.is_k_only_mla() {
+        1u16
+    } else {
+        geom.global_nkv as u16
+    };
     let mut layers = Vec::with_capacity(synthetic_layer_ids.len());
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_f32 = || -> f32 {
@@ -2235,11 +2272,13 @@ fn build_synthetic_mongrel_kv_blob(
     };
     for &lid in synthetic_layer_ids {
         let is_global = scope.is_dynamic_layer_set() || MongrelKvScope::is_global_layer(lid);
-        let hd = if is_global {
-            geom.global_head_dim
+        let hd = if scope.is_k_only_mla() {
+            576u16
+        } else if is_global {
+            geom.global_head_dim as u16
         } else {
-            geom.local_head_dim
-        } as u16;
+            geom.local_head_dim as u16
+        };
         let lq = match mixed_preset {
             Some("l23q8_restq4") => {
                 if lid == 23 {
@@ -2294,9 +2333,13 @@ fn build_synthetic_mongrel_kv_blob(
         };
         let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
         let k_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
-        let v_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
         let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_src, lq)?;
-        let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_src, lq)?;
+        let (v_data, v_scales_f16) = if scope.is_k_only_mla() {
+            (Vec::new(), Vec::new())
+        } else {
+            let v_src: Vec<f32> = (0..n_el).map(|_| next_f32()).collect();
+            quantize_tensor_to_mongrel_kv(&v_src, lq)?
+        };
         layers.push(MongrelKvLayerBlob {
             layer_id: lid,
             head_dim: hd,
@@ -2425,6 +2468,11 @@ fn run_bench_a2_e2e(
         1_000_000.0,
     )
     .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
+    let target_pos_offset = if scope.is_k_only_mla() || scope.has_local_layers() {
+        0usize
+    } else {
+        64usize
+    };
     let t_cold0 = std::time::Instant::now();
     let cold = session.prepare_page(
         &store,
@@ -2440,7 +2488,7 @@ fn run_bench_a2_e2e(
         scope,
         exp_quant,
         0,
-        64,
+        target_pos_offset,
     )?;
     let cold_total_ms = t_cold0.elapsed().as_secs_f64() * 1000.0;
 
@@ -2459,7 +2507,7 @@ fn run_bench_a2_e2e(
         scope,
         exp_quant,
         0,
-        64,
+        target_pos_offset,
     )?;
     let warm_total_ms = t_warm0.elapsed().as_secs_f64() * 1000.0;
 
@@ -2479,7 +2527,7 @@ fn run_bench_a2_e2e(
         scope,
         exp_quant,
         0,
-        64,
+        target_pos_offset,
     )?;
     let warm_trusted_total_ms = t_warm_trusted0.elapsed().as_secs_f64() * 1000.0;
 

@@ -4691,7 +4691,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             if !single_page_mode && selected_memory_ids.contains(&manifest.memory_id) {
                 continue;
             }
-            let Some(scope) = Self::infer_mongrel_kv_scope_from_layer_set(&manifest.layer_set)
+            let Some(mut scope) = Self::infer_mongrel_kv_scope_from_layer_set(&manifest.layer_set)
             else {
                 if first_err.is_none() {
                     first_err = Some(MindfallError::Validation(format!(
@@ -4701,6 +4701,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 }
                 continue;
             };
+            if scope == crate::kv_economics::MongrelKvScope::GenericGlobal {
+                if let Ok(lat_meta) = page_store.inspect_latent_metadata(&page_ref) {
+                    if lat_meta.scope.is_k_only_mla() {
+                        scope = crate::kv_economics::MongrelKvScope::GenericMla;
+                    }
+                }
+            }
             let req_repo = manifest.principal_scope.1;
             let repo_ok = match self.config.allowed_repos.as_ref() {
                 Some(set) => set.contains(&req_repo),

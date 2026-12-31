@@ -29,15 +29,23 @@ pub const MONGREL_KV_VERSION: u16 = 1;
 pub const MONGREL_KV_VERSION_V2: u16 = 2;
 /// Header `quant_id` sentinel indicating mixed per-layer quantization in `MongrelKV` v2.
 pub const MONGREL_KV_QUANT_MIXED_V2: u8 = 0xFF;
-/// Upper bound on decoded/encoded `MongrelKV` blob size (256 MiB, applies to v1 and v2).
+/// Upper bound on decoded/encoded `MongrelKV` blob size (256 MiB normative default, v1 and v2).
 pub const MAX_MONGREL_KV_BLOB_BYTES: usize = 256 * 1024 * 1024;
+/// Upper bound on explicitly-opted-in long-context `MongrelKV` blobs (3 GiB, matching llama.cpp).
+pub const MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES: usize = 3 * 1024 * 1024 * 1024;
+/// Canonical production quantization default for K-only 1-plane MLA (`scope_id = 9`).
+///
+/// MLA compressed latent vectors pack both K and V information into a single 576-dim tensor;
+/// 4-bit group quantization collapses perplexity on MLA, so production extraction/serving defaults
+/// to `Int8Group32` (with explicit `Bf16` permitted and historical 4-bit decoding preserved).
+pub const DEFAULT_MLA_QUANT: KvQuantKind = KvQuantKind::Int8Group32;
 /// Fixed `MongrelKV` v1/v2 file header size in bytes (`<4sHBBHHIHH`).
 pub const MONGREL_KV_HEADER_BYTES: usize = 20;
 /// Fixed `MongrelKV` v1 per-layer descriptor size in bytes (`<HHBBIIII`).
 pub const MONGREL_KV_LAYER_DESC_BYTES: usize = 22;
 /// Fixed `MongrelKV` v2 per-layer descriptor size in bytes (`<HHBBBBIIII`).
 pub const MONGREL_KV_V2_LAYER_DESC_BYTES: usize = 24;
-/// Maximum number of dynamic global full-attention layers in `scope_id = 8` (`generic_global`).
+/// Maximum number of dynamic global layers in `scope_id = 8` (`generic_global`) and `scope_id = 9` (`generic_mla`).
 pub const MKKV_MAX_GENERIC_LAYERS: usize = 64;
 
 /// Quantization layout stored inside an `MongrelKV` v1/v2 binary page payload.
@@ -120,6 +128,7 @@ pub fn scope_to_wire_id(scope: MongrelKvScope) -> u8 {
         MongrelKvScope::FaPlusTop17 => 6,
         MongrelKvScope::Top11To23 => 7,
         MongrelKvScope::GenericGlobal => 8,
+        MongrelKvScope::GenericMla => 9,
     }
 }
 
@@ -134,10 +143,57 @@ pub fn scope_from_wire_id(id: u8) -> Result<MongrelKvScope> {
         6 => Ok(MongrelKvScope::FaPlusTop17),
         7 => Ok(MongrelKvScope::Top11To23),
         8 => Ok(MongrelKvScope::GenericGlobal),
+        9 => Ok(MongrelKvScope::GenericMla),
         other => Err(MindfallError::Validation(format!(
             "unknown MongrelKV scope_id {other}"
         ))),
     }
+}
+
+/// Enforce production quantization policy for K-only MLA (`scope_id = 9`).
+///
+/// MLA allows `Int8Group32` (canonical default) and explicit `Bf16`, rejecting `Int4Group32`
+/// for production extraction/serving while preserving backward decoding of historical 4-bit pages.
+pub fn validate_mla_production_quant(scope: MongrelKvScope, quant: KvQuantKind) -> Result<()> {
+    if scope.is_k_only_mla() && quant == KvQuantKind::Int4Group32 {
+        return Err(MindfallError::Validation(
+            "MongrelKV generic_mla (scope_id=9) rejects int4_g32 in production; use int8_g32 (canonical default) or bf16"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce production quantization policy across all layers of a decoded `MongrelKvPageBlob`.
+pub fn validate_mla_production_page(blob: &MongrelKvPageBlob) -> Result<()> {
+    if !blob.scope.is_k_only_mla() {
+        return Ok(());
+    }
+    for layer in &blob.layers {
+        let eff = layer.effective_quant(blob.quant);
+        validate_mla_production_quant(blob.scope, eff).map_err(|_| {
+            MindfallError::Validation(format!(
+                "MongrelKV generic_mla layer {} uses int4_g32, which is rejected in production (use int8_g32 or bf16)",
+                layer.layer_id
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Enforce production quantization policy across all layers of parsed `MongrelKvMetadata`.
+pub fn validate_mla_production_metadata(meta: &MongrelKvMetadata) -> Result<()> {
+    if !meta.scope.is_k_only_mla() {
+        return Ok(());
+    }
+    for &(lid, lq) in &meta.layer_quants {
+        validate_mla_production_quant(meta.scope, lq).map_err(|_| {
+            MindfallError::Validation(format!(
+                "MongrelKV generic_mla layer {lid} uses int4_g32, which is rejected in production (use int8_g32 or bf16)"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// One owning decoder layer's packed K/V tensors inside an `MongrelKV` v1/v2 blob.
@@ -359,17 +415,21 @@ fn validate_mongrel_kv_page(blob: &MongrelKvPageBlob) -> Result<()> {
         }
         let (exp_data_len, exp_scales_len) =
             expected_layer_lengths(blob.quant, blob.n_tokens, blob.n_kv_heads, layer.head_dim)?;
-        if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_data_len {
+        let is_mla = blob.scope.is_k_only_mla();
+        let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+        let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
+        if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_v_data_len {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV layer {lid} k/v byte length ({}/{}) != expected {exp_data_len}",
+                "MongrelKV layer {lid} k/v byte length ({}/{}) != expected {exp_data_len}/{exp_v_data_len}",
                 layer.k_data.len(),
                 layer.v_data.len()
             )));
         }
-        if layer.k_scales_f16.len() != exp_scales_len || layer.v_scales_f16.len() != exp_scales_len
+        if layer.k_scales_f16.len() != exp_scales_len
+            || layer.v_scales_f16.len() != exp_v_scales_len
         {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV layer {lid} k/v scale byte length ({}/{}) != expected {exp_scales_len}",
+                "MongrelKV layer {lid} k/v scale byte length ({}/{}) != expected {exp_scales_len}/{exp_v_scales_len}",
                 layer.k_scales_f16.len(),
                 layer.v_scales_f16.len()
             )));
@@ -478,18 +538,22 @@ fn validate_mongrel_kv_v2_page(blob: &MongrelKvPageBlob) -> Result<()> {
         }
         let (exp_data_len, exp_scales_len) =
             expected_layer_lengths(lq, blob.n_tokens, blob.n_kv_heads, layer.head_dim)?;
-        if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_data_len {
+        let is_mla = blob.scope.is_k_only_mla();
+        let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+        let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
+        if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_v_data_len {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {lid} ({}) k/v byte length ({}/{}) != expected {exp_data_len}",
+                "MongrelKV v2 layer {lid} ({}) k/v byte length ({}/{}) != expected {exp_data_len}/{exp_v_data_len}",
                 lq.as_str(),
                 layer.k_data.len(),
                 layer.v_data.len()
             )));
         }
-        if layer.k_scales_f16.len() != exp_scales_len || layer.v_scales_f16.len() != exp_scales_len
+        if layer.k_scales_f16.len() != exp_scales_len
+            || layer.v_scales_f16.len() != exp_v_scales_len
         {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {lid} ({}) k/v scale byte length ({}/{}) != expected {exp_scales_len}",
+                "MongrelKV v2 layer {lid} ({}) k/v scale byte length ({}/{}) != expected {exp_scales_len}/{exp_v_scales_len}",
                 lq.as_str(),
                 layer.k_scales_f16.len(),
                 layer.v_scales_f16.len()
@@ -501,6 +565,20 @@ fn validate_mongrel_kv_v2_page(blob: &MongrelKvPageBlob) -> Result<()> {
 
 /// Encode a `MongrelKvPageBlob` into canonical little-endian `MongrelKV` v1 bytes.
 pub fn encode_mongrel_kv_blob(blob: &MongrelKvPageBlob) -> Result<Vec<u8>> {
+    encode_mongrel_kv_blob_with_max_bytes(blob, MAX_MONGREL_KV_BLOB_BYTES)
+}
+
+/// Encode a `MongrelKvPageBlob` into canonical `MongrelKV` v1 bytes with an explicit bounded
+/// wire-size cap (clamped fail-closed to `MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES`).
+pub fn encode_mongrel_kv_blob_with_max_bytes(
+    blob: &MongrelKvPageBlob,
+    max_blob_bytes: usize,
+) -> Result<Vec<u8>> {
+    if max_blob_bytes == 0 || max_blob_bytes > MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV max_blob_bytes ({max_blob_bytes}) must be in 1..={MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES}"
+        )));
+    }
     if blob.is_mixed_v2 {
         return Err(MindfallError::Validation(
             "use encode_mongrel_kv_blob_v2 for MongrelKV v2 mixed-precision pages".into(),
@@ -517,9 +595,9 @@ pub fn encode_mongrel_kv_blob(blob: &MongrelKvPageBlob) -> Result<Vec<u8>> {
             .and_then(|v| v.checked_add(l.v_scales_f16.len()))
             .ok_or_else(|| MindfallError::Validation("MongrelKV encoded size overflow".into()))?;
     }
-    if total > MAX_MONGREL_KV_BLOB_BYTES {
+    if total > max_blob_bytes {
         return Err(MindfallError::Validation(format!(
-            "MongrelKV blob size {total} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}"
+            "MongrelKV blob size {total} exceeds limit {max_blob_bytes}"
         )));
     }
     let mut out = Vec::with_capacity(total);
@@ -569,6 +647,20 @@ pub fn encode_mongrel_kv_blob(blob: &MongrelKvPageBlob) -> Result<Vec<u8>> {
 /// (`0` for `bf16`, `32` for `int8_g32`/`int4_g32`), `reserved0:u8=0`, `reserved1:u8=0`,
 /// `k_data_len:u32`, `v_data_len:u32`, `k_scales_len:u32`, `v_scales_len:u32`.
 pub fn encode_mongrel_kv_blob_v2(blob: &MongrelKvPageBlob) -> Result<Vec<u8>> {
+    encode_mongrel_kv_blob_v2_with_max_bytes(blob, MAX_MONGREL_KV_BLOB_BYTES)
+}
+
+/// Encode a mixed-precision `MongrelKvPageBlob` into canonical `MongrelKV` v2 bytes with an
+/// explicit bounded wire-size cap (clamped fail-closed to `MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES`).
+pub fn encode_mongrel_kv_blob_v2_with_max_bytes(
+    blob: &MongrelKvPageBlob,
+    max_blob_bytes: usize,
+) -> Result<Vec<u8>> {
+    if max_blob_bytes == 0 || max_blob_bytes > MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV v2 max_blob_bytes ({max_blob_bytes}) must be in 1..={MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES}"
+        )));
+    }
     validate_mongrel_kv_v2_page(blob)?;
     let mut total = MONGREL_KV_HEADER_BYTES;
     for l in &blob.layers {
@@ -582,9 +674,9 @@ pub fn encode_mongrel_kv_blob_v2(blob: &MongrelKvPageBlob) -> Result<Vec<u8>> {
                 MindfallError::Validation("MongrelKV v2 encoded size overflow".into())
             })?;
     }
-    if total > MAX_MONGREL_KV_BLOB_BYTES {
+    if total > max_blob_bytes {
         return Err(MindfallError::Validation(format!(
-            "MongrelKV v2 blob size {total} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}"
+            "MongrelKV v2 blob size {total} exceeds limit {max_blob_bytes}"
         )));
     }
     let mut out = Vec::with_capacity(total);
@@ -634,9 +726,23 @@ pub fn encode_mongrel_kv_blob_v2(blob: &MongrelKvPageBlob) -> Result<Vec<u8>> {
 
 /// Decode and strictly validate a canonical little-endian `MongrelKV` v1 or v2 binary payload.
 pub fn decode_mongrel_kv_blob(bytes: &[u8]) -> Result<MongrelKvPageBlob> {
-    if bytes.len() > MAX_MONGREL_KV_BLOB_BYTES {
+    decode_mongrel_kv_blob_with_max_bytes(bytes, MAX_MONGREL_KV_BLOB_BYTES)
+}
+
+/// Decode and strictly validate a canonical `MongrelKV` v1 or v2 payload under an explicit
+/// bounded wire-size cap (clamped fail-closed to `MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES`).
+pub fn decode_mongrel_kv_blob_with_max_bytes(
+    bytes: &[u8],
+    max_blob_bytes: usize,
+) -> Result<MongrelKvPageBlob> {
+    if max_blob_bytes == 0 || max_blob_bytes > MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES {
         return Err(MindfallError::Validation(format!(
-            "MongrelKV blob length {} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}",
+            "MongrelKV max_blob_bytes ({max_blob_bytes}) must be in 1..={MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES}"
+        )));
+    }
+    if bytes.len() > max_blob_bytes {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV blob length {} exceeds limit {max_blob_bytes}",
             bytes.len()
         )));
     }
@@ -900,9 +1006,14 @@ impl MongrelKvMetadata {
             .any(|&(lid, _)| !MongrelKvScope::is_global_layer(lid))
     }
 
-    /// Estimate exact `MongrelKvPageSession::decoded_cache` footprint (FP32 K/V + serialized blob).
+    /// Estimate exact `MongrelKvPageSession::decoded_cache` footprint (FP32 K[/V] + serialized blob).
     pub fn estimate_decoded_cache_bytes(&self, raw_blob_len: usize) -> usize {
         let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let planes = if self.scope.is_k_only_mla() {
+            1usize
+        } else {
+            2usize
+        };
         let mut total_elems = 0usize;
         for (idx, &(lid, _)) in self.layer_quants.iter().enumerate() {
             let head_dim = self
@@ -920,7 +1031,7 @@ impl MongrelKvMetadata {
             let per_tensor = (self.n_tokens as usize)
                 .saturating_mul(self.n_kv_heads as usize)
                 .saturating_mul(head_dim);
-            total_elems = total_elems.saturating_add(per_tensor.saturating_mul(2));
+            total_elems = total_elems.saturating_add(per_tensor.saturating_mul(planes));
         }
         total_elems
             .saturating_mul(std::mem::size_of::<f32>())
@@ -1141,14 +1252,17 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                 let vs_len = u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize;
                 let (exp_data_len, exp_scales_len) =
                     expected_layer_lengths(quant, n_tokens, n_kv_heads, head_dim)?;
-                if k_len != exp_data_len || v_len != exp_data_len {
+                let is_mla = scope.is_k_only_mla();
+                let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+                let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
+                if k_len != exp_data_len || v_len != exp_v_data_len {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV layer {layer_id} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}"
+                        "MongrelKV layer {layer_id} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}/{exp_v_data_len}"
                     )));
                 }
-                if ks_len != exp_scales_len || vs_len != exp_scales_len {
+                if ks_len != exp_scales_len || vs_len != exp_v_scales_len {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV layer {layer_id} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+                        "MongrelKV layer {layer_id} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}/{exp_v_scales_len}"
                     )));
                 }
                 pos = desc_end;
@@ -1160,11 +1274,15 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                     match quant {
                         KvQuantKind::Bf16 => {
                             validate_bf16_slice_finite(k_slice, "k_data")?;
-                            validate_bf16_slice_finite(v_slice, "v_data")?;
+                            if !is_mla {
+                                validate_bf16_slice_finite(v_slice, "v_data")?;
+                            }
                         }
                         KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
                             validate_f16_scales_finite(ks_slice, "k_scales_f16")?;
-                            validate_f16_scales_finite(vs_slice, "v_scales_f16")?;
+                            if !is_mla {
+                                validate_f16_scales_finite(vs_slice, "v_scales_f16")?;
+                            }
                         }
                     }
                 }
@@ -1287,15 +1405,18 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                 let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
                 let (exp_data_len, exp_scales_len) =
                     expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
-                if k_len != exp_data_len || v_len != exp_data_len {
+                let is_mla = scope.is_k_only_mla();
+                let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+                let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
+                if k_len != exp_data_len || v_len != exp_v_data_len {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV v2 layer {layer_id} ({}) k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}",
+                        "MongrelKV v2 layer {layer_id} ({}) k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}/{exp_v_data_len}",
                         lq.as_str()
                     )));
                 }
-                if ks_len != exp_scales_len || vs_len != exp_scales_len {
+                if ks_len != exp_scales_len || vs_len != exp_v_scales_len {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV v2 layer {layer_id} ({}) k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}",
+                        "MongrelKV v2 layer {layer_id} ({}) k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}/{exp_v_scales_len}",
                         lq.as_str()
                     )));
                 }
@@ -1308,11 +1429,15 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                     match lq {
                         KvQuantKind::Bf16 => {
                             validate_bf16_slice_finite(k_slice, "v2 k_data")?;
-                            validate_bf16_slice_finite(v_slice, "v2 v_data")?;
+                            if !is_mla {
+                                validate_bf16_slice_finite(v_slice, "v2 v_data")?;
+                            }
                         }
                         KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
                             validate_f16_scales_finite(ks_slice, "v2 k_scales_f16")?;
-                            validate_f16_scales_finite(vs_slice, "v2 v_scales_f16")?;
+                            if !is_mla {
+                                validate_f16_scales_finite(vs_slice, "v2 v_scales_f16")?;
+                            }
                         }
                     }
                 }
@@ -1578,13 +1703,16 @@ fn parse_mongrel_kv_v2_wire_view(bytes: &[u8]) -> Result<MongrelKvV2WireView<'_>
         let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
         let (exp_data_len, exp_scales_len) =
             expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
+        let is_mla = scope.is_k_only_mla();
+        let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+        let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
         if k_len != exp_data_len
-            || v_len != exp_data_len
+            || v_len != exp_v_data_len
             || ks_len != exp_scales_len
-            || vs_len != exp_scales_len
+            || vs_len != exp_v_scales_len
         {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {layer_id} byte length mismatch against expected ({exp_data_len}/{exp_scales_len})"
+                "MongrelKV v2 layer {layer_id} byte length mismatch against expected ({exp_data_len}/{exp_v_data_len}/{exp_scales_len}/{exp_v_scales_len})"
             )));
         }
         pos = desc_end;
@@ -3253,9 +3381,10 @@ pub fn dequantize_mongrel_kv_page_to_f32(blob: &MongrelKvPageBlob) -> Result<Dec
         return Ok((layers_k, layers_v));
     }
 
+    let is_mla = blob.scope.is_k_only_mla();
     let n_tokens = blob.n_tokens as usize;
     let n_kv_heads = blob.n_kv_heads as usize;
-    let mut tasks = Vec::with_capacity(blob.layers.len() * 2);
+    let mut tasks = Vec::with_capacity(blob.layers.len() * if is_mla { 1 } else { 2 });
     for (idx, l) in blob.layers.iter().enumerate() {
         let eff_quant = l.effective_quant(blob.quant);
         let n_el = n_tokens
@@ -3272,14 +3401,16 @@ pub fn dequantize_mongrel_kv_page_to_f32(blob: &MongrelKvPageBlob) -> Result<Dec
             eff_quant,
             n_el,
         ));
-        tasks.push((
-            idx,
-            true,
-            l.v_data.as_slice(),
-            l.v_scales_f16.as_slice(),
-            eff_quant,
-            n_el,
-        ));
+        if !is_mla {
+            tasks.push((
+                idx,
+                true,
+                l.v_data.as_slice(),
+                l.v_scales_f16.as_slice(),
+                eff_quant,
+                n_el,
+            ));
+        }
     }
     let max_workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -3352,14 +3483,19 @@ pub fn dequantize_mongrel_kv_page_to_f32(blob: &MongrelKvPageBlob) -> Result<Dec
         .into_iter()
         .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized K layer".into())))
         .collect::<Result<Vec<_>>>()?;
-    let final_v = layers_v
-        .into_iter()
-        .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized V layer".into())))
-        .collect::<Result<Vec<_>>>()?;
+    let final_v = if is_mla {
+        vec![Vec::new(); blob.layers.len()]
+    } else {
+        layers_v
+            .into_iter()
+            .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized V layer".into())))
+            .collect::<Result<Vec<_>>>()?
+    };
     Ok((final_k, final_v))
 }
 
-/// Dequantize both K and V tensors for one decoded `MongrelKV` v1 or v2 layer blob.
+/// Dequantize both K and V tensors for one decoded `MongrelKV` v1 or v2 layer blob
+/// (returning an empty `V` vector for K-only 1-plane MLA layers).
 ///
 /// Respects per-layer `layer.quant` when present (`MongrelKV` v2), falling back to `quant`
 /// for uniform `MongrelKV` v1 pages.
@@ -3378,8 +3514,11 @@ pub fn dequantize_mongrel_kv_layer_to_f32(
         })?;
     let k =
         dequantize_mongrel_kv_tensor_to_f32(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
-    let v =
-        dequantize_mongrel_kv_tensor_to_f32(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?;
+    let v = if layer.v_data.is_empty() && layer.v_scales_f16.is_empty() {
+        Vec::new()
+    } else {
+        dequantize_mongrel_kv_tensor_to_f32(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?
+    };
     Ok((k, v))
 }
 
@@ -3389,6 +3528,7 @@ pub fn dequantize_mongrel_kv_bytes_to_f32(
     bytes: &[u8],
 ) -> Result<(MongrelKvMetadata, DecodedPageKv)> {
     let meta = inspect_mongrel_kv_metadata(bytes)?;
+    let is_mla = meta.scope.is_k_only_mla();
     let n_tokens = meta.n_tokens as usize;
     let n_kv_heads = meta.n_kv_heads as usize;
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
@@ -3398,7 +3538,8 @@ pub fn dequantize_mongrel_kv_bytes_to_f32(
         MONGREL_KV_LAYER_DESC_BYTES
     };
     type BorrowTask<'a> = (usize, bool, &'a [u8], &'a [u8], KvQuantKind, usize);
-    let mut tasks: Vec<BorrowTask<'_>> = Vec::with_capacity(meta.n_layers * 2);
+    let mut tasks: Vec<BorrowTask<'_>> =
+        Vec::with_capacity(meta.n_layers * if is_mla { 1 } else { 2 });
     let mut min_tensor_elems = usize::MAX;
     let mut pos = MONGREL_KV_HEADER_BYTES;
     for (idx, &(layer_id, lq)) in meta.layer_quants.iter().enumerate() {
@@ -3447,7 +3588,9 @@ pub fn dequantize_mongrel_kv_bytes_to_f32(
             })?;
         min_tensor_elems = min_tensor_elems.min(n_el);
         tasks.push((idx, false, k_data, k_scales, lq, n_el));
-        tasks.push((idx, true, v_data, v_scales, lq, n_el));
+        if !is_mla {
+            tasks.push((idx, true, v_data, v_scales, lq, n_el));
+        }
     }
     if min_tensor_elems == usize::MAX {
         min_tensor_elems = 0;
@@ -3536,10 +3679,14 @@ pub fn dequantize_mongrel_kv_bytes_to_f32(
         .into_iter()
         .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized K layer".into())))
         .collect::<Result<Vec<_>>>()?;
-    let final_v = layers_v
-        .into_iter()
-        .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized V layer".into())))
-        .collect::<Result<Vec<_>>>()?;
+    let final_v = if is_mla {
+        vec![Vec::new(); meta.n_layers]
+    } else {
+        layers_v
+            .into_iter()
+            .map(|o| o.ok_or_else(|| MindfallError::Runtime("missing dequantized V layer".into())))
+            .collect::<Result<Vec<_>>>()?
+    };
     Ok((meta, (final_k, final_v)))
 }
 
@@ -4563,10 +4710,13 @@ impl MemoryPageStore {
                     let vs_len = u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize;
                     let (exp_data_len, exp_scales_len) =
                         expected_layer_lengths(quant, n_tokens, n_kv_heads, head_dim)?;
+                    let is_mla = scope.is_k_only_mla();
+                    let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+                    let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
                     if k_len != exp_data_len
-                        || v_len != exp_data_len
+                        || v_len != exp_v_data_len
                         || ks_len != exp_scales_len
-                        || vs_len != exp_scales_len
+                        || vs_len != exp_v_scales_len
                     {
                         return Err(MindfallError::Validation(format!(
                             "MongrelKV layer {layer_id} byte length mismatch"
@@ -4690,10 +4840,13 @@ impl MemoryPageStore {
                     let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
                     let (exp_data_len, exp_scales_len) =
                         expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
+                    let is_mla = scope.is_k_only_mla();
+                    let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+                    let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
                     if k_len != exp_data_len
-                        || v_len != exp_data_len
+                        || v_len != exp_v_data_len
                         || ks_len != exp_scales_len
-                        || vs_len != exp_scales_len
+                        || vs_len != exp_v_scales_len
                     {
                         return Err(MindfallError::Validation(format!(
                             "MongrelKV v2 layer {layer_id} byte length mismatch"
@@ -6783,6 +6936,7 @@ pub struct MongrelKvPageSession {
     verification_mode: CacheVerificationMode,
     hmac_key: Option<Vec<u8>>,
     auth_generation: u64,
+    allow_mla_int4: bool,
 }
 
 impl std::fmt::Debug for MongrelKvPageSession {
@@ -6796,6 +6950,7 @@ impl std::fmt::Debug for MongrelKvPageSession {
             .field("max_decoded_cache_bytes", &self.max_decoded_cache_bytes)
             .field("verification_mode", &self.verification_mode)
             .field("hmac_configured", &self.hmac_key.is_some())
+            .field("allow_mla_int4", &self.allow_mla_int4)
             .finish()
     }
 }
@@ -6817,6 +6972,7 @@ impl MongrelKvPageSession {
             verification_mode: CacheVerificationMode::StrictDiskHash,
             hmac_key: None,
             auth_generation: 0,
+            allow_mla_int4: false,
         }
     }
 
@@ -6841,7 +6997,19 @@ impl MongrelKvPageSession {
             verification_mode: CacheVerificationMode::StrictDiskHash,
             hmac_key: None,
             auth_generation: 0,
+            allow_mla_int4: false,
         }
+    }
+
+    /// Explicitly enable or disable loading historical 4-bit `generic_mla` (`scope_id = 9`)
+    /// pages in this session (default `false`: only `int8_g32` and `bf16` are accepted).
+    pub fn with_allow_mla_int4(mut self, allow: bool) -> Self {
+        self.allow_mla_int4 = allow;
+        self
+    }
+
+    pub fn set_allow_mla_int4(&mut self, allow: bool) {
+        self.allow_mla_int4 = allow;
     }
 
     pub fn session_id(&self) -> u64 {
@@ -7393,6 +7561,7 @@ impl MongrelKvPageSession {
 
         // Pre-compute exact output wire size & enforce all caps BEFORE allocating any payload buffer.
         let base_view = &wire_views[0];
+        let is_mla = first.scope.is_k_only_mla();
         let n_layers = base_view.layers.len();
         let n_kv_heads = base_view.n_kv_heads;
         let mut layer_out_lens: Vec<(usize, usize)> = Vec::with_capacity(n_layers);
@@ -7407,12 +7576,14 @@ impl MongrelKvPageSession {
             let _ = u32::try_from(exp_scales_len).map_err(|_| {
                 MindfallError::Validation("compose_superpage scale length exceeds u32".into())
             })?;
+            let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+            let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
             total_wire_bytes = total_wire_bytes
                 .checked_add(MONGREL_KV_V2_LAYER_DESC_BYTES)
                 .and_then(|v| v.checked_add(exp_data_len))
-                .and_then(|v| v.checked_add(exp_data_len))
+                .and_then(|v| v.checked_add(exp_v_data_len))
                 .and_then(|v| v.checked_add(exp_scales_len))
-                .and_then(|v| v.checked_add(exp_scales_len))
+                .and_then(|v| v.checked_add(exp_v_scales_len))
                 .ok_or_else(|| {
                     MindfallError::Validation("compose_superpage wire size overflow".into())
                 })?;
@@ -7549,6 +7720,12 @@ impl MongrelKvPageSession {
                 "compose_superpage disjoint validity windows ([{max_valid_from}, {min_valid_to}])"
             )));
         }
+        if is_mla && page_deltas.iter().any(|&d| d != 0) {
+            return Err(MindfallError::Validation(
+                "compose_superpage refuses nonzero RoPE delta on generic_mla (scope_id=9): MLA places k_pe at [kv_lora_rank..head_dim)"
+                    .into(),
+            ));
+        }
 
         // Allocate ONE exact-sized wire buffer and stream every layer directly into it
         // (zero intermediate MongrelKvPageBlob and zero FP32 K/V output buffers!).
@@ -7579,16 +7756,19 @@ impl MongrelKvPageSession {
             desc[5] = bl.quant.group_size() as u8;
             desc[6] = 0;
             desc[7] = 0;
+            let v_data_out_len = if is_mla { 0 } else { layer_data_len };
+            let v_scales_out_len = if is_mla { 0 } else { layer_scales_len };
             desc[8..12].copy_from_slice(&(layer_data_len as u32).to_le_bytes());
-            desc[12..16].copy_from_slice(&(layer_data_len as u32).to_le_bytes());
+            desc[12..16].copy_from_slice(&(v_data_out_len as u32).to_le_bytes());
             desc[16..20].copy_from_slice(&(layer_scales_len as u32).to_le_bytes());
-            desc[20..24].copy_from_slice(&(layer_scales_len as u32).to_le_bytes());
+            desc[20..24].copy_from_slice(&(v_scales_out_len as u32).to_le_bytes());
             cursor += MONGREL_KV_V2_LAYER_DESC_BYTES;
 
-            let layer_payload_len = layer_data_len * 2 + layer_scales_len * 2;
+            let layer_payload_len =
+                layer_data_len + v_data_out_len + layer_scales_len + v_scales_out_len;
             let layer_slice = &mut out_raw[cursor..cursor + layer_payload_len];
             let (dst_k_all, rest) = layer_slice.split_at_mut(layer_data_len);
-            let (dst_v_all, rest) = rest.split_at_mut(layer_data_len);
+            let (dst_v_all, rest) = rest.split_at_mut(v_data_out_len);
             let (dst_ks_all, dst_vs_all) = rest.split_at_mut(layer_scales_len);
 
             let mut d_off = 0usize;
@@ -7607,17 +7787,19 @@ impl MongrelKvPageSession {
                 let src_s_lo = (strip_i as usize) * tok_s;
                 let src_s_hi = (view.n_tokens as usize) * tok_s;
 
-                // V is copied 100% verbatim byte-for-byte (with wire finiteness validation).
-                let src_v = &sl.v_data[src_d_lo..src_d_hi];
-                let src_vs = &sl.v_scales_f16[src_s_lo..src_s_hi];
-                match sl.quant {
-                    KvQuantKind::Bf16 => validate_bf16_slice_finite(src_v, "v_data")?,
-                    KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
-                        validate_f16_scales_finite(src_vs, "v_scales_f16")?;
+                if !is_mla {
+                    // V is copied 100% verbatim byte-for-byte (with wire finiteness validation).
+                    let src_v = &sl.v_data[src_d_lo..src_d_hi];
+                    let src_vs = &sl.v_scales_f16[src_s_lo..src_s_hi];
+                    match sl.quant {
+                        KvQuantKind::Bf16 => validate_bf16_slice_finite(src_v, "v_data")?,
+                        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+                            validate_f16_scales_finite(src_vs, "v_scales_f16")?;
+                        }
                     }
+                    dst_v_all[d_off..d_off + d_bytes].copy_from_slice(src_v);
+                    dst_vs_all[s_off..s_off + s_bytes].copy_from_slice(src_vs);
                 }
-                dst_v_all[d_off..d_off + d_bytes].copy_from_slice(src_v);
-                dst_vs_all[s_off..s_off + s_bytes].copy_from_slice(src_vs);
 
                 // K copies non-rotary groups verbatim and rotates ONLY rotary groups when delta_i != 0.
                 write_rebased_k_wire_into(
@@ -8344,6 +8526,9 @@ impl MongrelKvPageSession {
                 expected_quant.as_str()
             )));
         }
+        if meta.scope.is_k_only_mla() && !self.allow_mla_int4 {
+            validate_mla_production_metadata(&meta)?;
+        }
 
         // P0-1: Always enumerate raw `[mem:<id>]` headers independently of explicit spans or
         // byte-token mapping so packed pages cannot smuggle omitted constituents past
@@ -8605,6 +8790,11 @@ impl MongrelKvPageSession {
                     return Err(MindfallError::Validation(format!(
                         "KV page {page_ref} scope {:?} includes local sliding-window layers; nonzero RoPE rebase delta={delta} is unsupported",
                         meta.scope
+                    )));
+                }
+                if meta.scope.is_k_only_mla() {
+                    return Err(MindfallError::Validation(format!(
+                        "KV page {page_ref} scope generic_mla (scope_id=9) places k_pe at [kv_lora_rank..head_dim); nonzero RoPE rebase delta={delta} is unsupported"
                     )));
                 }
                 let t_rb0 = std::time::Instant::now();
@@ -13169,5 +13359,348 @@ mod hybrid_composite_tests {
             assert!(decode_mongrel_kv_blob(&mut_s).is_err());
             assert!(inspect_mongrel_kv_metadata(&mut_s).is_err());
         }
+    }
+
+    #[test]
+    fn generic_mla_scope9_k_only_policy_and_session_roundtrip() {
+        assert_eq!(scope_to_wire_id(MongrelKvScope::GenericMla), 9);
+        assert_eq!(scope_from_wire_id(9).unwrap(), MongrelKvScope::GenericMla);
+        assert_eq!(MongrelKvScope::GenericMla.as_str(), "generic_mla");
+        assert!(MongrelKvScope::GenericMla.is_dynamic_layer_set());
+        assert!(MongrelKvScope::GenericMla.is_k_only_mla());
+        assert!(!MongrelKvScope::GenericMla.has_local_layers());
+        assert_eq!(DEFAULT_MLA_QUANT, KvQuantKind::Int8Group32);
+        assert!(scope_from_wire_id(10).is_err());
+
+        // DeepSeek-V2-Lite geometry: 27 layers [0..26], 1 compressed KV head, head_dim = 576 (K-only).
+        let n_layers = 27u16;
+        let n_tokens = 2u32;
+        let n_kv_heads = 1u16;
+        let head_dim = 576u16;
+        let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (head_dim as usize);
+
+        let build_mla_layer = |lid: u16, quant: KvQuantKind, v2: bool| -> MongrelKvLayerBlob {
+            let k_vals: Vec<f32> = (0..n_el)
+                .map(|i| (((i + lid as usize * 13) % 23) as f32 - 11.0) * 0.0625)
+                .collect();
+            let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_vals, quant).unwrap();
+            MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim,
+                is_global: true,
+                quant: if v2 { Some(quant) } else { None },
+                k_data,
+                v_data: Vec::new(),
+                k_scales_f16,
+                v_scales_f16: Vec::new(),
+            }
+        };
+
+        // 1. Canonical INT8_G32 v2 roundtrip + 1-plane byte accounting + production policy check.
+        let blob_v2_i8 = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericMla,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: true,
+            layers: (0..n_layers)
+                .map(|lid| build_mla_layer(lid, KvQuantKind::Int8Group32, true))
+                .collect(),
+        };
+        validate_mla_production_page(&blob_v2_i8).unwrap();
+        let wire_v2_i8 = encode_mongrel_kv_blob_v2(&blob_v2_i8).unwrap();
+        assert_eq!(wire_v2_i8[6], 9);
+        assert_eq!(
+            wire_v2_i8.len(),
+            MONGREL_KV_HEADER_BYTES
+                + (n_layers as usize) * (MONGREL_KV_V2_LAYER_DESC_BYTES + n_el + (n_el / 32) * 2)
+        );
+        let dec_v2_i8 = decode_mongrel_kv_blob(&wire_v2_i8).unwrap();
+        assert_eq!(dec_v2_i8, blob_v2_i8);
+
+        let meta_i8 = inspect_mongrel_kv_metadata(&wire_v2_i8).unwrap();
+        assert_eq!(meta_i8.scope, MongrelKvScope::GenericMla);
+        validate_mla_production_metadata(&meta_i8).unwrap();
+        assert_eq!(
+            meta_i8.estimate_decoded_cache_bytes(wire_v2_i8.len()),
+            (n_layers as usize) * n_el * 4 + wire_v2_i8.len()
+        );
+        validate_mongrel_kv_wire_finite(&wire_v2_i8).unwrap();
+
+        let (ks, vs) = dequantize_mongrel_kv_page_to_f32(&dec_v2_i8).unwrap();
+        let (meta_b, (ks_b, vs_b)) = dequantize_mongrel_kv_bytes_to_f32(&wire_v2_i8).unwrap();
+        assert_eq!(meta_b, meta_i8);
+        assert_eq!(ks, ks_b);
+        assert_eq!(vs, vs_b);
+        for (k, v) in ks.iter().zip(vs.iter()) {
+            assert_eq!(k.len(), n_el);
+            assert!(v.is_empty());
+        }
+
+        // 2. BF16 allowed in production; historical INT4_G32 decodes cleanly but fails production policy.
+        let blob_v1_bf16 = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericMla,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: false,
+            layers: (0..4u16)
+                .map(|lid| build_mla_layer(lid, KvQuantKind::Bf16, false))
+                .collect(),
+        };
+        validate_mla_production_page(&blob_v1_bf16).unwrap();
+        let wire_v1_bf16 = encode_mongrel_kv_blob(&blob_v1_bf16).unwrap();
+        assert_eq!(decode_mongrel_kv_blob(&wire_v1_bf16).unwrap(), blob_v1_bf16);
+
+        let blob_v2_i4 = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericMla,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: true,
+            layers: (0..4u16)
+                .map(|lid| build_mla_layer(lid, KvQuantKind::Int4Group32, true))
+                .collect(),
+        };
+        assert!(validate_mla_production_page(&blob_v2_i4).is_err());
+        let wire_v2_i4 = encode_mongrel_kv_blob_v2(&blob_v2_i4).unwrap();
+        // Historical decode MUST succeed for reproducibility.
+        let dec_v2_i4 = decode_mongrel_kv_blob(&wire_v2_i4).unwrap();
+        assert_eq!(dec_v2_i4, blob_v2_i4);
+        assert!(validate_mla_production_metadata(
+            &inspect_mongrel_kv_metadata(&wire_v2_i4).unwrap()
+        )
+        .is_err());
+
+        // 3. MemoryPageStore + MongrelKvPageSession: INT8 passes at offset 0, nonzero RoPE fails closed,
+        //    INT4 fails closed unless session.set_allow_mla_int4(true), and zero-delta superpage works.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(tmp.path()).unwrap();
+        let publish_mla = |pref: &str, mem_id: i64, wire: &[u8], l_ids: Vec<u16>| {
+            let raw = format!("[mem:{mem_id}] mla evidence body").into_bytes();
+            let man = MemoryPageManifest {
+                memory_id: mem_id,
+                revision_id: mem_id,
+                lineage_id: mem_id,
+                principal_scope: (1, 1),
+                policy_generation: 1,
+                transaction_generation: 1,
+                valid_from_ts: 1,
+                valid_to_ts: i64::MAX,
+                content_hash: sha256_bytes_hex(&raw),
+                source_byte_ranges: vec![(0, raw.len())],
+                tokenizer_fingerprint: "tok-mla".into(),
+                token_ids: vec![1, 2],
+                embedder_fingerprint: "emb-mla".into(),
+                representation_kind: "mongrel_kv".into(),
+                model_fingerprint: "deepseek-v2-lite".into(),
+                layer_set: l_ids,
+                shape: vec![n_layers as usize, n_tokens as usize, n_kv_heads as usize],
+                dtype: "mixed_v2".into(),
+                quantization: "mixed_v2".into(),
+                position_contract: "abs_rope_sw512".into(),
+                payload_reference: pref.into(),
+                checksum: compute_combined_checksum(&raw, Some(wire)),
+                ..Default::default()
+            };
+            man.validate_mongrel_kv_scope(MongrelKvScope::GenericMla)
+                .unwrap();
+            store
+                .stage_and_publish(
+                    &man,
+                    &PagePayload {
+                        raw_bytes: raw,
+                        latent_blob: Some(wire.to_vec()),
+                    },
+                )
+                .unwrap();
+        };
+        publish_mla("mla_i8_p1", 101, &wire_v2_i8, (0..n_layers).collect());
+
+        let (insp_meta, insp_len) = store.inspect_latent_metadata_with_len("mla_i8_p1").unwrap();
+        assert_eq!(insp_len, wire_v2_i8.len());
+        assert_eq!(insp_meta.scope, MongrelKvScope::GenericMla);
+
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        let prep_i8 = sess
+            .prepare_page_with_mode(
+                &store,
+                "mla_i8_p1",
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-mla",
+                "deepseek-v2-lite",
+                None,
+                MongrelKvScope::GenericMla,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+                PagePrepareMode::EagerF32,
+            )
+            .unwrap();
+        assert_eq!(prep_i8.scope, MongrelKvScope::GenericMla);
+        assert!(!prep_i8.rebased);
+        assert_eq!(prep_i8.layers_k_f32.len(), n_layers as usize);
+        assert!(prep_i8.layers_v_f32.iter().all(|v| v.is_empty()));
+
+        // Nonzero RoPE rebase on MLA MUST fail closed.
+        assert!(sess
+            .prepare_page_with_mode(
+                &store,
+                "mla_i8_p1",
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-mla",
+                "deepseek-v2-lite",
+                None,
+                MongrelKvScope::GenericMla,
+                ExpectedPageQuant::MixedV2,
+                0,
+                16,
+                PagePrepareMode::EagerF32,
+            )
+            .is_err());
+
+        // Zero-delta singleton superpage preserves K-only 1-plane framing.
+        let sp = sess.compose_superpage(&[prep_i8], 16).unwrap();
+        let sp_meta = inspect_mongrel_kv_metadata(sp.raw_mongrel_kv_bytes()).unwrap();
+        assert_eq!(sp_meta.scope, MongrelKvScope::GenericMla);
+        assert_eq!(sp.raw_mongrel_kv_bytes().len(), wire_v2_i8.len());
+
+        // Historical 4-bit MLA page rejected by session by default, allowed with explicit override.
+        let raw_i4 = b"[mem:102] legacy mla i4".to_vec();
+        let man_i4 = MemoryPageManifest {
+            memory_id: 102,
+            revision_id: 102,
+            lineage_id: 102,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            content_hash: sha256_bytes_hex(&raw_i4),
+            source_byte_ranges: vec![(0, raw_i4.len())],
+            tokenizer_fingerprint: "tok-mla".into(),
+            token_ids: vec![1, 2],
+            embedder_fingerprint: "emb-mla".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "deepseek-v2-lite".into(),
+            layer_set: vec![0, 1, 2, 3],
+            shape: vec![4, n_tokens as usize, n_kv_heads as usize],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: "mla_i4_legacy".into(),
+            checksum: compute_combined_checksum(&raw_i4, Some(&wire_v2_i4)),
+            ..Default::default()
+        };
+        store
+            .stage_and_publish(
+                &man_i4,
+                &PagePayload {
+                    raw_bytes: raw_i4,
+                    latent_blob: Some(wire_v2_i4.clone()),
+                },
+            )
+            .unwrap();
+        assert!(sess
+            .prepare_page_with_mode(
+                &store,
+                "mla_i4_legacy",
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-mla",
+                "deepseek-v2-lite",
+                None,
+                MongrelKvScope::GenericMla,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+                PagePrepareMode::WireOnly,
+            )
+            .is_err());
+        sess.set_allow_mla_int4(true);
+        sess.prepare_page_with_mode(
+            &store,
+            "mla_i4_legacy",
+            1,
+            1,
+            1,
+            1,
+            100,
+            "tok-mla",
+            "deepseek-v2-lite",
+            None,
+            MongrelKvScope::GenericMla,
+            ExpectedPageQuant::MixedV2,
+            0,
+            0,
+            PagePrepareMode::WireOnly,
+        )
+        .unwrap();
+        // Toggling policy back off MUST NOT allow a stale warm hit!
+        sess.set_allow_mla_int4(false);
+        assert!(sess
+            .prepare_page_with_mode(
+                &store,
+                "mla_i4_legacy",
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-mla",
+                "deepseek-v2-lite",
+                None,
+                MongrelKvScope::GenericMla,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+                PagePrepareMode::WireOnly,
+            )
+            .is_err());
+
+        // 4. Negatives: non-empty v_data/v_scales on encode, non-zero v_bytes on wire, invalid max_blob_bytes.
+        let mut bad_v = blob_v2_i8.clone();
+        bad_v.layers[0].v_data = bad_v.layers[0].k_data.clone();
+        assert!(encode_mongrel_kv_blob_v2(&bad_v).is_err());
+        let mut bad_vlen = wire_v2_i8.clone();
+        bad_vlen[MONGREL_KV_HEADER_BYTES + 12..MONGREL_KV_HEADER_BYTES + 16]
+            .copy_from_slice(&4u32.to_le_bytes());
+        assert!(decode_mongrel_kv_blob(&bad_vlen).is_err());
+        assert!(inspect_mongrel_kv_metadata(&bad_vlen).is_err());
+        assert!(decode_mongrel_kv_blob_with_max_bytes(&wire_v2_i8, 0).is_err());
+        assert!(decode_mongrel_kv_blob_with_max_bytes(
+            &wire_v2_i8,
+            MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES + 1
+        )
+        .is_err());
+        assert_eq!(
+            decode_mongrel_kv_blob_with_max_bytes(
+                &wire_v2_i8,
+                MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES
+            )
+            .unwrap(),
+            blob_v2_i8
+        );
     }
 }

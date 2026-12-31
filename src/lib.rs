@@ -143,15 +143,19 @@ pub use memory_os::{
 };
 pub use memory_page::{
     compute_mem_chunk_token_spans_from_offsets, compute_mem_chunk_token_spans_with_tokenizer,
-    dequantize_mongrel_kv_bytes_to_f32, extract_mem_chunk_byte_spans,
-    invalidate_sync_report_kv_cache, parse_mongrel_kv_chunk_spans_csv,
-    parse_mongrel_kv_chunk_spans_json, reconcile_store_kv_cache_invalidations, sha256_bytes_hex,
-    validate_mongrel_kv_chunk_id, validate_mongrel_kv_chunk_spans, validate_mongrel_kv_wire_finite,
-    BranchAuthScope, BranchCheckpointHandle, BranchCheckpointState, BranchRestoreMode,
-    CacheVerificationMode, HybridBranchManager, MemoryPageManifest, MemoryPageStore,
-    MongrelKvAttnSculptConfig, MongrelKvAttnSculptRequest, MongrelKvChunkSpan, PagePayload,
-    PagePrepareMode, PageTransport, PrefixObservationClass, Stage0MaskedBranchSummary,
-    MAX_STAGE0_BRANCH_SUMMARY_CHARS, STAGE0_BRANCH_MASKER_PROVENANCE,
+    decode_mongrel_kv_blob_with_max_bytes, dequantize_mongrel_kv_bytes_to_f32,
+    encode_mongrel_kv_blob_v2_with_max_bytes, encode_mongrel_kv_blob_with_max_bytes,
+    extract_mem_chunk_byte_spans, invalidate_sync_report_kv_cache,
+    parse_mongrel_kv_chunk_spans_csv, parse_mongrel_kv_chunk_spans_json,
+    reconcile_store_kv_cache_invalidations, sha256_bytes_hex, validate_mla_production_metadata,
+    validate_mla_production_page, validate_mla_production_quant, validate_mongrel_kv_chunk_id,
+    validate_mongrel_kv_chunk_spans, validate_mongrel_kv_wire_finite, BranchAuthScope,
+    BranchCheckpointHandle, BranchCheckpointState, BranchRestoreMode, CacheVerificationMode,
+    HybridBranchManager, MemoryPageManifest, MemoryPageStore, MongrelKvAttnSculptConfig,
+    MongrelKvAttnSculptRequest, MongrelKvChunkSpan, PagePayload, PagePrepareMode, PageTransport,
+    PrefixObservationClass, Stage0MaskedBranchSummary, DEFAULT_MLA_QUANT,
+    MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES, MAX_STAGE0_BRANCH_SUMMARY_CHARS,
+    STAGE0_BRANCH_MASKER_PROVENANCE,
 };
 pub use multi_vec::{
     compare_single_vs_multi_vector, l2_normalize, maxsim_score, rank_multi_vector_pool,
