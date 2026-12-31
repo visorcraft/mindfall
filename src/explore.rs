@@ -374,6 +374,499 @@ impl AuthorizedTypedGraph {
         })
     }
 
+    /// Selective, seed-anchored authorized neighborhood loader shared between protocol
+    /// 1-hop graph expansion and compact 2-hop typed graph summaries.
+    ///
+    /// Replaces two full-corpus scans (`expand_one_hop` + `AuthorizedTypedGraph::load`)
+    /// with at most three batched `Condition::BitmapIn` edge queries (`SRC_MEMORY_ID` for
+    /// outgoing, `DST_MEMORY_ID` for hop-1 and hop-2 reverse blast radius) plus point
+    /// metadata authorization for only the unique incident endpoints.
+    ///
+    /// Returns `(typed_graph, authorized_node_ids, outgoing_weights_for_one_hop)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn load_for_protocol_neighborhood(
+        store: &MindfallStore,
+        tenant_id: i64,
+        repo_id: Option<i64>,
+        allowed_repos: Option<&HashSet<i64>>,
+        cutoff_ts: i64,
+        as_of_ts: Option<i64>,
+        snapshot: Option<Snapshot>,
+        expand_seeds: &[i64],
+        summary_seeds: &[i64],
+        reverse_depth: usize,
+    ) -> Result<(Self, HashSet<i64>, HashMap<i64, Vec<(i64, f64)>>)> {
+        let probe_ts = as_of_ts.unwrap_or(cutoff_ts);
+        let require_active = as_of_ts.is_none();
+
+        if !store.has_edges_table() || (expand_seeds.is_empty() && summary_seeds.is_empty()) {
+            return Ok((
+                Self {
+                    nodes: HashMap::new(),
+                    out_adj: HashMap::new(),
+                    in_adj: HashMap::new(),
+                },
+                HashSet::new(),
+                HashMap::new(),
+            ));
+        }
+
+        let mut all_out_seeds: Vec<i64> =
+            Vec::with_capacity(expand_seeds.len() + summary_seeds.len());
+        let mut seen_out_seed: HashSet<i64> =
+            HashSet::with_capacity(expand_seeds.len() + summary_seeds.len());
+        for &id in expand_seeds.iter().chain(summary_seeds.iter()) {
+            if seen_out_seed.insert(id) {
+                all_out_seeds.push(id);
+            }
+        }
+
+        let mut unique_summary_seeds: Vec<i64> = Vec::with_capacity(summary_seeds.len());
+        let mut summary_seed_set: HashSet<i64> = HashSet::with_capacity(summary_seeds.len());
+        for &id in summary_seeds {
+            if summary_seed_set.insert(id) {
+                unique_summary_seeds.push(id);
+            }
+        }
+
+        // 1. Batched BitmapIn(SRC) for expand_one_hop + direct callees of summary_seeds.
+        let out_edges = crate::retrieval::query_incident_edges_batched(
+            store,
+            edge_col::SRC_MEMORY_ID,
+            &all_out_seeds,
+            tenant_id,
+            repo_id,
+            allowed_repos,
+            probe_ts,
+            snapshot,
+        )?;
+
+        // 2. Batched BitmapIn(DST) for direct callers + depth-1 reverse blast radius.
+        let in_edges_hop1 = crate::retrieval::query_incident_edges_batched(
+            store,
+            edge_col::DST_MEMORY_ID,
+            &unique_summary_seeds,
+            tenant_id,
+            repo_id,
+            allowed_repos,
+            probe_ts,
+            snapshot,
+        )?;
+
+        // 3. Authorize all unique endpoints seen so far in one point-lookup batch.
+        let mut pending_nodes: Vec<i64> =
+            Vec::with_capacity(all_out_seeds.len() + out_edges.len() + in_edges_hop1.len());
+        let mut checked_nodes: HashSet<i64> =
+            HashSet::with_capacity(all_out_seeds.len() + out_edges.len() + in_edges_hop1.len());
+        for &id in &all_out_seeds {
+            if checked_nodes.insert(id) {
+                pending_nodes.push(id);
+            }
+        }
+        for e in out_edges.iter().chain(in_edges_hop1.iter()) {
+            if checked_nodes.insert(e.src_memory_id) {
+                pending_nodes.push(e.src_memory_id);
+            }
+            if checked_nodes.insert(e.dst_memory_id) {
+                pending_nodes.push(e.dst_memory_id);
+            }
+        }
+
+        let mut auth_meta = store.get_authorized_graph_nodes_at(
+            &pending_nodes,
+            tenant_id,
+            repo_id,
+            allowed_repos,
+            probe_ts,
+            require_active,
+            true,
+            snapshot,
+        )?;
+
+        // 4. Optional depth-2 reverse frontier for `summarize_hit_graph(..., max_depth=2)`.
+        let mut in_edges_hop2 = Vec::new();
+        if reverse_depth >= 2 && !in_edges_hop1.is_empty() {
+            let mut hop1_callers: Vec<i64> = Vec::new();
+            let mut seen_caller: HashSet<i64> = HashSet::new();
+            for e in &in_edges_hop1 {
+                if !is_caller_callee_kind(&e.edge_kind) {
+                    continue;
+                }
+                if !auth_meta.contains_key(&e.src_memory_id)
+                    || !auth_meta.contains_key(&e.dst_memory_id)
+                {
+                    continue;
+                }
+                // Nodes already in `summary_seed_set` already had all their incoming edges
+                // fetched in step 2.
+                if !summary_seed_set.contains(&e.src_memory_id)
+                    && seen_caller.insert(e.src_memory_id)
+                {
+                    hop1_callers.push(e.src_memory_id);
+                }
+            }
+            if !hop1_callers.is_empty() {
+                in_edges_hop2 = crate::retrieval::query_incident_edges_batched(
+                    store,
+                    edge_col::DST_MEMORY_ID,
+                    &hop1_callers,
+                    tenant_id,
+                    repo_id,
+                    allowed_repos,
+                    probe_ts,
+                    snapshot,
+                )?;
+                let mut hop2_new_nodes: Vec<i64> = Vec::new();
+                for e in &in_edges_hop2 {
+                    if checked_nodes.insert(e.src_memory_id) {
+                        hop2_new_nodes.push(e.src_memory_id);
+                    }
+                    if checked_nodes.insert(e.dst_memory_id) {
+                        hop2_new_nodes.push(e.dst_memory_id);
+                    }
+                }
+                if !hop2_new_nodes.is_empty() {
+                    let extra_meta = store.get_authorized_graph_nodes_at(
+                        &hop2_new_nodes,
+                        tenant_id,
+                        repo_id,
+                        allowed_repos,
+                        probe_ts,
+                        require_active,
+                        true,
+                        snapshot,
+                    )?;
+                    auth_meta.extend(extra_meta);
+                }
+            }
+        }
+
+        let mut nodes: HashMap<i64, NodeMeta> = HashMap::with_capacity(auth_meta.len());
+        let mut authorized_ids: HashSet<i64> = HashSet::with_capacity(auth_meta.len());
+        for (id, meta) in auth_meta {
+            authorized_ids.insert(id);
+            nodes.insert(
+                id,
+                NodeMeta {
+                    repo_id: meta.repo_id,
+                    symbol_path: meta.symbol_path,
+                    memory_kind: meta.memory_kind,
+                },
+            );
+        }
+
+        // Preserve original DB row order in `expand_outgoing` for bit-exact floating-point
+        // score accumulation matching `expand_one_hop`.
+        let mut expand_outgoing: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
+        for e in &out_edges {
+            if !authorized_ids.contains(&e.src_memory_id)
+                || !authorized_ids.contains(&e.dst_memory_id)
+            {
+                continue;
+            }
+            if e.weight.is_finite() && e.weight > 0.0 {
+                expand_outgoing
+                    .entry(e.src_memory_id)
+                    .or_default()
+                    .push((e.dst_memory_id, e.weight));
+            }
+        }
+
+        // Deduplicate edges across outgoing + hop1-in + hop2-in by primary key `edge_id`.
+        let mut out_adj: HashMap<i64, Vec<AdjEdge>> = HashMap::new();
+        let mut in_adj: HashMap<i64, Vec<AdjEdge>> = HashMap::new();
+        let mut seen_edge_ids: HashSet<i64> =
+            HashSet::with_capacity(out_edges.len() + in_edges_hop1.len() + in_edges_hop2.len());
+        for e in out_edges
+            .into_iter()
+            .chain(in_edges_hop1)
+            .chain(in_edges_hop2)
+        {
+            if !seen_edge_ids.insert(e.edge_id) {
+                continue;
+            }
+            if !authorized_ids.contains(&e.src_memory_id)
+                || !authorized_ids.contains(&e.dst_memory_id)
+            {
+                continue;
+            }
+            if !e.weight.is_finite() || e.weight <= 0.0 {
+                continue;
+            }
+            out_adj.entry(e.src_memory_id).or_default().push(AdjEdge {
+                peer_id: e.dst_memory_id,
+                edge_kind: e.edge_kind.clone(),
+                weight: e.weight,
+            });
+            in_adj.entry(e.dst_memory_id).or_default().push(AdjEdge {
+                peer_id: e.src_memory_id,
+                edge_kind: e.edge_kind,
+                weight: e.weight,
+            });
+        }
+
+        let sort_edges = |edges: &mut Vec<AdjEdge>| {
+            edges.sort_by(|a, b| {
+                b.weight
+                    .total_cmp(&a.weight)
+                    .then_with(|| a.peer_id.cmp(&b.peer_id))
+                    .then_with(|| a.edge_kind.cmp(&b.edge_kind))
+            });
+        };
+        for list in out_adj.values_mut() {
+            sort_edges(list);
+        }
+        for list in in_adj.values_mut() {
+            sort_edges(list);
+        }
+
+        Ok((
+            Self {
+                nodes,
+                out_adj,
+                in_adj,
+            },
+            authorized_ids,
+            expand_outgoing,
+        ))
+    }
+
+    /// Selective, seed-anchored authorized neighborhood loader for compound codebase
+    /// exploration (`explore_codebase` / `compile_evidence_bundle`).
+    ///
+    /// Replaces a full-corpus `AuthorizedTypedGraph::load` scan with bounded forward
+    /// (`SRC_MEMORY_ID`) and reverse (`DST_MEMORY_ID`) batched `Condition::BitmapIn`
+    /// BFS frontiers up to `max_depth.max(1)` hops plus point metadata authorization
+    /// for only the reached endpoints, preserving identical `summarize_hit_graph`
+    /// callers, callees, dependents, and call paths.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_for_explore(
+        store: &MindfallStore,
+        tenant_id: i64,
+        repo_id: Option<i64>,
+        allowed_repos: Option<&HashSet<i64>>,
+        cutoff_ts: i64,
+        as_of_ts: Option<i64>,
+        snapshot: Option<Snapshot>,
+        seed_ids: &[i64],
+        max_depth: usize,
+    ) -> Result<Self> {
+        let probe_ts = as_of_ts.unwrap_or(cutoff_ts);
+        let require_active = as_of_ts.is_none();
+
+        if !store.has_edges_table() || seed_ids.is_empty() {
+            return Ok(Self {
+                nodes: HashMap::new(),
+                out_adj: HashMap::new(),
+                in_adj: HashMap::new(),
+            });
+        }
+
+        let mut unique_seeds: Vec<i64> = Vec::with_capacity(seed_ids.len());
+        let mut seed_set: HashSet<i64> = HashSet::with_capacity(seed_ids.len());
+        for &id in seed_ids {
+            if seed_set.insert(id) {
+                unique_seeds.push(id);
+            }
+        }
+
+        let mut checked_nodes: HashSet<i64> = seed_set.clone();
+        let mut auth_meta = store.get_authorized_graph_nodes_at(
+            &unique_seeds,
+            tenant_id,
+            repo_id,
+            allowed_repos,
+            probe_ts,
+            require_active,
+            true,
+            snapshot,
+        )?;
+
+        let mut all_edges: Vec<crate::retrieval::EdgeRecord> = Vec::new();
+        let mut seen_edge_ids: HashSet<i64> = HashSet::new();
+
+        // Always fetch at least depth 1 in both directions for direct callers/callees.
+        let hops = max_depth.max(1);
+
+        // Forward BFS along SRC_MEMORY_ID (hop 0 = direct callees, hops 1..max_depth = call_paths).
+        let mut out_frontier: Vec<i64> = unique_seeds
+            .iter()
+            .copied()
+            .filter(|id| auth_meta.contains_key(id))
+            .collect();
+        let mut out_queried: HashSet<i64> = out_frontier.iter().copied().collect();
+        for hop in 0..hops {
+            if out_frontier.is_empty() {
+                break;
+            }
+            let edges = crate::retrieval::query_incident_edges_batched(
+                store,
+                edge_col::SRC_MEMORY_ID,
+                &out_frontier,
+                tenant_id,
+                repo_id,
+                allowed_repos,
+                probe_ts,
+                snapshot,
+            )?;
+            let mut new_nodes: Vec<i64> = Vec::new();
+            for e in &edges {
+                if checked_nodes.insert(e.src_memory_id) {
+                    new_nodes.push(e.src_memory_id);
+                }
+                if checked_nodes.insert(e.dst_memory_id) {
+                    new_nodes.push(e.dst_memory_id);
+                }
+            }
+            if !new_nodes.is_empty() {
+                let extra = store.get_authorized_graph_nodes_at(
+                    &new_nodes,
+                    tenant_id,
+                    repo_id,
+                    allowed_repos,
+                    probe_ts,
+                    require_active,
+                    true,
+                    snapshot,
+                )?;
+                auth_meta.extend(extra);
+            }
+            let mut next_frontier = Vec::new();
+            for e in edges {
+                let expand_next = hop + 1 < max_depth
+                    && is_call_path_kind(&e.edge_kind)
+                    && e.weight.is_finite()
+                    && e.weight > 0.0
+                    && auth_meta.contains_key(&e.src_memory_id)
+                    && auth_meta.contains_key(&e.dst_memory_id);
+                let dst = e.dst_memory_id;
+                if seen_edge_ids.insert(e.edge_id) {
+                    all_edges.push(e);
+                }
+                if expand_next && out_queried.insert(dst) {
+                    next_frontier.push(dst);
+                }
+            }
+            out_frontier = next_frontier;
+        }
+
+        // Reverse BFS along DST_MEMORY_ID (hop 0 = direct callers, hops 1..max_depth = dependents).
+        let mut in_frontier: Vec<i64> = unique_seeds
+            .iter()
+            .copied()
+            .filter(|id| auth_meta.contains_key(id))
+            .collect();
+        let mut in_queried: HashSet<i64> = in_frontier.iter().copied().collect();
+        for hop in 0..hops {
+            if in_frontier.is_empty() {
+                break;
+            }
+            let edges = crate::retrieval::query_incident_edges_batched(
+                store,
+                edge_col::DST_MEMORY_ID,
+                &in_frontier,
+                tenant_id,
+                repo_id,
+                allowed_repos,
+                probe_ts,
+                snapshot,
+            )?;
+            let mut new_nodes: Vec<i64> = Vec::new();
+            for e in &edges {
+                if checked_nodes.insert(e.src_memory_id) {
+                    new_nodes.push(e.src_memory_id);
+                }
+                if checked_nodes.insert(e.dst_memory_id) {
+                    new_nodes.push(e.dst_memory_id);
+                }
+            }
+            if !new_nodes.is_empty() {
+                let extra = store.get_authorized_graph_nodes_at(
+                    &new_nodes,
+                    tenant_id,
+                    repo_id,
+                    allowed_repos,
+                    probe_ts,
+                    require_active,
+                    true,
+                    snapshot,
+                )?;
+                auth_meta.extend(extra);
+            }
+            let mut next_frontier = Vec::new();
+            for e in edges {
+                let expand_next = hop + 1 < max_depth
+                    && is_caller_callee_kind(&e.edge_kind)
+                    && e.weight.is_finite()
+                    && e.weight > 0.0
+                    && auth_meta.contains_key(&e.src_memory_id)
+                    && auth_meta.contains_key(&e.dst_memory_id);
+                let src = e.src_memory_id;
+                if seen_edge_ids.insert(e.edge_id) {
+                    all_edges.push(e);
+                }
+                if expand_next && in_queried.insert(src) {
+                    next_frontier.push(src);
+                }
+            }
+            in_frontier = next_frontier;
+        }
+
+        let mut nodes: HashMap<i64, NodeMeta> = HashMap::with_capacity(auth_meta.len());
+        for (id, meta) in auth_meta {
+            nodes.insert(
+                id,
+                NodeMeta {
+                    repo_id: meta.repo_id,
+                    symbol_path: meta.symbol_path,
+                    memory_kind: meta.memory_kind,
+                },
+            );
+        }
+
+        let mut out_adj: HashMap<i64, Vec<AdjEdge>> = HashMap::new();
+        let mut in_adj: HashMap<i64, Vec<AdjEdge>> = HashMap::new();
+        for e in all_edges {
+            if !nodes.contains_key(&e.src_memory_id) || !nodes.contains_key(&e.dst_memory_id) {
+                continue;
+            }
+            if !e.weight.is_finite() || e.weight <= 0.0 {
+                continue;
+            }
+            out_adj.entry(e.src_memory_id).or_default().push(AdjEdge {
+                peer_id: e.dst_memory_id,
+                edge_kind: e.edge_kind.clone(),
+                weight: e.weight,
+            });
+            in_adj.entry(e.dst_memory_id).or_default().push(AdjEdge {
+                peer_id: e.src_memory_id,
+                edge_kind: e.edge_kind,
+                weight: e.weight,
+            });
+        }
+
+        let sort_edges = |edges: &mut Vec<AdjEdge>| {
+            edges.sort_by(|a, b| {
+                b.weight
+                    .total_cmp(&a.weight)
+                    .then_with(|| a.peer_id.cmp(&b.peer_id))
+                    .then_with(|| a.edge_kind.cmp(&b.edge_kind))
+            });
+        };
+        for list in out_adj.values_mut() {
+            sort_edges(list);
+        }
+        for list in in_adj.values_mut() {
+            sort_edges(list);
+        }
+
+        Ok(Self {
+            nodes,
+            out_adj,
+            in_adj,
+        })
+    }
+
     fn make_ref(&self, id: i64, edge_kind: &str, hops: usize) -> Option<ExploreNodeRef> {
         let meta = self.nodes.get(&id)?;
         Some(ExploreNodeRef {
@@ -384,6 +877,17 @@ impl AuthorizedTypedGraph {
             edge_kind: edge_kind.to_string(),
             hops,
         })
+    }
+
+    /// Inspect lightweight cached metadata for an authorized node without fetching
+    /// the full `MemoryRecord` content from MongrelDB.
+    pub(crate) fn node_meta(&self, id: i64) -> Option<(i64, &str, &str)> {
+        let meta = self.nodes.get(&id)?;
+        Some((
+            meta.repo_id,
+            meta.symbol_path.as_str(),
+            meta.memory_kind.as_str(),
+        ))
     }
 }
 
@@ -434,6 +938,96 @@ impl HitGraphInfo {
         }
         Some(parts.join(" | "))
     }
+}
+
+/// Compute only the fields needed by `HitGraphInfo::to_compact_line()` (`callers`, `callees`,
+/// and reverse-BFS `dependents`) without computing unused forward `call_paths`.
+pub(crate) fn summarize_hit_graph_compact_line(
+    graph: &AuthorizedTypedGraph,
+    seed_id: i64,
+    max_depth: usize,
+    max_blast_radius: usize,
+) -> Option<String> {
+    if !graph.nodes.contains_key(&seed_id) {
+        return None;
+    }
+
+    let mut callers = Vec::new();
+    let mut seen_callers = HashSet::new();
+    if let Some(edges) = graph.in_adj.get(&seed_id) {
+        for e in edges {
+            if callers.len() >= MAX_DIRECT_REFS {
+                break;
+            }
+            if is_caller_callee_kind(&e.edge_kind)
+                && e.peer_id != seed_id
+                && seen_callers.insert(e.peer_id)
+            {
+                if let Some(r) = graph.make_ref(e.peer_id, &e.edge_kind, 1) {
+                    callers.push(r);
+                }
+            }
+        }
+    }
+
+    let mut callees = Vec::new();
+    let mut seen_callees = HashSet::new();
+    if let Some(edges) = graph.out_adj.get(&seed_id) {
+        for e in edges {
+            if callees.len() >= MAX_DIRECT_REFS {
+                break;
+            }
+            if (is_caller_callee_kind(&e.edge_kind) || e.edge_kind == "defines")
+                && e.peer_id != seed_id
+                && seen_callees.insert(e.peer_id)
+            {
+                if let Some(r) = graph.make_ref(e.peer_id, &e.edge_kind, 1) {
+                    callees.push(r);
+                }
+            }
+        }
+    }
+
+    let mut dependents = Vec::new();
+    if max_depth > 0 && max_blast_radius > 0 {
+        let mut visited: HashSet<i64> = HashSet::new();
+        visited.insert(seed_id);
+        let mut queue: VecDeque<(i64, usize)> = VecDeque::new();
+        queue.push_back((seed_id, 0));
+        while let Some((node, depth)) = queue.pop_front() {
+            if depth >= max_depth || dependents.len() >= max_blast_radius {
+                continue;
+            }
+            let Some(edges) = graph.in_adj.get(&node) else {
+                continue;
+            };
+            for e in edges {
+                if dependents.len() >= max_blast_radius {
+                    break;
+                }
+                if !is_caller_callee_kind(&e.edge_kind) {
+                    continue;
+                }
+                if visited.insert(e.peer_id) {
+                    let next_depth = depth + 1;
+                    if let Some(r) = graph.make_ref(e.peer_id, &e.edge_kind, next_depth) {
+                        dependents.push(r);
+                        if next_depth < max_depth {
+                            queue.push_back((e.peer_id, next_depth));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    HitGraphInfo {
+        callers,
+        callees,
+        dependents,
+        call_paths: Vec::new(),
+    }
+    .to_compact_line()
 }
 
 /// Compute callers, callees, shortest forward call paths, and bounded reverse blast radius for `seed_id`.
@@ -691,7 +1285,8 @@ pub fn explore_codebase(
         }
     }
 
-    let graph = AuthorizedTypedGraph::load(
+    let seed_ids: Vec<i64> = ranked.iter().map(|(rec, _)| rec.id).collect();
+    let graph = AuthorizedTypedGraph::load_for_explore(
         store,
         req.tenant_id,
         req.repo_id,
@@ -699,6 +1294,8 @@ pub fn explore_codebase(
         req.now_ns,
         req.as_of_ts,
         snap,
+        &seed_ids,
+        max_depth,
     )?;
 
     let mut blast_union: HashSet<i64> = HashSet::new();

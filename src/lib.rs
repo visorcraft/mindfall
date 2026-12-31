@@ -64,8 +64,9 @@ pub use attribution::{
     RawAttributionWeight, SpanAttribution,
 };
 pub use batch_replay::{
-    execute_batch_replay_request, run_batch_exec_jsonl, BatchReplayRequest, BatchReplayResponse,
-    SimulatedMutationOutcome,
+    execute_batch_replay_request, execute_batch_replay_request_traced, run_batch_exec_jsonl,
+    run_batch_exec_jsonl_traced, BatchReplayRequest, BatchReplayResponse, SimulatedMutationOutcome,
+    TracedBatchReplayResponse,
 };
 pub use canary::{
     default_canary_20_questions, run_canary_suite, run_canary_suite_with_embedder, AnswerCache,

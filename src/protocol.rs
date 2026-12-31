@@ -1185,18 +1185,33 @@ pub struct NeighborSpan {
 }
 
 /// Per-stage wall-clock timing and decision telemetry for `<mem_query>` execution.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct QueryTraceMetrics {
     pub embed_ms: f64,
     pub search_ms: f64,
     pub row_fetch_ms: f64,
     pub rerank_ms: f64,
     pub parent_window_ms: f64,
+    pub graph_load_ms: f64,
+    pub graph_traverse_ms: f64,
+    pub graph_attach_ms: f64,
+    pub graph_summary_ms: f64,
     pub stats_ms: f64,
     pub format_ms: f64,
     pub stage1_candidates: usize,
     pub prefetch_merged: usize,
     pub stage2_used: bool,
+    #[serde(default)]
+    pub hot_lookup_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_fallback_reason: Option<String>,
+    #[serde(default)]
+    pub rls_cache_hit: bool,
+    #[serde(default)]
+    pub rls_rows_evaluated: usize,
+    #[serde(default)]
+    pub authorization_ms: f64,
 }
 
 /// Single retrieved memory hit with deterministic citation metadata.
@@ -3080,7 +3095,7 @@ impl<'a> ProtocolExecutor<'a> {
         q: &MemQueryOp,
         prefetched_ids: &[i64],
     ) -> Result<ProtocolOutcome> {
-        let (outcome, _) = self.execute_query_traced_inner(q, prefetched_ids, &[])?;
+        let (outcome, _) = self.execute_query_traced_body(q, prefetched_ids, &[])?;
         Ok(outcome)
     }
 
@@ -3091,7 +3106,7 @@ impl<'a> ProtocolExecutor<'a> {
         q: &MemQueryOp,
         prefetched_row_ids: &[RowId],
     ) -> Result<ProtocolOutcome> {
-        let (outcome, _) = self.execute_query_traced_inner(q, &[], prefetched_row_ids)?;
+        let (outcome, _) = self.execute_query_traced_body(q, &[], prefetched_row_ids)?;
         Ok(outcome)
     }
 
@@ -3106,6 +3121,24 @@ impl<'a> ProtocolExecutor<'a> {
     }
 
     fn execute_query_traced_inner(
+        &self,
+        q: &MemQueryOp,
+        prefetched_ids: &[i64],
+        prefetched_row_ids: &[RowId],
+    ) -> Result<(ProtocolOutcome, QueryTraceMetrics)> {
+        let (result, db_trace) = mongreldb_core::trace::QueryTrace::capture(|| {
+            self.execute_query_traced_body(q, prefetched_ids, prefetched_row_ids)
+        });
+        let (outcome, mut trace) = result?;
+        trace.hot_lookup_hit = db_trace.hot_lookup_hit;
+        trace.hot_fallback_reason = db_trace.hot_fallback_reason.map(str::to_string);
+        trace.rls_cache_hit = db_trace.rls_cache_hit;
+        trace.rls_rows_evaluated = db_trace.rls_rows_evaluated;
+        trace.authorization_ms = db_trace.authorization_nanos as f64 / 1_000_000.0;
+        Ok((outcome, trace))
+    }
+
+    fn execute_query_traced_body(
         &self,
         q: &MemQueryOp,
         prefetched_ids: &[i64],
@@ -3555,33 +3588,76 @@ impl<'a> ProtocolExecutor<'a> {
         {
             // Include both primary hits AND constituent sibling parts as graph seeds so edges
             // attached to `#part0` remain reachable when `#part1` wins retrieval (P0-02).
+            let t_graph_prep = Instant::now();
             let mut seeds: Vec<(i64, f64)> = Vec::new();
+            let mut expand_seed_ids: Vec<i64> = Vec::new();
+            let mut summary_seed_ids: Vec<i64> = Vec::with_capacity(enrich_count);
             for h in cited.iter().take(enrich_count) {
+                summary_seed_ids.push(h.id);
                 let w = if h.score.is_finite() {
                     h.score.max(1e-6)
                 } else {
                     1e-6
                 };
                 seeds.push((h.id, w));
+                expand_seed_ids.push(h.id);
                 for nb in &h.neighbors {
                     if is_same_symbol_constituent_neighbor(h, nb) {
                         seeds.push((nb.id, w));
+                        expand_seed_ids.push(nb.id);
                     }
                 }
             }
-            let graph_filter = crate::retrieval::GraphAuthFilter::new(
-                self.ctx.tenant_id,
-                repo_id,
-                self.ctx.now_ns,
-                as_of_ts,
-            )
-            .with_read_snapshot(self.ctx.read_snapshot);
-            let graph_hits =
-                crate::retrieval::expand_one_hop(self.store, &seeds, &graph_filter, 16)?;
+            let prep_ms = t_graph_prep.elapsed().as_secs_f64() * 1000.0;
+
+            let t_graph_load = Instant::now();
+            let (typed_graph, authorized_nodes, expand_outgoing) =
+                crate::explore::AuthorizedTypedGraph::load_for_protocol_neighborhood(
+                    self.store,
+                    self.ctx.tenant_id,
+                    repo_id,
+                    self.ctx.allowed_repos.as_ref(),
+                    self.ctx.now_ns,
+                    as_of_ts,
+                    self.ctx.read_snapshot,
+                    &expand_seed_ids,
+                    &summary_seed_ids,
+                    2,
+                )?;
+            trace.graph_load_ms = t_graph_load.elapsed().as_secs_f64() * 1000.0;
+
+            let t_graph_trav = Instant::now();
+            let graph_hits = crate::retrieval::score_one_hop_from_edges(
+                &seeds,
+                &authorized_nodes,
+                &expand_outgoing,
+                16,
+            );
+            trace.graph_traverse_ms = prep_ms + t_graph_trav.elapsed().as_secs_f64() * 1000.0;
+
+            let t_graph_attach = Instant::now();
             let mut attached = 0usize;
             for gh in graph_hits {
                 if attached >= 4 {
                     break;
+                }
+                if emitted_ids.contains(&gh.memory_id) {
+                    continue;
+                }
+                // Pre-filter using already-loaded authorized graph node metadata so
+                // structural `file` stubs, unauthorized repos, and prefix mismatches
+                // never incur wasted `get_memory_at` point lookups.
+                if let Some((node_repo_id, node_symbol_path, node_kind)) =
+                    typed_graph.node_meta(gh.memory_id)
+                {
+                    if node_kind == "file" || !self.ctx.is_repo_authorized(node_repo_id) {
+                        continue;
+                    }
+                    if let Some(ref pfx) = q.prefix {
+                        if !node_symbol_path.starts_with(pfx.as_str()) {
+                            continue;
+                        }
+                    }
                 }
                 let Some(rec) = self
                     .store
@@ -3608,20 +3684,14 @@ impl<'a> ProtocolExecutor<'a> {
                 });
                 attached += 1;
             }
-            let typed_graph = crate::explore::AuthorizedTypedGraph::load(
-                self.store,
-                self.ctx.tenant_id,
-                repo_id,
-                self.ctx.allowed_repos.as_ref(),
-                self.ctx.now_ns,
-                as_of_ts,
-                self.ctx.read_snapshot,
-            )?;
+            trace.graph_attach_ms = t_graph_attach.elapsed().as_secs_f64() * 1000.0;
+
+            let t_graph_summary = Instant::now();
             for hit in cited.iter_mut().take(enrich_count) {
                 hit.graph_summary =
-                    crate::explore::summarize_hit_graph(&typed_graph, hit.id, 2, 12)
-                        .to_compact_line();
+                    crate::explore::summarize_hit_graph_compact_line(&typed_graph, hit.id, 2, 12);
             }
+            trace.graph_summary_ms = t_graph_summary.elapsed().as_secs_f64() * 1000.0;
         }
 
         if let EvidenceFormat::MatchCentered { max_tokens } = self.ctx.evidence_format {

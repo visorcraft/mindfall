@@ -67,8 +67,115 @@ impl EdgeRecord {
             _ => String::new(),
         };
         let weight = match row.columns.get(&edge_col::WEIGHT) {
-            Some(Value::Float64(v)) => *v,
-            _ => 1.0,
+            Some(Value::Float64(v)) if v.is_finite() && *v > 0.0 => *v,
+            _ => return None,
+        };
+        let valid_from_ts = match row.columns.get(&edge_col::VALID_FROM_TS) {
+            Some(Value::Int64(v)) => *v,
+            _ => 0,
+        };
+        let valid_to_ts = match row.columns.get(&edge_col::VALID_TO_TS) {
+            Some(Value::Int64(v)) => *v,
+            _ => VALID_OPEN_END,
+        };
+        Some(Self {
+            edge_id,
+            tenant_id,
+            repo_id,
+            src_memory_id,
+            dst_memory_id,
+            edge_kind,
+            weight,
+            valid_from_ts,
+            valid_to_ts,
+        })
+    }
+
+    /// Strict fail-closed decoder used when temporal eligibility is checked on the
+    /// returned row (unmasked path): NEVER defaults missing or masked `weight`,
+    /// `edge_kind`, `valid_from_ts`, or `valid_to_ts`.
+    pub(crate) fn from_row_strict(row: &Row) -> Option<Self> {
+        let edge_id = match row.columns.get(&edge_col::EDGE_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let tenant_id = match row.columns.get(&edge_col::TENANT_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let repo_id = match row.columns.get(&edge_col::REPO_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let src_memory_id = match row.columns.get(&edge_col::SRC_MEMORY_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let dst_memory_id = match row.columns.get(&edge_col::DST_MEMORY_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let edge_kind = match row.columns.get(&edge_col::EDGE_KIND)? {
+            Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+            _ => return None,
+        };
+        let weight = match row.columns.get(&edge_col::WEIGHT)? {
+            Value::Float64(v) if v.is_finite() && *v > 0.0 => *v,
+            _ => return None,
+        };
+        let valid_from_ts = match row.columns.get(&edge_col::VALID_FROM_TS)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let valid_to_ts = match row.columns.get(&edge_col::VALID_TO_TS)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        Some(Self {
+            edge_id,
+            tenant_id,
+            repo_id,
+            src_memory_id,
+            dst_memory_id,
+            edge_kind,
+            weight,
+            valid_from_ts,
+            valid_to_ts,
+        })
+    }
+
+    /// Strict decoder for rows whose temporal range was already enforced inside MongrelDB
+    /// pre-masking (active-principal path). Never defaults masked `weight` or `edge_kind`,
+    /// while preserving rows whose `valid_from_ts`/`valid_to_ts` were masked to `Null`
+    /// *after* passing the DB temporal predicate.
+    pub(crate) fn from_row_db_temporal_filtered(row: &Row) -> Option<Self> {
+        let edge_id = match row.columns.get(&edge_col::EDGE_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let tenant_id = match row.columns.get(&edge_col::TENANT_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let repo_id = match row.columns.get(&edge_col::REPO_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let src_memory_id = match row.columns.get(&edge_col::SRC_MEMORY_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let dst_memory_id = match row.columns.get(&edge_col::DST_MEMORY_ID)? {
+            Value::Int64(v) => *v,
+            _ => return None,
+        };
+        let edge_kind = match row.columns.get(&edge_col::EDGE_KIND)? {
+            Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+            _ => return None,
+        };
+        let weight = match row.columns.get(&edge_col::WEIGHT)? {
+            Value::Float64(v) if v.is_finite() && *v > 0.0 => *v,
+            _ => return None,
         };
         let valid_from_ts = match row.columns.get(&edge_col::VALID_FROM_TS) {
             Some(Value::Int64(v)) => *v,
@@ -346,33 +453,168 @@ fn load_authorized_adjacency(
     Ok(adj)
 }
 
-/// Authorized 1-hop graph expansion from `seeds` (`(memory_id, seed_score)`).
+/// Maximum number of endpoint values per `Condition::BitmapIn` batch (matches
+/// `mongreldb_core::query::MAX_SET_MEMBERS`).
+const BITMAP_IN_BATCH_LIMIT: usize = 65_536;
+
+/// Query incident edges matching `endpoint_col IN endpoint_ids` using existing
+/// `idx_edge_src` / `idx_edge_dst` bitmap indexes instead of scanning the entire
+/// `memory_edges` table.
 ///
-/// Enforces tenant, repo, temporal validity, and RLS *before* traversing any edge.
-pub fn expand_one_hop(
+/// Security & masking guarantee:
+/// - When `store.has_active_principal()` is `true`, temporal predicates (`VALID_FROM_TS`,
+///   `VALID_TO_TS`) stay inside the MongrelDB query so they evaluate on unmasked underlying
+///   values BEFORE column masking and enforce identical column grants.
+/// - When `store.has_active_principal()` is `false`, MongrelDB guarantees no masks apply
+///   (secured tables reject unauthenticated reads with `AuthRequired`), so we execute a
+///   pure-Bitmap query and apply strict fail-closed `EdgeRecord::from_row_strict` plus
+///   inclusive temporal bounds `[valid_from_ts <= probe_ts <= valid_to_ts]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_incident_edges_batched(
     store: &MindfallStore,
-    seeds: &[(i64, f64)],
-    filter: &GraphAuthFilter,
-    limit: usize,
-) -> Result<Vec<GraphHit>> {
-    if seeds.is_empty() || limit == 0 {
+    endpoint_col: u16,
+    endpoint_ids: &[i64],
+    tenant_id: i64,
+    repo_id: Option<i64>,
+    allowed_repos: Option<&HashSet<i64>>,
+    probe_ts: i64,
+    snapshot: Option<mongreldb_core::Snapshot>,
+) -> Result<Vec<EdgeRecord>> {
+    if !store.has_edges_table() || endpoint_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let allowed_nodes = load_authorized_node_set(store, filter)?;
-    let adj = load_authorized_adjacency(store, filter, &allowed_nodes)?;
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(endpoint_ids.len());
+    let mut seen_ids: HashSet<i64> = HashSet::with_capacity(endpoint_ids.len());
+    for &id in endpoint_ids {
+        if seen_ids.insert(id) {
+            unique_ids.push(id);
+        }
+    }
 
+    let active_principal = store.has_active_principal();
+    let unmasked_proj = [
+        edge_col::EDGE_ID,
+        edge_col::TENANT_ID,
+        edge_col::REPO_ID,
+        edge_col::SRC_MEMORY_ID,
+        edge_col::DST_MEMORY_ID,
+        edge_col::EDGE_KIND,
+        edge_col::WEIGHT,
+        edge_col::VALID_FROM_TS,
+        edge_col::VALID_TO_TS,
+    ];
+    let mut out = Vec::new();
+    let mut seen_edge_ids: HashSet<i64> = HashSet::new();
+
+    for chunk in unique_ids.chunks(BITMAP_IN_BATCH_LIMIT) {
+        let mut conditions = vec![
+            Condition::BitmapIn {
+                column_id: endpoint_col,
+                values: chunk
+                    .iter()
+                    .map(|&id| Value::Int64(id).encode_key())
+                    .collect(),
+            },
+            Condition::BitmapEq {
+                column_id: edge_col::TENANT_ID,
+                value: tenant_id.to_be_bytes().to_vec(),
+            },
+        ];
+        if let Some(rid) = repo_id {
+            conditions.push(Condition::BitmapEq {
+                column_id: edge_col::REPO_ID,
+                value: rid.to_be_bytes().to_vec(),
+            });
+        }
+        if active_principal {
+            conditions.push(Condition::Range {
+                column_id: edge_col::VALID_FROM_TS,
+                lo: i64::MIN,
+                hi: probe_ts,
+            });
+            conditions.push(Condition::Range {
+                column_id: edge_col::VALID_TO_TS,
+                lo: probe_ts,
+                hi: i64::MAX,
+            });
+        }
+
+        let query = Query {
+            conditions,
+            limit: None,
+            offset: 0,
+        };
+        let rows = store.query_for_current_principal_at(
+            MEMORY_EDGES_TABLE,
+            &query,
+            if active_principal {
+                None
+            } else {
+                Some(&unmasked_proj)
+            },
+            snapshot,
+        )?;
+        for row in &rows {
+            let edge = if active_principal {
+                let Some(e) = EdgeRecord::from_row_db_temporal_filtered(row) else {
+                    continue;
+                };
+                e
+            } else {
+                let Some(e) = EdgeRecord::from_row_strict(row) else {
+                    continue;
+                };
+                if e.valid_from_ts > probe_ts || e.valid_to_ts < probe_ts {
+                    continue;
+                }
+                e
+            };
+            if edge.tenant_id != tenant_id {
+                continue;
+            }
+            if let Some(req_repo) = repo_id {
+                if edge.repo_id != req_repo {
+                    continue;
+                }
+            }
+            if let Some(allowed) = allowed_repos {
+                if !allowed.contains(&edge.repo_id) {
+                    continue;
+                }
+            }
+            if seen_edge_ids.insert(edge.edge_id) {
+                out.push(edge);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Pure one-hop score computation over already-authorized nodes and outgoing edge lists.
+///
+/// Preserves exact normalization, duplicate-seed contributions, seed exclusion, and
+/// deterministic descending-score / ascending-memory-id ordering.
+pub(crate) fn score_one_hop_from_edges(
+    seeds: &[(i64, f64)],
+    authorized_nodes: &HashSet<i64>,
+    outgoing_by_src: &HashMap<i64, Vec<(i64, f64)>>,
+    limit: usize,
+) -> Vec<GraphHit> {
+    if seeds.is_empty() || limit == 0 {
+        return Vec::new();
+    }
     let seed_set: HashSet<i64> = seeds
         .iter()
         .map(|(id, _)| *id)
-        .filter(|id| allowed_nodes.contains(id))
+        .filter(|id| authorized_nodes.contains(id))
         .collect();
 
     let mut scores: HashMap<i64, f64> = HashMap::new();
     for &(src, seed_score) in seeds {
-        if !allowed_nodes.contains(&src) || !seed_score.is_finite() || seed_score <= 0.0 {
+        if !authorized_nodes.contains(&src) || !seed_score.is_finite() || seed_score <= 0.0 {
             continue;
         }
-        let Some(neighbors) = adj.get(&src) else {
+        let Some(neighbors) = outgoing_by_src.get(&src) else {
             continue;
         };
         let total_w: f64 = neighbors.iter().map(|(_, w)| *w).sum();
@@ -401,7 +643,109 @@ pub fn expand_one_hop(
             .then_with(|| a.memory_id.cmp(&b.memory_id))
     });
     hits.truncate(limit);
-    Ok(hits)
+    hits
+}
+
+/// Authorized 1-hop graph expansion from `seeds` (`(memory_id, seed_score)`).
+///
+/// Enforces tenant, repo, temporal validity, and RLS *before* traversing any edge,
+/// using indexed `BitmapIn(SRC_MEMORY_ID)` edge lookups and point endpoint authorization
+/// rather than full-table scans of `memories` and `memory_edges`.
+pub fn expand_one_hop(
+    store: &MindfallStore,
+    seeds: &[(i64, f64)],
+    filter: &GraphAuthFilter,
+    limit: usize,
+) -> Result<Vec<GraphHit>> {
+    if seeds.is_empty() || limit == 0 || !store.has_edges_table() {
+        return Ok(Vec::new());
+    }
+    let probe_ts = filter.as_of_ts.unwrap_or(filter.cutoff_ts);
+    let require_active = filter.as_of_ts.is_none();
+
+    let mut seed_ids: Vec<i64> = Vec::with_capacity(seeds.len());
+    let mut seen_seed: HashSet<i64> = HashSet::with_capacity(seeds.len());
+    for &(src, _) in seeds {
+        if seen_seed.insert(src) {
+            seed_ids.push(src);
+        }
+    }
+
+    let raw_edges = query_incident_edges_batched(
+        store,
+        edge_col::SRC_MEMORY_ID,
+        &seed_ids,
+        filter.tenant_id,
+        filter.repo_id,
+        None,
+        probe_ts,
+        filter.read_snapshot,
+    )?;
+
+    let kind_filter: Option<HashSet<&str>> = filter
+        .allowed_kinds
+        .as_ref()
+        .map(|ks| ks.iter().map(String::as_str).collect());
+
+    let mut endpoint_ids: Vec<i64> = Vec::with_capacity(seed_ids.len() + raw_edges.len());
+    let mut seen_ep: HashSet<i64> = HashSet::with_capacity(seed_ids.len() + raw_edges.len());
+    for &id in &seed_ids {
+        if seen_ep.insert(id) {
+            endpoint_ids.push(id);
+        }
+    }
+    for e in &raw_edges {
+        if let Some(ref kinds) = kind_filter {
+            if !kinds.contains(e.edge_kind.as_str()) {
+                continue;
+            }
+        }
+        if seen_ep.insert(e.src_memory_id) {
+            endpoint_ids.push(e.src_memory_id);
+        }
+        if seen_ep.insert(e.dst_memory_id) {
+            endpoint_ids.push(e.dst_memory_id);
+        }
+    }
+
+    let authorized_map = store.get_authorized_graph_nodes_at(
+        &endpoint_ids,
+        filter.tenant_id,
+        filter.repo_id,
+        None,
+        probe_ts,
+        require_active,
+        false,
+        filter.read_snapshot,
+    )?;
+    let authorized_nodes: HashSet<i64> = authorized_map.keys().copied().collect();
+
+    let mut outgoing: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
+    for e in raw_edges {
+        if let Some(ref kinds) = kind_filter {
+            if !kinds.contains(e.edge_kind.as_str()) {
+                continue;
+            }
+        }
+        if !authorized_nodes.contains(&e.src_memory_id)
+            || !authorized_nodes.contains(&e.dst_memory_id)
+        {
+            continue;
+        }
+        if e.weight.is_finite() && e.weight > 0.0 {
+            outgoing
+                .entry(e.src_memory_id)
+                .or_default()
+                .push((e.dst_memory_id, e.weight));
+        }
+    }
+
+    Ok(score_one_hop_from_edges(
+        seeds,
+        &authorized_nodes,
+        &outgoing,
+        limit,
+    ))
 }
 
 /// Authorized bounded Personalized PageRank (PPR) expansion from `seeds`.

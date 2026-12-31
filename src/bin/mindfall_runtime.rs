@@ -388,6 +388,9 @@ fn print_usage() {
         "  --exec-span <XML>     Execute a single Approach 1 control span and print <mem_result>"
     );
     println!("  --batch-exec-jsonl    Run persistent JSONL replay worker over stdin/stdout (P3.1)");
+    println!(
+        "  --trace-metrics       Attach per-stage query_trace timings to --batch-exec-jsonl output"
+    );
     println!("  --scripted <TEXT>     Run mid-stream interception loop with ScriptedLlamaBackend");
     println!("  --prompt <TEXT>       Single-turn prompt text (default: \"Mindfall session\")");
     println!("  --repl                Run interactive multi-turn REPL over stdin/stdout");
@@ -561,6 +564,7 @@ struct CliArgs {
     ledger_hmac_key_env: Option<String>,
     exec_span: Option<String>,
     batch_exec_jsonl: bool,
+    trace_metrics: bool,
     scripted: Option<String>,
     prompt: String,
     prompt_explicit: bool,
@@ -717,6 +721,7 @@ where
         ledger_hmac_key_env: None,
         exec_span: None,
         batch_exec_jsonl: false,
+        trace_metrics: false,
         scripted: None,
         prompt: "Mindfall session".into(),
         prompt_explicit: false,
@@ -1531,6 +1536,9 @@ where
             }
             "--batch-exec-jsonl" => {
                 cli.batch_exec_jsonl = true;
+            }
+            "--trace-metrics" => {
+                cli.trace_metrics = true;
             }
             "--scripted" => {
                 cli.scripted = Some(args.next().ok_or("--scripted requires text")?);
@@ -5749,6 +5757,10 @@ fn main() {
         };
         match json_out {
             Ok(json) => {
+                if let Err(e) = store.checkpoint() {
+                    eprintln!("ingest-repo checkpoint error: {e}");
+                    process::exit(1);
+                }
                 println!("{json}");
                 if !cli.consolidate
                     && !cli.canary
@@ -5836,7 +5848,6 @@ fn main() {
                         }
                     }
                 }
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
                 if let Some(ref scip_path) = cli.import_scip {
                     match import_scip_file(
                         &store,
@@ -5846,6 +5857,11 @@ fn main() {
                         cli.now_ns,
                     ) {
                         Ok(rep) => {
+                            if let Err(e) = store.checkpoint() {
+                                eprintln!("sync-repo+import-scip checkpoint error: {e}");
+                                process::exit(1);
+                            }
+                            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
                             println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                         }
                         Err(e) => {
@@ -5853,6 +5869,12 @@ fn main() {
                             process::exit(1);
                         }
                     }
+                } else {
+                    if let Err(e) = store.checkpoint() {
+                        eprintln!("sync-repo checkpoint error: {e}");
+                        process::exit(1);
+                    }
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
                 }
                 if !cli.consolidate
                     && !cli.canary
@@ -5874,6 +5896,10 @@ fn main() {
         if cli.sync_repo.is_none() {
             match import_scip_file(&store, scip_path, cli.tenant_id, cli.repo_id, cli.now_ns) {
                 Ok(rep) => {
+                    if let Err(e) = store.checkpoint() {
+                        eprintln!("import-scip checkpoint error: {e}");
+                        process::exit(1);
+                    }
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                 }
                 Err(e) => {
@@ -5910,6 +5936,11 @@ fn main() {
                         + rep.chunks_superseded
                         + rep.chunks_renamed
                         + rep.chunks_deleted;
+                    if changed > 0 {
+                        if let Err(e) = store.checkpoint() {
+                            eprintln!("[mindfall] warning: initial repo checkpoint failed: {e}");
+                        }
+                    }
                     eprintln!(
                         "[mindfall] synced repo {} (files={}, changed={}, unchanged={})",
                         repo_path.display(),
@@ -6373,26 +6404,44 @@ fn main() {
     if cli.batch_exec_jsonl {
         let stdin = io::stdin();
         let stdout = io::stdout();
-        match mindfall::batch_replay::run_batch_exec_jsonl_with_options(
-            stdin.lock(),
-            stdout.lock(),
-            &store,
-            Some(embedder),
-            reranker.clone(),
-            cli.tenant_id,
-            cli.repo_id,
-            cli.now_ns,
-            evidence_format,
-            cli.parent_window,
-            mindfall::batch_replay::BatchReplayOptions {
-                use_bm25: effective_use_bm25,
-                hybrid_search,
-                expand_graph_neighbors: cli.graph_expand,
-                source_first_pack: cli.source_first_pack,
-                source_first_budget_chars: cli.source_first_budget,
-                pack_order: cli.pack_order,
-            },
-        ) {
+        let batch_opts = mindfall::batch_replay::BatchReplayOptions {
+            use_bm25: effective_use_bm25,
+            hybrid_search,
+            expand_graph_neighbors: cli.graph_expand,
+            source_first_pack: cli.source_first_pack,
+            source_first_budget_chars: cli.source_first_budget,
+            pack_order: cli.pack_order,
+        };
+        let batch_res = if cli.trace_metrics {
+            mindfall::batch_replay::run_batch_exec_jsonl_traced(
+                stdin.lock(),
+                stdout.lock(),
+                &store,
+                Some(embedder),
+                reranker.clone(),
+                cli.tenant_id,
+                cli.repo_id,
+                cli.now_ns,
+                evidence_format,
+                cli.parent_window,
+                batch_opts,
+            )
+        } else {
+            mindfall::batch_replay::run_batch_exec_jsonl_with_options(
+                stdin.lock(),
+                stdout.lock(),
+                &store,
+                Some(embedder),
+                reranker.clone(),
+                cli.tenant_id,
+                cli.repo_id,
+                cli.now_ns,
+                evidence_format,
+                cli.parent_window,
+                batch_opts,
+            )
+        };
+        match batch_res {
             Ok(_) => return,
             Err(e) => {
                 eprintln!("batch-exec-jsonl error: {e}");

@@ -2310,6 +2310,10 @@ struct ProtocolReplayMetrics {
     mean_row_fetch_ms: f64,
     mean_rerank_ms: f64,
     mean_parent_window_ms: f64,
+    mean_graph_load_ms: f64,
+    mean_graph_traverse_ms: f64,
+    mean_graph_attach_ms: f64,
+    mean_graph_summary_ms: f64,
     mean_stats_ms: f64,
     mean_format_ms: f64,
     total_p50_ms: f64,
@@ -2337,6 +2341,10 @@ fn eval_protocol_replay(
     let mut fetch_sum = 0.0;
     let mut rerank_sum = 0.0;
     let mut pw_sum = 0.0;
+    let mut graph_load_sum = 0.0;
+    let mut graph_traverse_sum = 0.0;
+    let mut graph_attach_sum = 0.0;
+    let mut graph_summary_sum = 0.0;
     let mut stats_sum = 0.0;
     let mut fmt_sum = 0.0;
     let mut totals = Vec::with_capacity(queries.len());
@@ -2388,6 +2396,10 @@ fn eval_protocol_replay(
         fetch_sum += trace.row_fetch_ms;
         rerank_sum += trace.rerank_ms;
         pw_sum += trace.parent_window_ms;
+        graph_load_sum += trace.graph_load_ms;
+        graph_traverse_sum += trace.graph_traverse_ms;
+        graph_attach_sum += trace.graph_attach_ms;
+        graph_summary_sum += trace.graph_summary_ms;
         stats_sum += trace.stats_ms;
         let t_xml = Instant::now();
         let _xml = outcome.to_xml();
@@ -2449,6 +2461,10 @@ fn eval_protocol_replay(
         mean_row_fetch_ms: fetch_sum / n,
         mean_rerank_ms: rerank_sum / n,
         mean_parent_window_ms: pw_sum / n,
+        mean_graph_load_ms: graph_load_sum / n,
+        mean_graph_traverse_ms: graph_traverse_sum / n,
+        mean_graph_attach_ms: graph_attach_sum / n,
+        mean_graph_summary_ms: graph_summary_sum / n,
         mean_stats_ms: stats_sum / n,
         mean_format_ms: fmt_sum / n,
         total_p50_ms: p50,

@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -20,6 +21,80 @@ use crate::gguf_contract::SidecarDigestCache;
 
 const SHA256_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SAFETENSORS_HEADER_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_QUERY_EMBED_CACHE_CAP: usize = 1024;
+const MAX_QUERY_EMBED_CACHE_KEY_BYTES: usize = 8 * 1024;
+const MAX_QUERY_EMBED_CACHE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct QueryEmbedCache {
+    map: HashMap<Arc<str>, Vec<f32>>,
+    order: VecDeque<Arc<str>>,
+    cap: usize,
+    total_bytes: usize,
+}
+
+impl QueryEmbedCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap,
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Vec<f32>> {
+        if self.cap == 0 || key.len() > MAX_QUERY_EMBED_CACHE_KEY_BYTES {
+            return None;
+        }
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, val: Vec<f32>) {
+        if self.cap == 0 || key.len() > MAX_QUERY_EMBED_CACHE_KEY_BYTES {
+            return;
+        }
+        if self.map.contains_key(key.as_str()) {
+            return;
+        }
+        let entry_bytes = key.len().saturating_add(val.len().saturating_mul(4));
+        if entry_bytes > MAX_QUERY_EMBED_CACHE_TOTAL_BYTES {
+            return;
+        }
+        while self.order.len() >= self.cap
+            || self.total_bytes.saturating_add(entry_bytes) > MAX_QUERY_EMBED_CACHE_TOTAL_BYTES
+        {
+            if let Some(evicted) = self.order.pop_front() {
+                if let Some(old_val) = self.map.remove(&evicted) {
+                    let old_bytes = evicted
+                        .len()
+                        .saturating_add(old_val.len().saturating_mul(4));
+                    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        let shared_key: Arc<str> = Arc::from(key);
+        self.order.push_back(Arc::clone(&shared_key));
+        self.map.insert(shared_key, val);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+    }
+}
+
+fn query_embed_cache_cap_from_env() -> usize {
+    match std::env::var("MINDFALL_EMBED_CACHE").ok().as_deref() {
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF") => 0,
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => {
+            DEFAULT_QUERY_EMBED_CACHE_CAP
+        }
+        Some(v) => v
+            .parse::<usize>()
+            .unwrap_or(DEFAULT_QUERY_EMBED_CACHE_CAP)
+            .min(16_384),
+        None => DEFAULT_QUERY_EMBED_CACHE_CAP,
+    }
+}
 
 /// Summary produced by auditing formatted chunks against an embedder's `max_seq_len`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +259,7 @@ pub struct CandleBertEmbeddingProvider {
     preprocessing_version: String,
     model_id: String,
     model_dir: PathBuf,
+    query_cache: Mutex<QueryEmbedCache>,
 }
 
 impl std::fmt::Debug for CandleBertEmbeddingProvider {
@@ -316,6 +392,7 @@ impl CandleBertEmbeddingProvider {
             preprocessing_version,
             model_id,
             model_dir: dir,
+            query_cache: Mutex::new(QueryEmbedCache::new(query_embed_cache_cap_from_env())),
         })
     }
 
@@ -582,10 +659,19 @@ impl CandleBertEmbeddingProvider {
     }
 
     pub fn embed_one(&self, text: &str) -> Result<Vec<f32>> {
+        if let Ok(cache) = self.query_cache.lock() {
+            if let Some(hit) = cache.get(text) {
+                return Ok(hit);
+            }
+        }
         let mut batch = self.embed_texts(&[text])?;
-        batch
+        let vec = batch
             .pop()
-            .ok_or_else(|| MindfallError::Runtime("empty embedding output".into()))
+            .ok_or_else(|| MindfallError::Runtime("empty embedding output".into()))?;
+        if let Ok(mut cache) = self.query_cache.lock() {
+            cache.insert(text.to_string(), vec.clone());
+        }
+        Ok(vec)
     }
 }
 
@@ -618,12 +704,20 @@ impl EmbeddingProvider for CandleBertEmbeddingProvider {
         &self,
         request: EmbeddingRequest<'_>,
     ) -> std::result::Result<EmbeddingResponse, EmbeddingError> {
-        let vectors =
+        let vectors = if request.texts.len() == 1 {
+            vec![self
+                .embed_one(request.texts[0])
+                .map_err(|e| EmbeddingError::ProviderFailed {
+                    provider: self.provider_id().to_string(),
+                    message: e.to_string(),
+                })?]
+        } else {
             self.embed_texts(request.texts)
                 .map_err(|e| EmbeddingError::ProviderFailed {
                     provider: self.provider_id().to_string(),
                     message: e.to_string(),
-                })?;
+                })?
+        };
         Ok(EmbeddingResponse { vectors })
     }
 }

@@ -157,6 +157,16 @@ pub struct MemoryRecord {
     pub trust_ring: MemoryTrustRing,
 }
 
+/// Strictly validated lightweight node metadata used by authorized graph traversal
+/// and typed graph summaries without fetching full content or dense embeddings.
+#[derive(Debug, Clone)]
+pub struct GraphNodeMeta {
+    pub id: i64,
+    pub repo_id: i64,
+    pub symbol_path: String,
+    pub memory_kind: String,
+}
+
 impl MemoryRecord {
     pub fn from_row(row: &Row) -> Option<Self> {
         let id = match row.columns.get(&mem_col::ID)? {
@@ -1549,6 +1559,15 @@ impl MindfallStore {
         }
     }
 
+    /// Populate a RowId hint without overwriting an existing current-state mapping.
+    /// Safe on snapshot-pinned reads because every hint lookup strictly validates
+    /// `row.id == expected_id` at the requested snapshot and falls back to `Query::pk`.
+    fn record_row_id_hint_if_absent(&self, id: i64, row_id: RowId) {
+        if let Ok(mut cache) = self.id_to_rowid.lock() {
+            cache.entry(id).or_insert(row_id);
+        }
+    }
+
     pub(crate) fn cache_row_id_mapping(&self, id: i64, row_id: RowId) {
         self.record_row_id_mapping(id, row_id);
     }
@@ -1968,6 +1987,80 @@ impl MindfallStore {
             .query_for_current_principal_at_snapshot(table_name, query, projection, snap)?)
     }
 
+    /// Returns `true` when an authenticated/bound principal is active on the underlying
+    /// `Database` handle (meaning RBAC column grants, RLS policies, or column masks may apply).
+    pub fn has_active_principal(&self) -> bool {
+        self.db.principal_snapshot().is_some()
+    }
+
+    /// Columns needed to construct a full `MemoryRecord` without decoding heavy
+    /// `DENSE_VEC`, `SPARSE_TERMS`, `SHINGLES`, or `BM25_TEXT` columns.
+    fn memory_record_projection(&self) -> &'static [u16] {
+        const FULL: &[u16] = &[
+            mem_col::ID,
+            mem_col::TENANT_ID,
+            mem_col::REPO_ID,
+            mem_col::STATE,
+            mem_col::MEMORY_KIND,
+            mem_col::ORIGIN_LINEAGE_ID,
+            mem_col::SYMBOL_PATH,
+            mem_col::CONTENT,
+            mem_col::VALID_FROM_TS,
+            mem_col::VALID_TO_TS,
+            mem_col::INGESTED_AT,
+            mem_col::SUPERSEDED_BY,
+            mem_col::TRUST_RING,
+        ];
+        const LEGACY: &[u16] = &[
+            mem_col::ID,
+            mem_col::TENANT_ID,
+            mem_col::REPO_ID,
+            mem_col::STATE,
+            mem_col::MEMORY_KIND,
+            mem_col::ORIGIN_LINEAGE_ID,
+            mem_col::SYMBOL_PATH,
+            mem_col::CONTENT,
+            mem_col::VALID_FROM_TS,
+            mem_col::VALID_TO_TS,
+            mem_col::INGESTED_AT,
+            mem_col::SUPERSEDED_BY,
+        ];
+        if self.has_trust_ring_column.load(Ordering::Acquire) {
+            FULL
+        } else {
+            LEGACY
+        }
+    }
+
+    fn get_memory_pk_at(
+        &self,
+        id: i64,
+        snapshot: Option<Snapshot>,
+    ) -> Result<Option<MemoryRecord>> {
+        self.rowid_fallback_scans.fetch_add(1, Ordering::Relaxed);
+        let query = Query::pk(Value::Int64(id).encode_key());
+        let projection = if self.has_active_principal() {
+            None
+        } else {
+            Some(self.memory_record_projection())
+        };
+        let rows =
+            self.query_for_current_principal_at(MEMORIES_TABLE, &query, projection, snapshot)?;
+        if let Some(row) = rows.first() {
+            if let Some(rec) = MemoryRecord::from_row(row) {
+                if rec.id == id {
+                    if snapshot.is_none() {
+                        self.record_row_id_mapping(rec.id, row.row_id);
+                    } else {
+                        self.record_row_id_hint_if_absent(rec.id, row.row_id);
+                    }
+                    return Ok(Some(rec));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Fetch a single memory row visible to the current principal.
     pub fn get_memory(&self, id: i64) -> Result<Option<MemoryRecord>> {
         self.get_memory_at(id, None)
@@ -1997,26 +2090,7 @@ impl MindfallStore {
                 self.invalidate_row_id_mapping(id);
             }
         }
-        self.rowid_fallback_scans.fetch_add(1, Ordering::Relaxed);
-        let query = Query {
-            conditions: vec![Condition::Range {
-                column_id: mem_col::ID,
-                lo: id,
-                hi: id,
-            }],
-            limit: Some(1),
-            offset: 0,
-        };
-        let rows = self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
-        if let Some(row) = rows.first() {
-            if let Some(rec) = MemoryRecord::from_row(row) {
-                if snapshot.is_none() {
-                    self.record_row_id_mapping(rec.id, row.row_id);
-                }
-                return Ok(Some(rec));
-            }
-        }
-        Ok(None)
+        self.get_memory_pk_at(id, snapshot)
     }
 
     /// Fetch a batch of memory rows visible to the current principal.
@@ -2033,39 +2107,360 @@ impl MindfallStore {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let wanted: HashSet<i64> = ids.iter().copied().collect();
-        let min_id = *wanted.iter().min().unwrap();
-        let max_id = *wanted.iter().max().unwrap();
-        let span = max_id.saturating_sub(min_id) as u128;
-        let mut out = HashMap::with_capacity(wanted.len());
-        if span > (wanted.len() as u128).saturating_mul(8).max(64) {
-            for &id in &wanted {
-                if let Some(rec) = self.get_memory_at(id, snapshot)? {
-                    out.insert(rec.id, rec);
+        let mut unique_ids: Vec<i64> = Vec::with_capacity(ids.len());
+        let mut seen: HashSet<i64> = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+
+        let mut out: HashMap<i64, MemoryRecord> = HashMap::with_capacity(unique_ids.len());
+        if snapshot.is_none() {
+            let cached_pairs: Vec<(i64, RowId)> = self
+                .id_to_rowid
+                .lock()
+                .ok()
+                .map(|m| {
+                    unique_ids
+                        .iter()
+                        .filter_map(|&id| m.get(&id).copied().map(|rid| (id, rid)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !cached_pairs.is_empty() {
+                let cached_rids: Vec<RowId> = cached_pairs.iter().map(|&(_, rid)| rid).collect();
+                let fetched = self.get_memories_by_row_ids_at(&cached_rids, None)?;
+                for (id, _rid) in cached_pairs {
+                    if let Some(rec) = fetched.get(&id) {
+                        self.rowid_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        out.insert(id, rec.clone());
+                    } else {
+                        self.invalidate_row_id_mapping(id);
+                    }
                 }
+            }
+        }
+
+        let mut missing: Vec<i64> = unique_ids
+            .into_iter()
+            .filter(|id| !out.contains_key(id))
+            .collect();
+        if missing.is_empty() {
+            return Ok(out);
+        }
+        // Dense multi-ID batch: one projected range query avoids N per-ID
+        // authorization/HOT roundtrips; sparse lookups use O(1) projected Query::pk.
+        let min_id = missing.iter().copied().min().unwrap_or(0);
+        let max_id = missing.iter().copied().max().unwrap_or(0);
+        let dense_span = max_id.checked_sub(min_id).map(|d| d as u128);
+        if missing.len() >= 16 && dense_span.is_some_and(|s| s <= (missing.len() as u128) * 2) {
+            let want: HashSet<i64> = missing.iter().copied().collect();
+            let proj = (!self.has_active_principal()).then(|| self.memory_record_projection());
+            let rows = self.query_for_current_principal_at(
+                MEMORIES_TABLE,
+                &Query {
+                    conditions: vec![Condition::Range {
+                        column_id: mem_col::ID,
+                        lo: min_id,
+                        hi: max_id,
+                    }],
+                    limit: None,
+                    offset: 0,
+                },
+                proj,
+                snapshot,
+            )?;
+            for row in &rows {
+                if let Some(rec) = MemoryRecord::from_row(row) {
+                    if want.contains(&rec.id) {
+                        if snapshot.is_none() {
+                            self.record_row_id_mapping(rec.id, row.row_id);
+                        } else {
+                            self.record_row_id_hint_if_absent(rec.id, row.row_id);
+                        }
+                        out.insert(rec.id, rec);
+                    }
+                }
+            }
+            missing.retain(|id| !out.contains_key(id));
+        }
+        for id in missing {
+            if let Some(rec) = self.get_memory_pk_at(id, snapshot)? {
+                out.insert(rec.id, rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch and strictly authorize lightweight graph node metadata for a specific set of
+    /// semantic memory IDs at `snapshot` without scanning the `memories` table.
+    ///
+    /// Security & masking guarantee:
+    /// - When an active DB principal is present (`has_active_principal()`), scope and temporal
+    ///   predicates (`TENANT_ID`, `REPO_ID`, `STATE`, `VALID_FROM_TS`, `VALID_TO_TS`) are
+    ///   pushed into MongrelDB alongside `Condition::Pk(id)` so they evaluate against underlying
+    ///   stored values BEFORE any column masking and enforce identical SELECT column grants.
+    /// - When no DB principal is active (`principal_snapshot().is_none()`), MongrelDB guarantees
+    ///   no column masks apply (tables with security fail closed with `AuthRequired`), so we
+    ///   use projected `Query::pk` lookups (never decoding `CONTENT` or `DENSE_VEC`) and strictly
+    ///   validate every required scope/temporal column fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_authorized_graph_nodes_at(
+        &self,
+        ids: &[i64],
+        tenant_id: i64,
+        repo_id: Option<i64>,
+        allowed_repos: Option<&HashSet<i64>>,
+        probe_ts: i64,
+        require_active: bool,
+        include_display_meta: bool,
+        snapshot: Option<Snapshot>,
+    ) -> Result<HashMap<i64, GraphNodeMeta>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique_ids: Vec<i64> = Vec::with_capacity(ids.len());
+        let mut seen: HashSet<i64> = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+
+        let mut out: HashMap<i64, GraphNodeMeta> = HashMap::with_capacity(unique_ids.len());
+
+        if self.has_active_principal() {
+            let proj_display = [
+                mem_col::ID,
+                mem_col::REPO_ID,
+                mem_col::SYMBOL_PATH,
+                mem_col::MEMORY_KIND,
+            ];
+            let proj_repo = [mem_col::ID, mem_col::REPO_ID];
+            let proj_id_only = [mem_col::ID];
+            let projection: &[u16] = if include_display_meta {
+                &proj_display
+            } else if allowed_repos.is_some() {
+                &proj_repo
+            } else {
+                &proj_id_only
+            };
+            let tenant_key = tenant_id.to_be_bytes().to_vec();
+            let repo_key = repo_id.map(|r| r.to_be_bytes().to_vec());
+
+            for id in unique_ids {
+                let mut conditions = vec![
+                    Condition::Pk(Value::Int64(id).encode_key()),
+                    Condition::BitmapEq {
+                        column_id: mem_col::TENANT_ID,
+                        value: tenant_key.clone(),
+                    },
+                    Condition::Range {
+                        column_id: mem_col::VALID_FROM_TS,
+                        lo: i64::MIN,
+                        hi: probe_ts,
+                    },
+                    Condition::Range {
+                        column_id: mem_col::VALID_TO_TS,
+                        lo: probe_ts,
+                        hi: i64::MAX,
+                    },
+                ];
+                if let Some(ref rk) = repo_key {
+                    conditions.push(Condition::BitmapEq {
+                        column_id: mem_col::REPO_ID,
+                        value: rk.clone(),
+                    });
+                }
+                if require_active {
+                    conditions.push(Condition::BitmapEq {
+                        column_id: mem_col::STATE,
+                        value: b"active".to_vec(),
+                    });
+                }
+                let query = Query {
+                    conditions,
+                    limit: Some(1),
+                    offset: 0,
+                };
+                let rows = self.query_for_current_principal_at(
+                    MEMORIES_TABLE,
+                    &query,
+                    Some(projection),
+                    snapshot,
+                )?;
+                let Some(row) = rows.first() else {
+                    continue;
+                };
+                let Some(Value::Int64(row_id_val)) = row.columns.get(&mem_col::ID) else {
+                    continue;
+                };
+                if *row_id_val != id {
+                    continue;
+                }
+                let row_repo = if include_display_meta || allowed_repos.is_some() {
+                    let Some(Value::Int64(rid)) = row.columns.get(&mem_col::REPO_ID) else {
+                        continue;
+                    };
+                    if let Some(allowed) = allowed_repos {
+                        if !allowed.contains(rid) {
+                            continue;
+                        }
+                    }
+                    *rid
+                } else {
+                    repo_id.unwrap_or(0)
+                };
+                let symbol_path = if include_display_meta {
+                    match row.columns.get(&mem_col::SYMBOL_PATH) {
+                        Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                let memory_kind = if include_display_meta {
+                    match row.columns.get(&mem_col::MEMORY_KIND) {
+                        Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                out.insert(
+                    id,
+                    GraphNodeMeta {
+                        id,
+                        repo_id: row_repo,
+                        symbol_path,
+                        memory_kind,
+                    },
+                );
             }
             return Ok(out);
         }
-        let query = Query {
-            conditions: vec![Condition::Range {
-                column_id: mem_col::ID,
-                lo: min_id,
-                hi: max_id,
-            }],
-            limit: None,
-            offset: 0,
-        };
-        let rows = self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
-        for row in &rows {
-            if let Some(rec) = MemoryRecord::from_row(row) {
-                if snapshot.is_none() {
-                    self.record_row_id_mapping(rec.id, row.row_id);
+
+        // Unmasked fast path (no active principal; tables with security policies fail closed
+        // inside `query_for_current_principal_at` / `with_authorized_read_context`).
+        let decode_unmasked = |row: &mongreldb_core::Row,
+                               expected_id: i64|
+         -> Option<GraphNodeMeta> {
+            let Some(Value::Int64(row_id_val)) = row.columns.get(&mem_col::ID) else {
+                return None;
+            };
+            if *row_id_val != expected_id {
+                return None;
+            }
+            let Some(Value::Int64(row_tenant)) = row.columns.get(&mem_col::TENANT_ID) else {
+                return None;
+            };
+            if *row_tenant != tenant_id {
+                return None;
+            }
+            let Some(Value::Int64(row_repo)) = row.columns.get(&mem_col::REPO_ID) else {
+                return None;
+            };
+            if let Some(req_repo) = repo_id {
+                if *row_repo != req_repo {
+                    return None;
                 }
-                if wanted.contains(&rec.id) {
-                    out.insert(rec.id, rec);
+            }
+            if let Some(allowed) = allowed_repos {
+                if !allowed.contains(row_repo) {
+                    return None;
+                }
+            }
+            let Some(Value::Bytes(state_bytes)) = row.columns.get(&mem_col::STATE) else {
+                return None;
+            };
+            if require_active && state_bytes.as_slice() != b"active" {
+                return None;
+            }
+            let Some(Value::Int64(valid_from)) = row.columns.get(&mem_col::VALID_FROM_TS) else {
+                return None;
+            };
+            let Some(Value::Int64(valid_to)) = row.columns.get(&mem_col::VALID_TO_TS) else {
+                return None;
+            };
+            if *valid_from > probe_ts || *valid_to < probe_ts {
+                return None;
+            }
+            let symbol_path = if include_display_meta {
+                match row.columns.get(&mem_col::SYMBOL_PATH) {
+                    Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let memory_kind = if include_display_meta {
+                match row.columns.get(&mem_col::MEMORY_KIND) {
+                    Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+                    _ => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            Some(GraphNodeMeta {
+                id: expected_id,
+                repo_id: *row_repo,
+                symbol_path,
+                memory_kind,
+            })
+        };
+
+        // Use strictly projected `Query::pk` lookups so sorted runs NEVER decode heavy
+        // `DENSE_VEC`, `CONTENT`, `SPARSE_TERMS`, `SHINGLES`, or `BM25_TEXT` pages for
+        // graph endpoint authorization.
+        let proj_display = [
+            mem_col::ID,
+            mem_col::TENANT_ID,
+            mem_col::REPO_ID,
+            mem_col::STATE,
+            mem_col::VALID_FROM_TS,
+            mem_col::VALID_TO_TS,
+            mem_col::SYMBOL_PATH,
+            mem_col::MEMORY_KIND,
+        ];
+        let proj_base = [
+            mem_col::ID,
+            mem_col::TENANT_ID,
+            mem_col::REPO_ID,
+            mem_col::STATE,
+            mem_col::VALID_FROM_TS,
+            mem_col::VALID_TO_TS,
+        ];
+        let projection: &[u16] = if include_display_meta {
+            &proj_display
+        } else {
+            &proj_base
+        };
+
+        for id in unique_ids {
+            self.rowid_fallback_scans.fetch_add(1, Ordering::Relaxed);
+            let query = Query::pk(Value::Int64(id).encode_key());
+            let rows = self.query_for_current_principal_at(
+                MEMORIES_TABLE,
+                &query,
+                Some(projection),
+                snapshot,
+            )?;
+            let Some(row) = rows.first() else {
+                continue;
+            };
+            if row.columns.get(&mem_col::ID) == Some(&Value::Int64(id)) {
+                if snapshot.is_none() {
+                    self.record_row_id_mapping(id, row.row_id);
+                } else {
+                    self.record_row_id_hint_if_absent(id, row.row_id);
+                }
+                if let Some(meta) = decode_unmasked(row, id) {
+                    out.insert(id, meta);
                 }
             }
         }
+
         Ok(out)
     }
 
@@ -2337,6 +2732,7 @@ impl MindfallStore {
         } else {
             false
         };
+        let projection = (!self.has_active_principal()).then(|| self.memory_record_projection());
         if exact_index_filter {
             let query = Query {
                 conditions,
@@ -2344,7 +2740,7 @@ impl MindfallStore {
                 offset: 0,
             };
             let rows =
-                self.query_for_current_principal_at(MEMORIES_TABLE, &query, None, snapshot)?;
+                self.query_for_current_principal_at(MEMORIES_TABLE, &query, projection, snapshot)?;
             let mut out = Vec::new();
             for row in &rows {
                 if let Some(rec) = MemoryRecord::from_row(row) {
@@ -2387,7 +2783,7 @@ impl MindfallStore {
                 let rows = self.query_for_current_principal_at(
                     MEMORIES_TABLE,
                     &query,
-                    None,
+                    projection,
                     page_snapshot,
                 )?;
                 let fetched = rows.len();
@@ -4564,20 +4960,19 @@ impl MindfallStore {
         }
         self.stats_rowid_fallback_scans
             .fetch_add(1, Ordering::Relaxed);
-        let mut found = None;
-        let rows = self.db.rows_for(MEMORY_STATS_TABLE, None)?;
-        let mut cache = self.stats_id_to_rowid.lock().ok();
-        for row in rows {
-            if let Some((mid, count, last, util, fb)) = Self::parse_stats_row(&row) {
-                if let Some(ref mut map) = cache {
-                    map.insert(mid, row.row_id);
-                }
+        let query = Query::pk(Value::Int64(memory_id).encode_key());
+        let rows = self.query_for_current_principal_at(MEMORY_STATS_TABLE, &query, None, None)?;
+        if let Some(row) = rows.first() {
+            if let Some((mid, count, last, util, fb)) = Self::parse_stats_row(row) {
                 if mid == memory_id {
-                    found = Some((count, last, util, fb));
+                    if let Ok(mut map) = self.stats_id_to_rowid.lock() {
+                        map.insert(mid, row.row_id);
+                    }
+                    return Ok(Some((count, last, util, fb)));
                 }
             }
         }
-        Ok(found)
+        Ok(None)
     }
 
     fn read_stats_batch(&self, memory_ids: &[i64]) -> Result<HashMap<i64, (i64, i64, f64, i64)>> {
@@ -4606,15 +5001,18 @@ impl MindfallStore {
         if !missing.is_empty() {
             self.stats_rowid_fallback_scans
                 .fetch_add(1, Ordering::Relaxed);
-            let rows = self.db.rows_for(MEMORY_STATS_TABLE, None)?;
-            let mut cache = self.stats_id_to_rowid.lock().ok();
-            for row in rows {
-                if let Some((mid, count, last, util, fb)) = Self::parse_stats_row(&row) {
-                    if let Some(ref mut map) = cache {
-                        map.insert(mid, row.row_id);
-                    }
-                    if missing.contains(&mid) {
-                        out.insert(mid, (count, last, util, fb));
+            for &mid in &missing {
+                let query = Query::pk(Value::Int64(mid).encode_key());
+                let rows =
+                    self.query_for_current_principal_at(MEMORY_STATS_TABLE, &query, None, None)?;
+                if let Some(row) = rows.first() {
+                    if let Some((got_mid, count, last, util, fb)) = Self::parse_stats_row(row) {
+                        if got_mid == mid {
+                            if let Ok(mut map) = self.stats_id_to_rowid.lock() {
+                                map.insert(got_mid, row.row_id);
+                            }
+                            out.insert(got_mid, (count, last, util, fb));
+                        }
                     }
                 }
             }
@@ -4898,6 +5296,8 @@ impl MindfallStore {
             if let Some(rec) = MemoryRecord::from_cells(&hit.cells) {
                 if snapshot.is_none() {
                     self.record_row_id_mapping(rec.id, hit.row_id);
+                } else {
+                    self.record_row_id_hint_if_absent(rec.id, hit.row_id);
                 }
                 out.push((rec, hit.row_id, hit.final_score));
             }
@@ -4919,6 +5319,14 @@ impl MindfallStore {
         Ok(())
     }
 
+    /// Perform a full durable database checkpoint (flushing all tables to immutable sorted
+    /// runs, persisting endorsed secondary-index checkpoints, and resetting the shared WAL).
+    pub fn checkpoint(&self) -> Result<()> {
+        self.ensure_writable("checkpoint")?;
+        self.db.checkpoint()?;
+        Ok(())
+    }
+
     fn find_memory_row_id(&self, id: i64) -> Result<RowId> {
         let cached_rid = self
             .id_to_rowid
@@ -4935,7 +5343,14 @@ impl MindfallStore {
             self.invalidate_row_id_mapping(id);
         }
         self.rowid_fallback_scans.fetch_add(1, Ordering::Relaxed);
-        for row in self.db.rows_for(MEMORIES_TABLE, None)? {
+        let query = Query::pk(Value::Int64(id).encode_key());
+        let rows = self.query_for_current_principal_at(
+            MEMORIES_TABLE,
+            &query,
+            Some(&[mem_col::ID]),
+            None,
+        )?;
+        if let Some(row) = rows.first() {
             if row.columns.get(&mem_col::ID) == Some(&Value::Int64(id)) {
                 self.record_row_id_mapping(id, row.row_id);
                 return Ok(row.row_id);

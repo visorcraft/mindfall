@@ -1,3 +1,13 @@
+use std::collections::HashSet;
+
+use mindfall::batch_replay::{
+    run_batch_exec_jsonl_traced, run_batch_exec_jsonl_with_options, BatchReplayOptions,
+    BatchReplayRequest, BatchReplayResponse, TracedBatchReplayResponse,
+};
+use mindfall::explore::{summarize_hit_graph, AuthorizedTypedGraph};
+use mindfall::protocol::{
+    EvidenceFormat, MemQueryOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+};
 use mindfall::retrieval::{
     compare_quantizers, ema_update, evaluate_utility_replay, expand_bounded_ppr, expand_one_hop,
     insert_edge_batch, EdgeInput, GraphAuthFilter, PprParams, RaBitQIndex, ReplayEvent,
@@ -7,7 +17,10 @@ use mindfall::schema::{edge_col, mem_col, MEMORIES_TABLE, MEMORY_EDGES_TABLE, VA
 use mindfall::store::{MemoryInput, MindfallStore};
 use mindfall::tokenizer::CutoffBm25Index;
 use mongreldb_core::query::VectorMetric;
-use mongreldb_core::{Permission, PolicyCommand, RowPolicy, SecurityCatalog, SecurityExpr};
+use mongreldb_core::{
+    ColumnMask, MaskStrategy, Permission, PolicyCommand, RowPolicy, SecurityCatalog, SecurityExpr,
+    Value,
+};
 use tempfile::tempdir;
 
 #[allow(clippy::too_many_arguments)]
@@ -491,4 +504,602 @@ fn episodic_utility_ema_replay_beats_controls_without_future_leakage() {
     assert!(ema.mrr_at_k > recency.mrr_at_k);
     assert!(ema.mrr_at_k > freq.mrr_at_k);
     assert!(ema.ndcg_at_k > control.ndcg_at_k);
+}
+
+#[test]
+fn pk_and_bitmap_key_encoding_matches_be_bytes_for_edge_i64_values() {
+    for id in [i64::MIN, -1, 0, 1, 42, i64::MAX] {
+        assert_eq!(
+            Value::Int64(id).encode_key(),
+            id.to_be_bytes().to_vec(),
+            "encode_key must match big-endian bytes for {id}"
+        );
+    }
+}
+
+#[test]
+fn graph_expansion_masked_temporal_and_weight_columns_fail_closed() {
+    let dir = tempdir().unwrap();
+    {
+        let store =
+            MindfallStore::create_with_credentials(dir.path(), 4, "admin", "admin-pass").unwrap();
+        store.enable_edges_table().unwrap();
+        store
+            .insert_memory_batch(&[
+                make_mem(
+                    1,
+                    1,
+                    1,
+                    "active",
+                    "src/seed.rs::seed",
+                    "seed fn",
+                    100,
+                    VALID_OPEN_END,
+                ),
+                make_mem(
+                    2,
+                    1,
+                    1,
+                    "active",
+                    "src/valid.rs::valid",
+                    "valid callee",
+                    100,
+                    VALID_OPEN_END,
+                ),
+                make_mem(
+                    3,
+                    1,
+                    1,
+                    "active",
+                    "src/expired.rs::exp",
+                    "expired callee",
+                    100,
+                    VALID_OPEN_END,
+                ),
+                make_mem(
+                    4,
+                    1,
+                    1,
+                    "active",
+                    "src/future.rs::fut",
+                    "future callee",
+                    100,
+                    VALID_OPEN_END,
+                ),
+            ])
+            .unwrap();
+        insert_edge_batch(
+            &store,
+            &[
+                // Valid at cutoff 1_000
+                EdgeInput {
+                    edge_id: 1,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    src_memory_id: 1,
+                    dst_memory_id: 2,
+                    edge_kind: "calls".into(),
+                    weight: 1.0,
+                    valid_from_ts: 100,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: 100,
+                },
+                // Expired at cutoff 1_000
+                EdgeInput {
+                    edge_id: 2,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    src_memory_id: 1,
+                    dst_memory_id: 3,
+                    edge_kind: "calls".into(),
+                    weight: 5.0,
+                    valid_from_ts: 100,
+                    valid_to_ts: 500,
+                    ingested_at: 100,
+                },
+                // Future at cutoff 1_000
+                EdgeInput {
+                    edge_id: 3,
+                    tenant_id: 1,
+                    repo_id: 1,
+                    src_memory_id: 1,
+                    dst_memory_id: 4,
+                    edge_kind: "calls".into(),
+                    weight: 5.0,
+                    valid_from_ts: 2_000,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: 100,
+                },
+            ],
+        )
+        .unwrap();
+
+        let db = store.db();
+        db.create_user("bob", "bob-pass").unwrap();
+        db.create_role("reader").unwrap();
+        db.grant_permission(
+            "reader",
+            Permission::Select {
+                table: MEMORIES_TABLE.into(),
+            },
+        )
+        .unwrap();
+        db.grant_permission(
+            "reader",
+            Permission::Select {
+                table: MEMORY_EDGES_TABLE.into(),
+            },
+        )
+        .unwrap();
+        db.grant_role("bob", "reader").unwrap();
+        // Mask valid_from_ts and valid_to_ts on memory_edges to Null for bob.
+        // Pre-masking DB temporal evaluation MUST still reject expired (3) and future (4)
+        // while admitting genuinely valid (2)!
+        db.set_security_catalog(SecurityCatalog {
+            rls_tables: Vec::new(),
+            policies: Vec::new(),
+            masks: vec![
+                ColumnMask {
+                    name: "mask_edge_valid_from".into(),
+                    table: MEMORY_EDGES_TABLE.into(),
+                    column: edge_col::VALID_FROM_TS,
+                    strategy: MaskStrategy::Null,
+                    exempt_subjects: Vec::new(),
+                },
+                ColumnMask {
+                    name: "mask_edge_valid_to".into(),
+                    table: MEMORY_EDGES_TABLE.into(),
+                    column: edge_col::VALID_TO_TS,
+                    strategy: MaskStrategy::Null,
+                    exempt_subjects: Vec::new(),
+                },
+            ],
+        })
+        .unwrap();
+    }
+
+    let bob_store = MindfallStore::open_with_credentials(dir.path(), "bob", "bob-pass").unwrap();
+    let filter = GraphAuthFilter::new(1, Some(1), 1_000, None);
+    let hits = expand_one_hop(&bob_store, &[(1, 1.0)], &filter, 10).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.memory_id).collect::<Vec<_>>(),
+        vec![2],
+        "masked temporal columns must reject expired/future edges and keep valid edges"
+    );
+
+    // Now also mask edge weight to Null: must fail closed (never default to weight=1.0).
+    drop(bob_store);
+    {
+        let root_store =
+            MindfallStore::open_with_credentials(dir.path(), "admin", "admin-pass").unwrap();
+        root_store
+            .db()
+            .set_security_catalog(SecurityCatalog {
+                rls_tables: Vec::new(),
+                policies: Vec::new(),
+                masks: vec![ColumnMask {
+                    name: "mask_edge_weight".into(),
+                    table: MEMORY_EDGES_TABLE.into(),
+                    column: edge_col::WEIGHT,
+                    strategy: MaskStrategy::Null,
+                    exempt_subjects: Vec::new(),
+                }],
+            })
+            .unwrap();
+    }
+    let bob_store2 = MindfallStore::open_with_credentials(dir.path(), "bob", "bob-pass").unwrap();
+    let masked_weight_hits = expand_one_hop(&bob_store2, &[(1, 1.0)], &filter, 10).unwrap();
+    assert!(
+        masked_weight_hits.is_empty(),
+        "masked edge weight must fail closed instead of defaulting to 1.0"
+    );
+}
+
+#[test]
+fn pinned_get_memory_at_and_get_memories_at_pk_hint_preserve_snapshot_across_supersession() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 4).unwrap();
+    store
+        .insert_memory_batch(&[
+            make_mem(
+                10,
+                1,
+                1,
+                "active",
+                "src/a.rs::a",
+                "version one alpha",
+                100,
+                VALID_OPEN_END,
+            ),
+            make_mem(
+                11,
+                1,
+                1,
+                "active",
+                "src/b.rs::b",
+                "version one beta",
+                100,
+                VALID_OPEN_END,
+            ),
+        ])
+        .unwrap();
+
+    // Warm the current-state id_to_rowid cache via unpinned reads.
+    assert_eq!(store.get_memory(10).unwrap().unwrap().state, "active");
+    assert_eq!(store.get_memory(11).unwrap().unwrap().state, "active");
+
+    let snap_before = store.begin_turn_snapshot();
+
+    // Supersede id=10 -> id=20 after snap_before.
+    let mut replacement = make_mem(
+        20,
+        1,
+        1,
+        "active",
+        "src/a.rs::a",
+        "version two alpha",
+        200,
+        VALID_OPEN_END,
+    );
+    replacement.origin_lineage_id = 10;
+    store.supersede_memory(10, &replacement, 200).unwrap();
+
+    // Current view sees 10 as superseded and 20 as active.
+    assert_eq!(store.get_memory(10).unwrap().unwrap().state, "superseded");
+    assert_eq!(store.get_memory(20).unwrap().unwrap().state, "active");
+
+    // Pinned view at snap_before MUST still see 10 as active and MUST NOT see 20!
+    let pinned_10 = store
+        .get_memory_at(10, Some(snap_before.snapshot()))
+        .unwrap()
+        .expect("id 10 visible at snap_before");
+    assert_eq!(pinned_10.state, "active");
+    assert_eq!(pinned_10.content, "version one alpha");
+    assert!(
+        store
+            .get_memory_at(20, Some(snap_before.snapshot()))
+            .unwrap()
+            .is_none(),
+        "id 20 must not be visible at snap_before"
+    );
+
+    // Batch lookup at snap_before matches point lookup.
+    let batch = store
+        .get_memories_at(&[10, 11, 20], Some(snap_before.snapshot()))
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.get(&10).unwrap().state, "active");
+    assert_eq!(batch.get(&11).unwrap().state, "active");
+
+    // Current unpinned lookup remains accurate (cache not poisoned by historical read).
+    assert_eq!(store.get_memory(10).unwrap().unwrap().state, "superseded");
+    assert_eq!(store.get_memory(20).unwrap().unwrap().state, "active");
+}
+
+#[test]
+fn selective_protocol_graph_matches_full_loader_and_emits_dedicated_trace_timers() {
+    let dir = tempdir().unwrap();
+    let store = MindfallStore::create(dir.path(), 4).unwrap();
+
+    // Build a multi-hop graph with:
+    // - seed 1 (repo 1) with high degree (25 outgoing edges, highest-weight winner inserted LAST)
+    // - depth-1 caller 100 -> 1 and depth-2 caller 200 -> 100 (reverse blast radius)
+    // - cross-repo node 300 (repo 2) filtered out when allowed_repos = {1}
+    // - expired edge and future edge
+    let mut mems = vec![
+        make_mem(
+            1,
+            1,
+            1,
+            "active",
+            "src/auth.rs::verify_token",
+            "fn verify_token(tok: &str) -> bool { check_sig(tok) }",
+            100,
+            VALID_OPEN_END,
+        ),
+        make_mem(
+            100,
+            1,
+            1,
+            "active",
+            "src/http.rs::handle_req",
+            "fn handle_req() { verify_token(x); }",
+            100,
+            VALID_OPEN_END,
+        ),
+        make_mem(
+            200,
+            1,
+            1,
+            "active",
+            "src/main.rs::serve",
+            "fn serve() { handle_req(); }",
+            100,
+            VALID_OPEN_END,
+        ),
+        make_mem(
+            300,
+            1,
+            2,
+            "active",
+            "other/secret.rs::secret_callee",
+            "fn secret_callee() {}",
+            100,
+            VALID_OPEN_END,
+        ),
+    ];
+    for i in 10..35i64 {
+        mems.push(make_mem(
+            i,
+            1,
+            1,
+            "active",
+            &format!("src/helpers.rs::helper_{i}"),
+            &format!("fn helper_{i}() {{ /* body {i} */ }}"),
+            100,
+            VALID_OPEN_END,
+        ));
+    }
+    store.insert_memory_batch(&mems).unwrap();
+
+    let mut edges = Vec::new();
+    let mut eid = 1i64;
+    // 25 outgoing edges from 1 -> 10..34; winning edge 1 -> 34 inserted LAST with highest weight!
+    for i in 10..35i64 {
+        let w = if i == 34 { 9.5 } else { 0.5 };
+        edges.push(EdgeInput {
+            edge_id: eid,
+            tenant_id: 1,
+            repo_id: 1,
+            src_memory_id: 1,
+            dst_memory_id: i,
+            edge_kind: "calls".into(),
+            weight: w,
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+        });
+        eid += 1;
+    }
+    // Depth-1 caller 100 -> 1, Depth-2 caller 200 -> 100
+    for (src, dst, w) in [(100, 1, 2.0), (200, 100, 1.5)] {
+        edges.push(EdgeInput {
+            edge_id: eid,
+            tenant_id: 1,
+            repo_id: 1,
+            src_memory_id: src,
+            dst_memory_id: dst,
+            edge_kind: "calls".into(),
+            weight: w,
+            valid_from_ts: 100,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 100,
+        });
+        eid += 1;
+    }
+    // Cross-repo edge 1 -> 300 (repo 2)
+    edges.push(EdgeInput {
+        edge_id: eid,
+        tenant_id: 1,
+        repo_id: 2,
+        src_memory_id: 1,
+        dst_memory_id: 300,
+        edge_kind: "calls".into(),
+        weight: 50.0,
+        valid_from_ts: 100,
+        valid_to_ts: VALID_OPEN_END,
+        ingested_at: 100,
+    });
+    eid += 1;
+    // Expired edge & future edge
+    edges.push(EdgeInput {
+        edge_id: eid,
+        tenant_id: 1,
+        repo_id: 1,
+        src_memory_id: 1,
+        dst_memory_id: 10,
+        edge_kind: "calls".into(),
+        weight: 100.0,
+        valid_from_ts: 100,
+        valid_to_ts: 500,
+        ingested_at: 100,
+    });
+    eid += 1;
+    edges.push(EdgeInput {
+        edge_id: eid,
+        tenant_id: 1,
+        repo_id: 1,
+        src_memory_id: 1,
+        dst_memory_id: 11,
+        edge_kind: "calls".into(),
+        weight: 100.0,
+        valid_from_ts: 5_000,
+        valid_to_ts: VALID_OPEN_END,
+        ingested_at: 100,
+    });
+    insert_edge_batch(&store, &edges).unwrap();
+    store.checkpoint().unwrap();
+
+    // Verify expand_one_hop ranks late-inserted winner 34 first!
+    let filter = GraphAuthFilter::new(1, Some(1), 1_000, None);
+    let one_hop = expand_one_hop(&store, &[(1, 1.0)], &filter, 16).unwrap();
+    assert_eq!(one_hop[0].memory_id, 34);
+    assert!(
+        !one_hop.iter().any(|h| h.memory_id == 300),
+        "cross-repo node 300 must not leak into repo 1 expansion"
+    );
+
+    // Compare full AuthorizedTypedGraph::load summary against protocol's selective loader!
+    let allowed_repos: HashSet<i64> = [1].into_iter().collect();
+    let full_graph =
+        AuthorizedTypedGraph::load(&store, 1, Some(1), Some(&allowed_repos), 1_000, None, None)
+            .unwrap();
+    let expected_summary = summarize_hit_graph(&full_graph, 1, 2, 12).to_compact_line();
+    assert!(
+        expected_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("id=100") && s.contains("id=200") && s.contains("id=34")),
+        "expected depth-1 caller 100, depth-2 blast radius 200, and top callee 34 in summary: {expected_summary:?}"
+    );
+
+    let ctx = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        allowed_repos: Some(allowed_repos.clone()),
+        now_ns: 1_000,
+        expand_graph_neighbors: true,
+        touch_stats_on_query: false,
+        ..Default::default()
+    };
+    let exec = ProtocolExecutor::new(&store, None, ctx);
+    let op = MemQueryOp {
+        mode: QueryMode::Hybrid,
+        repo: None,
+        as_of: None,
+        prefix: None,
+        symbols: Vec::new(),
+        limit: Some(5),
+        query: "verify_token check_sig".into(),
+    };
+    let (outcome, trace) = exec
+        .execute_query_with_prefetched_row_ids_traced(&op, &[])
+        .unwrap();
+    let hit1 = match &outcome {
+        ProtocolOutcome::Query { hits, .. } => hits.iter().find(|h| h.id == 1).expect("hit 1"),
+        _ => panic!("expected Query outcome"),
+    };
+    assert_eq!(
+        hit1.graph_summary, expected_summary,
+        "selective neighborhood summary MUST match full AuthorizedTypedGraph::load byte-for-byte"
+    );
+    assert!(trace.graph_load_ms > 0.0, "graph_load_ms must be recorded");
+    assert!(trace.graph_attach_ms >= 0.0);
+    assert!(trace.graph_summary_ms >= 0.0);
+
+    // Graph disabled & Exact mode MUST leave all 4 graph timers at exact 0.0!
+    let ctx_off = ProtocolContext {
+        tenant_id: 1,
+        default_repo_id: 1,
+        allowed_repos: Some(allowed_repos),
+        now_ns: 1_000,
+        expand_graph_neighbors: false,
+        touch_stats_on_query: false,
+        ..Default::default()
+    };
+    let exec_off = ProtocolExecutor::new(&store, None, ctx_off);
+    let (_, trace_off) = exec_off
+        .execute_query_with_prefetched_row_ids_traced(&op, &[])
+        .unwrap();
+    assert_eq!(trace_off.graph_load_ms, 0.0);
+    assert_eq!(trace_off.graph_traverse_ms, 0.0);
+    assert_eq!(trace_off.graph_attach_ms, 0.0);
+    assert_eq!(trace_off.graph_summary_ms, 0.0);
+
+    // Verify legacy JSONL omits query_trace while opt-in traced JSONL includes it with identical payload!
+    let req_json = serde_json::to_string(&BatchReplayRequest {
+        request_id: "r1".into(),
+        span_xml: r#"<mem_query mode="hybrid" limit="5">verify_token check_sig</mem_query>"#.into(),
+        tenant_id: Some(1),
+        repo_id: Some(1),
+        now_ns: Some(1_000),
+        simulate_only: Some(true),
+        allow_mutations: Some(false),
+        allow_retire: Some(false),
+        pin_snapshot: Some(true),
+    })
+    .unwrap();
+    let opts = BatchReplayOptions {
+        expand_graph_neighbors: true,
+        ..Default::default()
+    };
+    let mut legacy_out = Vec::new();
+    run_batch_exec_jsonl_with_options(
+        std::io::Cursor::new(format!("{req_json}\n")),
+        &mut legacy_out,
+        &store,
+        None,
+        None,
+        1,
+        1,
+        1_000,
+        EvidenceFormat::Full,
+        false,
+        opts,
+    )
+    .unwrap();
+    let legacy_str = String::from_utf8(legacy_out).unwrap();
+    assert!(
+        !legacy_str.contains("query_trace"),
+        "default JSONL schema must remain unchanged without --trace-metrics"
+    );
+    let legacy_resp: BatchReplayResponse = serde_json::from_str(legacy_str.trim()).unwrap();
+
+    let mut traced_out = Vec::new();
+    run_batch_exec_jsonl_traced(
+        std::io::Cursor::new(format!("{req_json}\n")),
+        &mut traced_out,
+        &store,
+        None,
+        None,
+        1,
+        1,
+        1_000,
+        EvidenceFormat::Full,
+        false,
+        opts,
+    )
+    .unwrap();
+    let traced_str = String::from_utf8(traced_out).unwrap();
+    let traced_resp: TracedBatchReplayResponse = serde_json::from_str(traced_str.trim()).unwrap();
+    assert_eq!(traced_resp.response.cited_ids, legacy_resp.cited_ids);
+    assert_eq!(
+        traced_resp.response.candidate_scores,
+        legacy_resp.candidate_scores
+    );
+    assert_eq!(traced_resp.response.xml, legacy_resp.xml);
+    assert_eq!(
+        traced_resp.response.snapshot_epoch,
+        legacy_resp.snapshot_epoch
+    );
+    let qt = traced_resp.query_trace.expect("query_trace emitted");
+    assert!(qt.graph_load_ms > 0.0);
+    assert!(
+        qt.hot_lookup_hit,
+        "graph node authorization + attachment should surface MongrelDB HOT PK hits"
+    );
+    assert_eq!(qt.hot_fallback_reason, None);
+    assert_eq!(qt.rls_rows_evaluated, 0);
+    assert_eq!(qt.authorization_ms, 0.0);
+
+    // Verify explore_codebase (load_for_explore) matches full AuthorizedTypedGraph::load exactly.
+    let expected_info = summarize_hit_graph(&full_graph, 1, 2, 12);
+    let explore_bundle = mindfall::explore::explore_codebase(
+        &store,
+        None,
+        &mindfall::explore::ExploreRequest {
+            tenant_id: 1,
+            repo_id: Some(1),
+            allowed_repos: Some([1].into_iter().collect()),
+            now_ns: 1_000,
+            as_of_ts: None,
+            query: "verify_token check_sig".into(),
+            symbols: Vec::new(),
+            prefix: None,
+            limit: 5,
+            max_call_depth: 2,
+            max_blast_radius: 12,
+            use_bm25: false,
+            read_snapshot: None,
+        },
+    )
+    .unwrap();
+    let entry1 = explore_bundle
+        .entries
+        .iter()
+        .find(|e| e.memory_id == 1)
+        .expect("explore entry 1");
+    assert_eq!(entry1.callers, expected_info.callers);
+    assert_eq!(entry1.callees, expected_info.callees);
+    assert_eq!(entry1.dependents, expected_info.dependents);
+    assert_eq!(entry1.call_paths, expected_info.call_paths);
 }
