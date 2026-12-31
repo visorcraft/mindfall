@@ -4231,7 +4231,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         layer_set: &[u16],
     ) -> Option<crate::kv_economics::MongrelKvScope> {
         use crate::kv_economics::MongrelKvScope;
-        [
+        if let Some(preset) = [
             MongrelKvScope::Fa5To23GlobalOnly,
             MongrelKvScope::Full0To23,
             MongrelKvScope::Top17To23,
@@ -4243,6 +4243,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         ]
         .into_iter()
         .find(|scope| scope.layer_ids() == layer_set)
+        {
+            return Some(preset);
+        }
+        if !layer_set.is_empty()
+            && layer_set.len() <= crate::memory_page::MKKV_MAX_GENERIC_LAYERS
+            && layer_set.windows(2).all(|w| w[1] > w[0])
+        {
+            return Some(MongrelKvScope::GenericGlobal);
+        }
+        None
     }
 
     fn rebase_singleton_kv_page_if_needed(
@@ -4894,10 +4904,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                     }
                                     continue;
                                 }
-                                let has_local_layers = page.scope.layer_ids().iter().any(|&lid| {
-                                    !crate::kv_economics::MongrelKvScope::is_global_layer(lid)
-                                });
-                                if has_local_layers {
+                                if page.scope.has_local_layers() {
                                     // Local sliding-window scopes stay single-page; fail closed if
                                     // `captured_token_origin > 0` because local SWA layers cannot be rebased.
                                     return Ok(Some(

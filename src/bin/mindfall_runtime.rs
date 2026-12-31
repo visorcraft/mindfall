@@ -1917,6 +1917,7 @@ fn parse_mongrel_kv_scope_arg(s: &str) -> mindfall::Result<MongrelKvScope> {
         "fa_plus_top17" => Ok(MongrelKvScope::FaPlusTop17),
         "donor_22_23" => Ok(MongrelKvScope::Donor22To23),
         "donor_23_only" => Ok(MongrelKvScope::Donor23Only),
+        "generic_global" => Ok(MongrelKvScope::GenericGlobal),
         other => Err(mindfall::error::MindfallError::Validation(format!(
             "unknown MongrelKV scope '{other}'"
         ))),
@@ -2077,8 +2078,18 @@ fn run_bench_mongrel_kv_arm(
         .layer_quants
         .iter()
         .enumerate()
-        .filter(|(_, &(lid, _))| MongrelKvScope::is_global_layer(lid))
-        .map(|(idx, _)| (idx, geom.global_head_dim))
+        .filter(|(_, &(lid, _))| {
+            decoded_meta.scope.is_dynamic_layer_set() || MongrelKvScope::is_global_layer(lid)
+        })
+        .map(|(idx, _)| {
+            let hd = decoded_meta
+                .layer_head_dims
+                .get(idx)
+                .copied()
+                .map(usize::from)
+                .unwrap_or(geom.global_head_dim);
+            (idx, hd)
+        })
         .collect();
     let t_rb0 = std::time::Instant::now();
     let rope_table = PartialRopeDeltaTable::new(64, geom.global_head_dim, 128, 1_000_000.0)?;
@@ -2136,7 +2147,13 @@ fn build_synthetic_mongrel_kv_blob(
         "l5_17_23q8_l11q4" | "keep_l11q4" => Some("l5_17_23q8_l11q4"),
         _ => None,
     };
-    if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16")) && !scope.layer_ids().contains(&23)
+    let synthetic_layer_ids: &[u16] = if scope.is_dynamic_layer_set() {
+        &[5, 11, 17, 23, 29]
+    } else {
+        scope.layer_ids()
+    };
+    if matches!(mixed_preset, Some("l23q8_restq4" | "l23bf16"))
+        && !synthetic_layer_ids.contains(&23)
     {
         return Err(mindfall::MindfallError::Validation(format!(
             "mixed preset '{qtrim}' requires layer 23 in scope '{}'",
@@ -2148,7 +2165,7 @@ fn build_synthetic_mongrel_kv_blob(
         Some("earlyq8" | "lateq8" | "l5_23q8_l11_17q4" | "l5_11_23q8_l17q4" | "l5_17_23q8_l11q4")
     ) && ![5u16, 11, 17, 23]
         .iter()
-        .all(|lid| scope.layer_ids().contains(lid))
+        .all(|lid| synthetic_layer_ids.contains(lid))
     {
         return Err(mindfall::MindfallError::Validation(format!(
             "mixed preset '{qtrim}' requires layers [5, 11, 17, 23] in scope '{}'",
@@ -2162,7 +2179,7 @@ fn build_synthetic_mongrel_kv_blob(
     };
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
     let n_kv_heads = geom.global_nkv as u16;
-    let mut layers = Vec::with_capacity(scope.layer_ids().len());
+    let mut layers = Vec::with_capacity(synthetic_layer_ids.len());
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_f32 = || -> f32 {
         seed = seed
@@ -2171,8 +2188,8 @@ fn build_synthetic_mongrel_kv_blob(
         let u = ((seed >> 40) as f32) / (1u32 << 24) as f32;
         (u - 0.5) * 1.4
     };
-    for &lid in scope.layer_ids() {
-        let is_global = MongrelKvScope::is_global_layer(lid);
+    for &lid in synthetic_layer_ids {
+        let is_global = scope.is_dynamic_layer_set() || MongrelKvScope::is_global_layer(lid);
         let hd = if is_global {
             geom.global_head_dim
         } else {
@@ -2332,7 +2349,7 @@ fn run_bench_a2_e2e(
         representation_kind: "mongrel_kv".into(),
         model_fingerprint: "bolt-bench".into(),
         adapter_fingerprint: None,
-        layer_set: scope.layer_ids().to_vec(),
+        layer_set: page.layers.iter().map(|l| l.layer_id).collect(),
         shape: vec![
             page.layers.len(),
             n_tokens as usize,

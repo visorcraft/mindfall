@@ -37,6 +37,8 @@ pub const MONGREL_KV_HEADER_BYTES: usize = 20;
 pub const MONGREL_KV_LAYER_DESC_BYTES: usize = 22;
 /// Fixed `MongrelKV` v2 per-layer descriptor size in bytes (`<HHBBBBIIII`).
 pub const MONGREL_KV_V2_LAYER_DESC_BYTES: usize = 24;
+/// Maximum number of dynamic global full-attention layers in `scope_id = 8` (`generic_global`).
+pub const MKKV_MAX_GENERIC_LAYERS: usize = 64;
 
 /// Quantization layout stored inside an `MongrelKV` v1/v2 binary page payload.
 ///
@@ -117,6 +119,7 @@ pub fn scope_to_wire_id(scope: MongrelKvScope) -> u8 {
         MongrelKvScope::FaPlus22 => 5,
         MongrelKvScope::FaPlusTop17 => 6,
         MongrelKvScope::Top11To23 => 7,
+        MongrelKvScope::GenericGlobal => 8,
     }
 }
 
@@ -130,6 +133,7 @@ pub fn scope_from_wire_id(id: u8) -> Result<MongrelKvScope> {
         5 => Ok(MongrelKvScope::FaPlus22),
         6 => Ok(MongrelKvScope::FaPlusTop17),
         7 => Ok(MongrelKvScope::Top11To23),
+        8 => Ok(MongrelKvScope::GenericGlobal),
         other => Err(MindfallError::Validation(format!(
             "unknown MongrelKV scope_id {other}"
         ))),
@@ -200,6 +204,11 @@ fn expected_layer_lengths(
             "MongrelKV n_tokens must be >= 1".into(),
         ));
     }
+    if n_kv_heads == 0 || head_dim == 0 {
+        return Err(MindfallError::Validation(
+            "MongrelKV n_kv_heads and head_dim must be >= 1".into(),
+        ));
+    }
     let n_el = (n_tokens as usize)
         .checked_mul(n_kv_heads as usize)
         .and_then(|v| v.checked_mul(head_dim as usize))
@@ -246,12 +255,21 @@ fn validate_mongrel_kv_page(blob: &MongrelKvPageBlob) -> Result<()> {
         return validate_mongrel_kv_v2_page(blob);
     }
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let is_generic_global = blob.scope.is_dynamic_layer_set();
     if blob.n_tokens == 0 {
         return Err(MindfallError::Validation(
             "MongrelKV n_tokens must be >= 1".into(),
         ));
     }
-    if blob.n_kv_heads as usize != geom.local_nkv || blob.n_kv_heads as usize != geom.global_nkv {
+    if is_generic_global {
+        if blob.n_kv_heads == 0 {
+            return Err(MindfallError::Validation(
+                "MongrelKV generic_global n_kv_heads must be >= 1".into(),
+            ));
+        }
+    } else if blob.n_kv_heads as usize != geom.local_nkv
+        || blob.n_kv_heads as usize != geom.global_nkv
+    {
         return Err(MindfallError::Validation(format!(
             "MongrelKV n_kv_heads ({}) does not match Bolt E4B ({})",
             blob.n_kv_heads, geom.local_nkv
@@ -266,7 +284,14 @@ fn validate_mongrel_kv_page(blob: &MongrelKvPageBlob) -> Result<()> {
         )));
     }
     let expected_layers = blob.scope.layer_ids();
-    if blob.layers.len() != expected_layers.len() {
+    if is_generic_global {
+        if blob.layers.is_empty() || blob.layers.len() > MKKV_MAX_GENERIC_LAYERS {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV generic_global layer count ({}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}",
+                blob.layers.len()
+            )));
+        }
+    } else if blob.layers.len() != expected_layers.len() {
         return Err(MindfallError::Validation(format!(
             "MongrelKV layer count ({}) does not match scope {} ({})",
             blob.layers.len(),
@@ -274,47 +299,69 @@ fn validate_mongrel_kv_page(blob: &MongrelKvPageBlob) -> Result<()> {
             expected_layers.len()
         )));
     }
+    let mut prev_lid: Option<u16> = None;
     for (idx, layer) in blob.layers.iter().enumerate() {
-        let exp_id = expected_layers[idx];
-        if layer.layer_id != exp_id {
-            return Err(MindfallError::Validation(format!(
-                "MongrelKV layer[{idx}] id ({}) does not match expected {exp_id} for scope {}",
-                layer.layer_id,
-                blob.scope.as_str()
-            )));
+        let lid = layer.layer_id;
+        if is_generic_global {
+            if let Some(prev) = prev_lid {
+                if lid <= prev {
+                    return Err(MindfallError::Validation(format!(
+                        "MongrelKV generic_global layer[{idx}] id ({lid}) must be strictly greater than previous ({prev})"
+                    )));
+                }
+            }
+            prev_lid = Some(lid);
+        } else {
+            let exp_id = expected_layers[idx];
+            if lid != exp_id {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV layer[{idx}] id ({lid}) does not match expected {exp_id} for scope {}",
+                    blob.scope.as_str()
+                )));
+            }
         }
         if let Some(lq) = layer.quant {
             if lq != blob.quant {
                 return Err(MindfallError::Validation(format!(
-                    "MongrelKV v1 layer {exp_id} quant {} conflicts with page quant {} (use MongrelKV v2)",
+                    "MongrelKV v1 layer {lid} quant {} conflicts with page quant {} (use MongrelKV v2)",
                     lq.as_str(),
                     blob.quant.as_str()
                 )));
             }
         }
-        let exp_global = MongrelKvScope::is_global_layer(exp_id);
+        let exp_global = if is_generic_global {
+            true
+        } else {
+            MongrelKvScope::is_global_layer(lid)
+        };
         if layer.is_global != exp_global {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV layer {exp_id} is_global={} does not match expected {exp_global}",
+                "MongrelKV layer {lid} is_global={} does not match expected {exp_global}",
                 layer.is_global
             )));
         }
-        let exp_head_dim = if exp_global {
-            geom.global_head_dim
-        } else {
-            geom.local_head_dim
-        } as u16;
-        if layer.head_dim != exp_head_dim {
+        if !is_generic_global {
+            let exp_head_dim = if exp_global {
+                geom.global_head_dim
+            } else {
+                geom.local_head_dim
+            } as u16;
+            if layer.head_dim != exp_head_dim {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV layer {lid} head_dim ({}) does not match expected {exp_head_dim}",
+                    layer.head_dim
+                )));
+            }
+        } else if layer.head_dim == 0 {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV layer {exp_id} head_dim ({}) does not match expected {exp_head_dim}",
-                layer.head_dim
+                "MongrelKV generic_global layer {lid} head_dim must be >= 1"
             )));
         }
         let (exp_data_len, exp_scales_len) =
             expected_layer_lengths(blob.quant, blob.n_tokens, blob.n_kv_heads, layer.head_dim)?;
         if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_data_len {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV layer {exp_id} k/v byte length ({}/{}) != expected {exp_data_len}",
+                "MongrelKV layer {lid} k/v byte length ({}/{}) != expected {exp_data_len}",
                 layer.k_data.len(),
                 layer.v_data.len()
             )));
@@ -322,7 +369,7 @@ fn validate_mongrel_kv_page(blob: &MongrelKvPageBlob) -> Result<()> {
         if layer.k_scales_f16.len() != exp_scales_len || layer.v_scales_f16.len() != exp_scales_len
         {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV layer {exp_id} k/v scale byte length ({}/{}) != expected {exp_scales_len}",
+                "MongrelKV layer {lid} k/v scale byte length ({}/{}) != expected {exp_scales_len}",
                 layer.k_scales_f16.len(),
                 layer.v_scales_f16.len()
             )));
@@ -333,12 +380,21 @@ fn validate_mongrel_kv_page(blob: &MongrelKvPageBlob) -> Result<()> {
 
 fn validate_mongrel_kv_v2_page(blob: &MongrelKvPageBlob) -> Result<()> {
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let is_generic_global = blob.scope.is_dynamic_layer_set();
     if blob.n_tokens == 0 {
         return Err(MindfallError::Validation(
             "MongrelKV v2 n_tokens must be >= 1".into(),
         ));
     }
-    if blob.n_kv_heads as usize != geom.local_nkv || blob.n_kv_heads as usize != geom.global_nkv {
+    if is_generic_global {
+        if blob.n_kv_heads == 0 {
+            return Err(MindfallError::Validation(
+                "MongrelKV v2 generic_global n_kv_heads must be >= 1".into(),
+            ));
+        }
+    } else if blob.n_kv_heads as usize != geom.local_nkv
+        || blob.n_kv_heads as usize != geom.global_nkv
+    {
         return Err(MindfallError::Validation(format!(
             "MongrelKV v2 n_kv_heads ({}) does not match Bolt E4B ({})",
             blob.n_kv_heads, geom.local_nkv
@@ -351,7 +407,14 @@ fn validate_mongrel_kv_v2_page(blob: &MongrelKvPageBlob) -> Result<()> {
         )));
     }
     let expected_layers = blob.scope.layer_ids();
-    if blob.layers.len() != expected_layers.len() {
+    if is_generic_global {
+        if blob.layers.is_empty() || blob.layers.len() > MKKV_MAX_GENERIC_LAYERS {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV v2 generic_global layer count ({}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}",
+                blob.layers.len()
+            )));
+        }
+    } else if blob.layers.len() != expected_layers.len() {
         return Err(MindfallError::Validation(format!(
             "MongrelKV v2 layer count ({}) does not match scope {} ({})",
             blob.layers.len(),
@@ -359,43 +422,65 @@ fn validate_mongrel_kv_v2_page(blob: &MongrelKvPageBlob) -> Result<()> {
             expected_layers.len()
         )));
     }
+    let mut prev_lid: Option<u16> = None;
     for (idx, layer) in blob.layers.iter().enumerate() {
-        let exp_id = expected_layers[idx];
-        if layer.layer_id != exp_id {
-            return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer[{idx}] id ({}) does not match expected {exp_id} for scope {}",
-                layer.layer_id,
-                blob.scope.as_str()
-            )));
+        let lid = layer.layer_id;
+        if is_generic_global {
+            if let Some(prev) = prev_lid {
+                if lid <= prev {
+                    return Err(MindfallError::Validation(format!(
+                        "MongrelKV v2 generic_global layer[{idx}] id ({lid}) must be strictly greater than previous ({prev})"
+                    )));
+                }
+            }
+            prev_lid = Some(lid);
+        } else {
+            let exp_id = expected_layers[idx];
+            if lid != exp_id {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV v2 layer[{idx}] id ({lid}) does not match expected {exp_id} for scope {}",
+                    blob.scope.as_str()
+                )));
+            }
         }
         let lq = layer.quant.ok_or_else(|| {
             MindfallError::Validation(format!(
-                "MongrelKV v2 layer {exp_id} missing explicit per-layer quant"
+                "MongrelKV v2 layer {lid} missing explicit per-layer quant"
             ))
         })?;
-        let exp_global = MongrelKvScope::is_global_layer(exp_id);
+        let exp_global = if is_generic_global {
+            true
+        } else {
+            MongrelKvScope::is_global_layer(lid)
+        };
         if layer.is_global != exp_global {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {exp_id} is_global={} does not match expected {exp_global}",
+                "MongrelKV v2 layer {lid} is_global={} does not match expected {exp_global}",
                 layer.is_global
             )));
         }
-        let exp_head_dim = if exp_global {
-            geom.global_head_dim
-        } else {
-            geom.local_head_dim
-        } as u16;
-        if layer.head_dim != exp_head_dim {
+        if !is_generic_global {
+            let exp_head_dim = if exp_global {
+                geom.global_head_dim
+            } else {
+                geom.local_head_dim
+            } as u16;
+            if layer.head_dim != exp_head_dim {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV v2 layer {lid} head_dim ({}) does not match expected {exp_head_dim}",
+                    layer.head_dim
+                )));
+            }
+        } else if layer.head_dim == 0 {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {exp_id} head_dim ({}) does not match expected {exp_head_dim}",
-                layer.head_dim
+                "MongrelKV v2 generic_global layer {lid} head_dim must be >= 1"
             )));
         }
         let (exp_data_len, exp_scales_len) =
             expected_layer_lengths(lq, blob.n_tokens, blob.n_kv_heads, layer.head_dim)?;
         if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_data_len {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {exp_id} ({}) k/v byte length ({}/{}) != expected {exp_data_len}",
+                "MongrelKV v2 layer {lid} ({}) k/v byte length ({}/{}) != expected {exp_data_len}",
                 lq.as_str(),
                 layer.k_data.len(),
                 layer.v_data.len()
@@ -404,7 +489,7 @@ fn validate_mongrel_kv_v2_page(blob: &MongrelKvPageBlob) -> Result<()> {
         if layer.k_scales_f16.len() != exp_scales_len || layer.v_scales_f16.len() != exp_scales_len
         {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {exp_id} ({}) k/v scale byte length ({}/{}) != expected {exp_scales_len}",
+                "MongrelKV v2 layer {lid} ({}) k/v scale byte length ({}/{}) != expected {exp_scales_len}",
                 lq.as_str(),
                 layer.k_scales_f16.len(),
                 layer.v_scales_f16.len()
@@ -580,8 +665,15 @@ pub fn decode_mongrel_kv_blob(bytes: &[u8]) -> Result<MongrelKvPageBlob> {
         )));
     }
 
+    let is_generic_global = scope.is_dynamic_layer_set();
     let expected_layers = scope.layer_ids();
-    if n_layers != expected_layers.len() {
+    if is_generic_global {
+        if n_layers == 0 || n_layers > MKKV_MAX_GENERIC_LAYERS {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV generic_global header n_layers ({n_layers}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}"
+            )));
+        }
+    } else if n_layers != expected_layers.len() {
         return Err(MindfallError::Validation(format!(
             "MongrelKV header n_layers ({n_layers}) != expected {} for scope {}",
             expected_layers.len(),
@@ -736,7 +828,11 @@ pub fn decode_mongrel_kv_blob(bytes: &[u8]) -> Result<MongrelKvPageBlob> {
                 layers.push(MongrelKvLayerBlob {
                     layer_id,
                     head_dim,
-                    is_global: MongrelKvScope::is_global_layer(layer_id),
+                    is_global: if is_generic_global {
+                        true
+                    } else {
+                        MongrelKvScope::is_global_layer(layer_id)
+                    },
                     quant: Some(lq),
                     k_data,
                     v_data,
@@ -782,6 +878,7 @@ pub struct MongrelKvMetadata {
     pub n_kv_heads: u16,
     pub n_layers: usize,
     pub layer_quants: Vec<(u16, KvQuantKind)>,
+    pub layer_head_dims: Vec<u16>,
 }
 
 impl MongrelKvMetadata {
@@ -793,16 +890,33 @@ impl MongrelKvMetadata {
         }
     }
 
+    /// Returns `true` if any layer described by this page metadata is a local SWA layer.
+    pub fn has_local_layers(&self) -> bool {
+        if self.scope.is_dynamic_layer_set() {
+            return false;
+        }
+        self.layer_quants
+            .iter()
+            .any(|&(lid, _)| !MongrelKvScope::is_global_layer(lid))
+    }
+
     /// Estimate exact `MongrelKvPageSession::decoded_cache` footprint (FP32 K/V + serialized blob).
     pub fn estimate_decoded_cache_bytes(&self, raw_blob_len: usize) -> usize {
         let geom = BoltKvGeometry::nemotron_bolt_e4b();
         let mut total_elems = 0usize;
-        for &(lid, _) in &self.layer_quants {
-            let head_dim = if MongrelKvScope::is_global_layer(lid) {
-                geom.global_head_dim
-            } else {
-                geom.local_head_dim
-            };
+        for (idx, &(lid, _)) in self.layer_quants.iter().enumerate() {
+            let head_dim = self
+                .layer_head_dims
+                .get(idx)
+                .copied()
+                .map(usize::from)
+                .unwrap_or_else(|| {
+                    if self.scope.is_dynamic_layer_set() || MongrelKvScope::is_global_layer(lid) {
+                        geom.global_head_dim
+                    } else {
+                        geom.local_head_dim
+                    }
+                });
             let per_tensor = (self.n_tokens as usize)
                 .saturating_mul(self.n_kv_heads as usize)
                 .saturating_mul(head_dim);
@@ -888,15 +1002,28 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
             "MongrelKV n_tokens must be >= 1".into(),
         ));
     }
+    let is_generic_global = scope.is_dynamic_layer_set();
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
-    if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
+    if is_generic_global {
+        if n_kv_heads == 0 {
+            return Err(MindfallError::Validation(
+                "MongrelKV generic_global n_kv_heads must be >= 1".into(),
+            ));
+        }
+    } else if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
         return Err(MindfallError::Validation(format!(
             "MongrelKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({})",
             geom.local_nkv
         )));
     }
     let expected_layers = scope.layer_ids();
-    if n_layers != expected_layers.len() {
+    if is_generic_global {
+        if n_layers == 0 || n_layers > MKKV_MAX_GENERIC_LAYERS {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV generic_global header n_layers ({n_layers}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}"
+            )));
+        }
+    } else if n_layers != expected_layers.len() {
         return Err(MindfallError::Validation(format!(
             "MongrelKV header n_layers ({n_layers}) != expected {} for scope {}",
             expected_layers.len(),
@@ -932,7 +1059,9 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
             }
             let mut pos = MONGREL_KV_HEADER_BYTES;
             let mut layer_quants = Vec::with_capacity(n_layers);
-            for (idx, &exp_id) in expected_layers.iter().enumerate() {
+            let mut layer_head_dims = Vec::with_capacity(n_layers);
+            let mut prev_lid: Option<u16> = None;
+            for idx in 0..n_layers {
                 let desc_end = pos
                     .checked_add(MONGREL_KV_LAYER_DESC_BYTES)
                     .ok_or_else(|| MindfallError::Validation("MongrelKV offset overflow".into()))?;
@@ -943,22 +1072,49 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                 }
                 let d = &bytes[pos..desc_end];
                 let layer_id = u16::from_le_bytes([d[0], d[1]]);
-                if layer_id != exp_id {
-                    return Err(MindfallError::Validation(format!(
-                        "MongrelKV layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
-                        scope.as_str()
-                    )));
-                }
-                let exp_global = MongrelKvScope::is_global_layer(exp_id);
-                let head_dim = u16::from_le_bytes([d[2], d[3]]);
-                let exp_head_dim = if exp_global {
-                    geom.global_head_dim
+                if is_generic_global {
+                    if let Some(prev) = prev_lid {
+                        if layer_id <= prev {
+                            return Err(MindfallError::Validation(format!(
+                                "MongrelKV generic_global layer[{idx}] id ({layer_id}) must be strictly greater than previous ({prev})"
+                            )));
+                        }
+                    }
+                    prev_lid = Some(layer_id);
                 } else {
-                    geom.local_head_dim
-                } as u16;
-                if head_dim != exp_head_dim {
+                    let exp_id = *expected_layers.get(idx).ok_or_else(|| {
+                        MindfallError::Validation(format!(
+                            "MongrelKV layer index {idx} out of bounds for scope {}",
+                            scope.as_str()
+                        ))
+                    })?;
+                    if layer_id != exp_id {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                            scope.as_str()
+                        )));
+                    }
+                }
+                let exp_global = if is_generic_global {
+                    true
+                } else {
+                    MongrelKvScope::is_global_layer(layer_id)
+                };
+                let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                if !is_generic_global {
+                    let exp_head_dim = if exp_global {
+                        geom.global_head_dim
+                    } else {
+                        geom.local_head_dim
+                    } as u16;
+                    if head_dim != exp_head_dim {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV layer {layer_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                        )));
+                    }
+                } else if head_dim == 0 {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                        "MongrelKV generic_global layer {layer_id} head_dim must be >= 1"
                     )));
                 }
                 let is_global_byte = d[4];
@@ -969,7 +1125,7 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                 }
                 if (is_global_byte == 1) != exp_global {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV layer {exp_id} is_global={} does not match expected {exp_global}",
+                        "MongrelKV layer {layer_id} is_global={} does not match expected {exp_global}",
                         is_global_byte == 1
                     )));
                 }
@@ -987,12 +1143,12 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                     expected_layer_lengths(quant, n_tokens, n_kv_heads, head_dim)?;
                 if k_len != exp_data_len || v_len != exp_data_len {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV layer {exp_id} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}"
+                        "MongrelKV layer {layer_id} k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}"
                     )));
                 }
                 if ks_len != exp_scales_len || vs_len != exp_scales_len {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV layer {exp_id} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+                        "MongrelKV layer {layer_id} k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}"
                     )));
                 }
                 pos = desc_end;
@@ -1013,6 +1169,7 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                     }
                 }
                 layer_quants.push((layer_id, quant));
+                layer_head_dims.push(head_dim);
             }
             if pos != bytes.len() {
                 return Err(MindfallError::Validation(format!(
@@ -1030,6 +1187,7 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                 n_kv_heads,
                 n_layers,
                 layer_quants,
+                layer_head_dims,
             })
         }
         MONGREL_KV_VERSION_V2 => {
@@ -1045,7 +1203,9 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
             }
             let mut pos = MONGREL_KV_HEADER_BYTES;
             let mut layer_quants = Vec::with_capacity(n_layers);
-            for (idx, &exp_id) in expected_layers.iter().enumerate() {
+            let mut layer_head_dims = Vec::with_capacity(n_layers);
+            let mut prev_lid: Option<u16> = None;
+            for idx in 0..n_layers {
                 let desc_end = pos
                     .checked_add(MONGREL_KV_V2_LAYER_DESC_BYTES)
                     .ok_or_else(|| MindfallError::Validation("MongrelKV v2 offset overflow".into()))?;
@@ -1056,22 +1216,49 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                 }
                 let d = &bytes[pos..desc_end];
                 let layer_id = u16::from_le_bytes([d[0], d[1]]);
-                if layer_id != exp_id {
-                    return Err(MindfallError::Validation(format!(
-                        "MongrelKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
-                        scope.as_str()
-                    )));
-                }
-                let exp_global = MongrelKvScope::is_global_layer(exp_id);
-                let head_dim = u16::from_le_bytes([d[2], d[3]]);
-                let exp_head_dim = if exp_global {
-                    geom.global_head_dim
+                if is_generic_global {
+                    if let Some(prev) = prev_lid {
+                        if layer_id <= prev {
+                            return Err(MindfallError::Validation(format!(
+                                "MongrelKV v2 generic_global layer[{idx}] id ({layer_id}) must be strictly greater than previous ({prev})"
+                            )));
+                        }
+                    }
+                    prev_lid = Some(layer_id);
                 } else {
-                    geom.local_head_dim
-                } as u16;
-                if head_dim != exp_head_dim {
+                    let exp_id = *expected_layers.get(idx).ok_or_else(|| {
+                        MindfallError::Validation(format!(
+                            "MongrelKV v2 layer index {idx} out of bounds for scope {}",
+                            scope.as_str()
+                        ))
+                    })?;
+                    if layer_id != exp_id {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                            scope.as_str()
+                        )));
+                    }
+                }
+                let exp_global = if is_generic_global {
+                    true
+                } else {
+                    MongrelKvScope::is_global_layer(layer_id)
+                };
+                let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                if !is_generic_global {
+                    let exp_head_dim = if exp_global {
+                        geom.global_head_dim
+                    } else {
+                        geom.local_head_dim
+                    } as u16;
+                    if head_dim != exp_head_dim {
+                        return Err(MindfallError::Validation(format!(
+                            "MongrelKV v2 layer {layer_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                        )));
+                    }
+                } else if head_dim == 0 {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV v2 layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                        "MongrelKV v2 generic_global layer {layer_id} head_dim must be >= 1"
                     )));
                 }
                 let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
@@ -1102,13 +1289,13 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                     expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
                 if k_len != exp_data_len || v_len != exp_data_len {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV v2 layer {exp_id} ({}) k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}",
+                        "MongrelKV v2 layer {layer_id} ({}) k/v byte length ({k_len}/{v_len}) != expected {exp_data_len}",
                         lq.as_str()
                     )));
                 }
                 if ks_len != exp_scales_len || vs_len != exp_scales_len {
                     return Err(MindfallError::Validation(format!(
-                        "MongrelKV v2 layer {exp_id} ({}) k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}",
+                        "MongrelKV v2 layer {layer_id} ({}) k/v scale byte length ({ks_len}/{vs_len}) != expected {exp_scales_len}",
                         lq.as_str()
                     )));
                 }
@@ -1130,6 +1317,7 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                     }
                 }
                 layer_quants.push((layer_id, lq));
+                layer_head_dims.push(head_dim);
             }
             if pos != bytes.len() {
                 return Err(MindfallError::Validation(format!(
@@ -1147,6 +1335,7 @@ fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<Mongre
                 n_kv_heads,
                 n_layers,
                 layer_quants,
+                layer_head_dims,
             })
         }
         other => Err(MindfallError::Validation(format!(
@@ -1270,15 +1459,28 @@ fn parse_mongrel_kv_v2_wire_view(bytes: &[u8]) -> Result<MongrelKvV2WireView<'_>
             "MongrelKV n_tokens must be >= 1".into(),
         ));
     }
+    let is_generic_global = scope.is_dynamic_layer_set();
     let geom = BoltKvGeometry::nemotron_bolt_e4b();
-    if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
+    if is_generic_global {
+        if n_kv_heads == 0 {
+            return Err(MindfallError::Validation(
+                "MongrelKV v2 generic_global n_kv_heads must be >= 1".into(),
+            ));
+        }
+    } else if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
         return Err(MindfallError::Validation(format!(
             "MongrelKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({})",
             geom.local_nkv
         )));
     }
     let expected_layers = scope.layer_ids();
-    if n_layers != expected_layers.len() {
+    if is_generic_global {
+        if n_layers == 0 || n_layers > MKKV_MAX_GENERIC_LAYERS {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV v2 generic_global header n_layers ({n_layers}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}"
+            )));
+        }
+    } else if n_layers != expected_layers.len() {
         return Err(MindfallError::Validation(format!(
             "MongrelKV header n_layers ({n_layers}) != expected {} for scope {}",
             expected_layers.len(),
@@ -1302,7 +1504,8 @@ fn parse_mongrel_kv_v2_wire_view(bytes: &[u8]) -> Result<MongrelKvV2WireView<'_>
 
     let mut pos = MONGREL_KV_HEADER_BYTES;
     let mut layers = Vec::with_capacity(n_layers);
-    for (idx, &exp_id) in expected_layers.iter().enumerate() {
+    let mut prev_lid: Option<u16> = None;
+    for idx in 0..n_layers {
         let desc_end = pos
             .checked_add(MONGREL_KV_V2_LAYER_DESC_BYTES)
             .ok_or_else(|| MindfallError::Validation("MongrelKV v2 offset overflow".into()))?;
@@ -1313,22 +1516,49 @@ fn parse_mongrel_kv_v2_wire_view(bytes: &[u8]) -> Result<MongrelKvV2WireView<'_>
         }
         let d = &bytes[pos..desc_end];
         let layer_id = u16::from_le_bytes([d[0], d[1]]);
-        if layer_id != exp_id {
-            return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
-                scope.as_str()
-            )));
-        }
-        let exp_global = MongrelKvScope::is_global_layer(exp_id);
-        let head_dim = u16::from_le_bytes([d[2], d[3]]);
-        let exp_head_dim = if exp_global {
-            geom.global_head_dim
+        if is_generic_global {
+            if let Some(prev) = prev_lid {
+                if layer_id <= prev {
+                    return Err(MindfallError::Validation(format!(
+                        "MongrelKV v2 generic_global layer[{idx}] id ({layer_id}) must be strictly greater than previous ({prev})"
+                    )));
+                }
+            }
+            prev_lid = Some(layer_id);
         } else {
-            geom.local_head_dim
-        } as u16;
-        if head_dim != exp_head_dim {
+            let exp_id = *expected_layers.get(idx).ok_or_else(|| {
+                MindfallError::Validation(format!(
+                    "MongrelKV v2 layer index {idx} out of bounds for scope {}",
+                    scope.as_str()
+                ))
+            })?;
+            if layer_id != exp_id {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                    scope.as_str()
+                )));
+            }
+        }
+        let exp_global = if is_generic_global {
+            true
+        } else {
+            MongrelKvScope::is_global_layer(layer_id)
+        };
+        let head_dim = u16::from_le_bytes([d[2], d[3]]);
+        if !is_generic_global {
+            let exp_head_dim = if exp_global {
+                geom.global_head_dim
+            } else {
+                geom.local_head_dim
+            } as u16;
+            if head_dim != exp_head_dim {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV v2 layer {layer_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                )));
+            }
+        } else if head_dim == 0 {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                "MongrelKV v2 generic_global layer {layer_id} head_dim must be >= 1"
             )));
         }
         let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
@@ -1354,7 +1584,7 @@ fn parse_mongrel_kv_v2_wire_view(bytes: &[u8]) -> Result<MongrelKvV2WireView<'_>
             || vs_len != exp_scales_len
         {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV v2 layer {exp_id} byte length mismatch against expected ({exp_data_len}/{exp_scales_len})"
+                "MongrelKV v2 layer {layer_id} byte length mismatch against expected ({exp_data_len}/{exp_scales_len})"
             )));
         }
         pos = desc_end;
@@ -2360,6 +2590,20 @@ impl MemoryPageManifest {
 
     /// Fail closed unless `layer_set` matches the exact sorted layer IDs for `scope`.
     pub fn validate_mongrel_kv_scope(&self, scope: MongrelKvScope) -> Result<()> {
+        if scope.is_dynamic_layer_set() {
+            if self.layer_set.is_empty()
+                || self.layer_set.len() > MKKV_MAX_GENERIC_LAYERS
+                || !self.layer_set.windows(2).all(|w| w[1] > w[0])
+            {
+                return Err(MindfallError::Validation(format!(
+                    "page {} layer_set {:?} is invalid for MongrelKvScope::{} (expected 1..={MKKV_MAX_GENERIC_LAYERS} strictly ascending layer IDs)",
+                    self.payload_reference,
+                    self.layer_set,
+                    scope.as_str()
+                )));
+            }
+            return Ok(());
+        }
         let expected = scope.layer_ids();
         if self.layer_set.as_slice() != expected {
             return Err(MindfallError::Validation(format!(
@@ -3183,11 +3427,18 @@ pub fn dequantize_mongrel_kv_bytes_to_f32(
         pos += ks_len;
         let v_scales = &bytes[pos..pos + vs_len];
         pos += vs_len;
-        let hd = if MongrelKvScope::is_global_layer(layer_id) {
-            geom.global_head_dim
-        } else {
-            geom.local_head_dim
-        };
+        let hd = meta
+            .layer_head_dims
+            .get(idx)
+            .copied()
+            .map(usize::from)
+            .unwrap_or_else(|| {
+                if meta.scope.is_dynamic_layer_set() || MongrelKvScope::is_global_layer(layer_id) {
+                    geom.global_head_dim
+                } else {
+                    geom.local_head_dim
+                }
+            });
         let n_el = n_tokens
             .checked_mul(n_kv_heads)
             .and_then(|v| v.checked_mul(hd))
@@ -3298,6 +3549,15 @@ pub fn verify_manifest_matches_mongrel_kv_metadata(
     meta: &MongrelKvMetadata,
 ) -> Result<()> {
     manifest.validate_mongrel_kv_scope(meta.scope)?;
+    if meta.scope.is_dynamic_layer_set() {
+        let meta_lids: Vec<u16> = meta.layer_quants.iter().map(|&(lid, _)| lid).collect();
+        if manifest.layer_set != meta_lids {
+            return Err(MindfallError::Validation(format!(
+                "manifest layer_set {:?} != MongrelKV generic_global layers {:?}",
+                manifest.layer_set, meta_lids
+            )));
+        }
+    }
     let (exp_quant, exp_dtype) = if meta.is_mixed_v2 {
         ("mixed_v2", "mixed_v2")
     } else {
@@ -3380,6 +3640,7 @@ pub fn verify_manifest_and_mongrel_kv_blob(
             .iter()
             .map(|l| (l.layer_id, l.effective_quant(blob.quant)))
             .collect(),
+        layer_head_dims: blob.layers.iter().map(|l| l.head_dim).collect(),
     };
     verify_manifest_matches_mongrel_kv_metadata(manifest, &meta)?;
     Ok(Some(blob))
@@ -4165,15 +4426,28 @@ impl MemoryPageStore {
                 "MongrelKV n_tokens must be >= 1".into(),
             ));
         }
+        let is_generic_global = scope.is_dynamic_layer_set();
         let geom = BoltKvGeometry::nemotron_bolt_e4b();
-        if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
+        if is_generic_global {
+            if n_kv_heads == 0 {
+                return Err(MindfallError::Validation(
+                    "MongrelKV generic_global n_kv_heads must be >= 1".into(),
+                ));
+            }
+        } else if n_kv_heads as usize != geom.local_nkv || n_kv_heads as usize != geom.global_nkv {
             return Err(MindfallError::Validation(format!(
                 "MongrelKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({})",
                 geom.local_nkv
             )));
         }
         let expected_layers = scope.layer_ids();
-        if n_layers != expected_layers.len() {
+        if is_generic_global {
+            if n_layers == 0 || n_layers > MKKV_MAX_GENERIC_LAYERS {
+                return Err(MindfallError::Validation(format!(
+                    "MongrelKV generic_global header n_layers ({n_layers}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}"
+                )));
+            }
+        } else if n_layers != expected_layers.len() {
             return Err(MindfallError::Validation(format!(
                 "MongrelKV header n_layers ({n_layers}) != expected {} for scope {}",
                 expected_layers.len(),
@@ -4213,7 +4487,9 @@ impl MemoryPageStore {
                     )));
                 }
                 let mut layer_quants = Vec::with_capacity(n_layers);
-                for (idx, &exp_id) in expected_layers.iter().enumerate() {
+                let mut layer_head_dims = Vec::with_capacity(n_layers);
+                let mut prev_lid: Option<u16> = None;
+                for idx in 0..n_layers {
                     let desc_end =
                         pos.checked_add(MONGREL_KV_LAYER_DESC_BYTES)
                             .ok_or_else(|| {
@@ -4230,28 +4506,55 @@ impl MemoryPageStore {
                     })?;
                     pos = desc_end;
                     let layer_id = u16::from_le_bytes([d[0], d[1]]);
-                    if layer_id != exp_id {
-                        return Err(MindfallError::Validation(format!(
-                            "MongrelKV layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
-                            scope.as_str()
-                        )));
-                    }
-                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
-                    let head_dim = u16::from_le_bytes([d[2], d[3]]);
-                    let exp_head_dim = if exp_global {
-                        geom.global_head_dim
+                    if is_generic_global {
+                        if let Some(prev) = prev_lid {
+                            if layer_id <= prev {
+                                return Err(MindfallError::Validation(format!(
+                                    "MongrelKV generic_global layer[{idx}] id ({layer_id}) must be strictly greater than previous ({prev})"
+                                )));
+                            }
+                        }
+                        prev_lid = Some(layer_id);
                     } else {
-                        geom.local_head_dim
-                    } as u16;
-                    if head_dim != exp_head_dim {
+                        let exp_id = *expected_layers.get(idx).ok_or_else(|| {
+                            MindfallError::Validation(format!(
+                                "MongrelKV layer index {idx} out of bounds for scope {}",
+                                scope.as_str()
+                            ))
+                        })?;
+                        if layer_id != exp_id {
+                            return Err(MindfallError::Validation(format!(
+                                "MongrelKV layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                                scope.as_str()
+                            )));
+                        }
+                    }
+                    let exp_global = if is_generic_global {
+                        true
+                    } else {
+                        MongrelKvScope::is_global_layer(layer_id)
+                    };
+                    let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                    if !is_generic_global {
+                        let exp_head_dim = if exp_global {
+                            geom.global_head_dim
+                        } else {
+                            geom.local_head_dim
+                        } as u16;
+                        if head_dim != exp_head_dim {
+                            return Err(MindfallError::Validation(format!(
+                                "MongrelKV layer {layer_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                            )));
+                        }
+                    } else if head_dim == 0 {
                         return Err(MindfallError::Validation(format!(
-                            "MongrelKV layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                            "MongrelKV generic_global layer {layer_id} head_dim must be >= 1"
                         )));
                     }
                     let is_global_byte = d[4];
                     if is_global_byte > 1 || (is_global_byte == 1) != exp_global || d[5] != 0 {
                         return Err(MindfallError::Validation(format!(
-                            "MongrelKV layer {exp_id} invalid v1 descriptor flags"
+                            "MongrelKV layer {layer_id} invalid v1 descriptor flags"
                         )));
                     }
                     let k_len = u32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize;
@@ -4266,7 +4569,7 @@ impl MemoryPageStore {
                         || vs_len != exp_scales_len
                     {
                         return Err(MindfallError::Validation(format!(
-                            "MongrelKV layer {exp_id} byte length mismatch"
+                            "MongrelKV layer {layer_id} byte length mismatch"
                         )));
                     }
                     let payload_skip = k_len
@@ -4278,6 +4581,7 @@ impl MemoryPageStore {
                         })?;
                     skip_bytes(&mut file, &mut pos, payload_skip)?;
                     layer_quants.push((layer_id, quant));
+                    layer_head_dims.push(head_dim);
                 }
                 if pos != file_len {
                     return Err(MindfallError::Validation(format!(
@@ -4295,6 +4599,7 @@ impl MemoryPageStore {
                     n_kv_heads,
                     n_layers,
                     layer_quants,
+                    layer_head_dims,
                 }
             }
             MONGREL_KV_VERSION_V2 => {
@@ -4304,7 +4609,9 @@ impl MemoryPageStore {
                     ));
                 }
                 let mut layer_quants = Vec::with_capacity(n_layers);
-                for (idx, &exp_id) in expected_layers.iter().enumerate() {
+                let mut layer_head_dims = Vec::with_capacity(n_layers);
+                let mut prev_lid: Option<u16> = None;
+                for idx in 0..n_layers {
                     let desc_end =
                         pos.checked_add(MONGREL_KV_V2_LAYER_DESC_BYTES)
                             .ok_or_else(|| {
@@ -4321,22 +4628,49 @@ impl MemoryPageStore {
                     })?;
                     pos = desc_end;
                     let layer_id = u16::from_le_bytes([d[0], d[1]]);
-                    if layer_id != exp_id {
-                        return Err(MindfallError::Validation(format!(
-                            "MongrelKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
-                            scope.as_str()
-                        )));
-                    }
-                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
-                    let head_dim = u16::from_le_bytes([d[2], d[3]]);
-                    let exp_head_dim = if exp_global {
-                        geom.global_head_dim
+                    if is_generic_global {
+                        if let Some(prev) = prev_lid {
+                            if layer_id <= prev {
+                                return Err(MindfallError::Validation(format!(
+                                    "MongrelKV v2 generic_global layer[{idx}] id ({layer_id}) must be strictly greater than previous ({prev})"
+                                )));
+                            }
+                        }
+                        prev_lid = Some(layer_id);
                     } else {
-                        geom.local_head_dim
-                    } as u16;
-                    if head_dim != exp_head_dim {
+                        let exp_id = *expected_layers.get(idx).ok_or_else(|| {
+                            MindfallError::Validation(format!(
+                                "MongrelKV v2 layer index {idx} out of bounds for scope {}",
+                                scope.as_str()
+                            ))
+                        })?;
+                        if layer_id != exp_id {
+                            return Err(MindfallError::Validation(format!(
+                                "MongrelKV v2 layer[{idx}] id ({layer_id}) does not match expected {exp_id} for scope {}",
+                                scope.as_str()
+                            )));
+                        }
+                    }
+                    let exp_global = if is_generic_global {
+                        true
+                    } else {
+                        MongrelKvScope::is_global_layer(layer_id)
+                    };
+                    let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                    if !is_generic_global {
+                        let exp_head_dim = if exp_global {
+                            geom.global_head_dim
+                        } else {
+                            geom.local_head_dim
+                        } as u16;
+                        if head_dim != exp_head_dim {
+                            return Err(MindfallError::Validation(format!(
+                                "MongrelKV v2 layer {layer_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                            )));
+                        }
+                    } else if head_dim == 0 {
                         return Err(MindfallError::Validation(format!(
-                            "MongrelKV v2 layer {exp_id} head_dim ({head_dim}) does not match expected {exp_head_dim}"
+                            "MongrelKV v2 generic_global layer {layer_id} head_dim must be >= 1"
                         )));
                     }
                     let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
@@ -4362,7 +4696,7 @@ impl MemoryPageStore {
                         || vs_len != exp_scales_len
                     {
                         return Err(MindfallError::Validation(format!(
-                            "MongrelKV v2 layer {exp_id} byte length mismatch"
+                            "MongrelKV v2 layer {layer_id} byte length mismatch"
                         )));
                     }
                     let payload_skip = k_len
@@ -4374,6 +4708,7 @@ impl MemoryPageStore {
                         })?;
                     skip_bytes(&mut file, &mut pos, payload_skip)?;
                     layer_quants.push((layer_id, lq));
+                    layer_head_dims.push(head_dim);
                 }
                 if pos != file_len {
                     return Err(MindfallError::Validation(format!(
@@ -4391,6 +4726,7 @@ impl MemoryPageStore {
                     n_kv_heads,
                     n_layers,
                     layer_quants,
+                    layer_head_dims,
                 }
             }
             other => {
@@ -6898,12 +7234,7 @@ impl MongrelKvPageSession {
         }
 
         let first = &pages[0];
-        if first
-            .scope
-            .layer_ids()
-            .iter()
-            .any(|&lid| !MongrelKvScope::is_global_layer(lid))
-        {
+        if first.scope.has_local_layers() {
             return Err(MindfallError::Validation(format!(
                 "compose_superpage refuses scope {:?} containing local sliding-window layers",
                 first.scope
@@ -8245,16 +8576,23 @@ impl MongrelKvPageSession {
             }
 
             let geom = BoltKvGeometry::nemotron_bolt_e4b();
-            let has_local_layers = meta
-                .layer_quants
-                .iter()
-                .any(|&(lid, _)| !MongrelKvScope::is_global_layer(lid));
+            let has_local_layers = meta.has_local_layers();
             let global_indices: Vec<(usize, usize)> = meta
                 .layer_quants
                 .iter()
                 .enumerate()
-                .filter(|(_, &(lid, _))| MongrelKvScope::is_global_layer(lid))
-                .map(|(idx, _)| (idx, geom.global_head_dim))
+                .filter(|(_, &(lid, _))| {
+                    meta.scope.is_dynamic_layer_set() || MongrelKvScope::is_global_layer(lid)
+                })
+                .map(|(idx, _)| {
+                    let hd = meta
+                        .layer_head_dims
+                        .get(idx)
+                        .copied()
+                        .map(usize::from)
+                        .unwrap_or(geom.global_head_dim);
+                    (idx, hd)
+                })
                 .collect();
 
             let delta = (target_pos_offset as i128) - (cached_pos_offset as i128);
@@ -8270,13 +8608,21 @@ impl MongrelKvPageSession {
                     )));
                 }
                 let t_rb0 = std::time::Instant::now();
-                let table = PartialRopeDeltaTable::new(
-                    delta,
-                    geom.global_head_dim,
-                    self.rope_dim,
-                    self.rope_base,
-                )?;
-                table.apply_layers_in_place(&mut layers_k_f32, &global_indices)?;
+                let uniform_hd = global_indices
+                    .first()
+                    .map(|&(_, hd)| hd)
+                    .filter(|&first_hd| global_indices.iter().all(|&(_, hd)| hd == first_hd));
+                if let Some(table_hd) = uniform_hd {
+                    let table =
+                        PartialRopeDeltaTable::new(delta, table_hd, self.rope_dim, self.rope_base)?;
+                    table.apply_layers_in_place(&mut layers_k_f32, &global_indices)?;
+                } else {
+                    for &(idx, hd) in &global_indices {
+                        let table =
+                            PartialRopeDeltaTable::new(delta, hd, self.rope_dim, self.rope_base)?;
+                        table.apply_batch_in_place(&mut layers_k_f32[idx], hd)?;
+                    }
+                }
                 (true, t_rb0.elapsed().as_secs_f64() * 1000.0)
             };
             (
@@ -12526,5 +12872,302 @@ mod hybrid_composite_tests {
         let sp = sess.compose_superpage(&[p_ok, p_unk], 32).unwrap();
         assert!(!sp.chunk_layout_known());
         assert!(sp.resolved_chunk_spans_for_sculpt().is_err());
+    }
+
+    #[test]
+    fn mongrel_kv_generic_global_scope8_gemma4_30l_60l_and_negatives() {
+        assert_eq!(scope_to_wire_id(MongrelKvScope::GenericGlobal), 8);
+        assert_eq!(
+            scope_from_wire_id(8).unwrap(),
+            MongrelKvScope::GenericGlobal
+        );
+        assert_eq!(MongrelKvScope::GenericGlobal.as_str(), "generic_global");
+        assert!(MongrelKvScope::GenericGlobal.is_dynamic_layer_set());
+        assert!(!MongrelKvScope::GenericGlobal.has_local_layers());
+        assert!(scope_from_wire_id(99).is_err());
+        assert!(scope_from_wire_id(255).is_err());
+
+        let build_layer = |lid: u16,
+                           n_tokens: u32,
+                           n_kv_heads: u16,
+                           head_dim: u16,
+                           is_global: bool,
+                           quant: KvQuantKind,
+                           v2: bool|
+         -> MongrelKvLayerBlob {
+            let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (head_dim as usize);
+            let k_vals: Vec<f32> = (0..n_el)
+                .map(|i| (((i + lid as usize * 7) % 19) as f32 - 9.0) * 0.125)
+                .collect();
+            let v_vals: Vec<f32> = (0..n_el)
+                .map(|i| (((i + lid as usize * 11) % 17) as f32 - 8.0) * 0.0625)
+                .collect();
+            let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&k_vals, quant).unwrap();
+            let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&v_vals, quant).unwrap();
+            MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim,
+                is_global,
+                quant: if v2 { Some(quant) } else { None },
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            }
+        };
+
+        // 1. Gemma 4 30L (gemma-4-26B-A4B): [5,11,17,23,29], 2 KV heads, 512 dim (v1 + v2)
+        let lids30 = [5u16, 11, 17, 23, 29];
+        let blob30_v1 = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: 2,
+            n_kv_heads: 2,
+            is_mixed_v2: false,
+            layers: lids30
+                .iter()
+                .map(|&lid| build_layer(lid, 2, 2, 512, true, KvQuantKind::Bf16, false))
+                .collect(),
+        };
+        let wire30_v1 = encode_mongrel_kv_blob(&blob30_v1).unwrap();
+        assert_eq!(wire30_v1[6], 8);
+        assert_eq!(decode_mongrel_kv_blob(&wire30_v1).unwrap(), blob30_v1);
+        let meta30_v1 = inspect_mongrel_kv_metadata(&wire30_v1).unwrap();
+        assert_eq!(meta30_v1.scope, MongrelKvScope::GenericGlobal);
+        assert!(!meta30_v1.has_local_layers());
+        assert_eq!(meta30_v1.layer_head_dims, vec![512u16; 5]);
+        assert_eq!(
+            meta30_v1.estimate_decoded_cache_bytes(wire30_v1.len()),
+            5 * 2 * 2 * 512 * 2 * 4 + wire30_v1.len()
+        );
+        validate_mongrel_kv_wire_finite(&wire30_v1).unwrap();
+
+        let blob30_v2 = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: 4,
+            n_kv_heads: 2,
+            is_mixed_v2: true,
+            layers: lids30
+                .iter()
+                .map(|&lid| {
+                    let q = if lid == 29 {
+                        KvQuantKind::Int8Group32
+                    } else {
+                        KvQuantKind::Int4Group32
+                    };
+                    build_layer(lid, 4, 2, 512, true, q, true)
+                })
+                .collect(),
+        };
+        let wire30_v2 = encode_mongrel_kv_blob_v2(&blob30_v2).unwrap();
+        assert_eq!(wire30_v2[6], 8);
+        assert_eq!(decode_mongrel_kv_blob(&wire30_v2).unwrap(), blob30_v2);
+        let (meta30_v2, (ks30, vs30)) = dequantize_mongrel_kv_bytes_to_f32(&wire30_v2).unwrap();
+        assert_eq!(meta30_v2.layer_head_dims, vec![512u16; 5]);
+        assert_eq!(ks30.len(), 5);
+        assert_eq!(vs30.len(), 5);
+        assert_eq!(ks30[4].len(), 4 * 2 * 512);
+
+        // 2. Gemma 4 60L (gemma-4-31B): [5,11,17,23,29,35,41,47,53,59], 4 KV heads, 512 dim
+        let lids60 = [5u16, 11, 17, 23, 29, 35, 41, 47, 53, 59];
+        let blob60_v2 = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: 2,
+            n_kv_heads: 4,
+            is_mixed_v2: true,
+            layers: lids60
+                .iter()
+                .map(|&lid| {
+                    let q = if lid == 59 {
+                        KvQuantKind::Int8Group32
+                    } else {
+                        KvQuantKind::Int4Group32
+                    };
+                    build_layer(lid, 2, 4, 512, true, q, true)
+                })
+                .collect(),
+        };
+        let wire60_v2 = encode_mongrel_kv_blob_v2(&blob60_v2).unwrap();
+        assert_eq!(decode_mongrel_kv_blob(&wire60_v2).unwrap(), blob60_v2);
+        let meta60 = inspect_mongrel_kv_metadata(&wire60_v2).unwrap();
+        assert_eq!(meta60.n_kv_heads, 4);
+        assert_eq!(meta60.n_layers, 10);
+        assert_eq!(
+            meta60.estimate_decoded_cache_bytes(wire60_v2.len()),
+            10 * 2 * 4 * 512 * 2 * 4 + wire60_v2.len()
+        );
+
+        // 3. Pure-GQA custom head_dim=128 (non-Bolt!) & Gemma 4 E2B ([4,9,14])
+        let blob_gqa = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Int8Group32,
+            group_size: 32,
+            n_tokens: 3,
+            n_kv_heads: 8,
+            is_mixed_v2: false,
+            layers: [0u16, 1, 2, 3]
+                .iter()
+                .map(|&lid| build_layer(lid, 3, 8, 128, true, KvQuantKind::Int8Group32, false))
+                .collect(),
+        };
+        let wire_gqa = encode_mongrel_kv_blob(&blob_gqa).unwrap();
+        let (meta_gqa, (ks_gqa, _)) = dequantize_mongrel_kv_bytes_to_f32(&wire_gqa).unwrap();
+        assert_eq!(meta_gqa.layer_head_dims, vec![128u16; 4]);
+        assert_eq!(ks_gqa[0].len(), 3 * 8 * 128);
+        assert_eq!(
+            meta_gqa.estimate_decoded_cache_bytes(wire_gqa.len()),
+            4 * 3 * 8 * 128 * 2 * 4 + wire_gqa.len()
+        );
+
+        // 4. End-to-end MemoryPageStore + MongrelKvPageSession (with RoPE rebase!) on Gemma 4 30L
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(tmp.path()).unwrap();
+        let raw = b"[mem:1]gemma4 30l global evidence[/mem:1]".to_vec();
+        let man = MemoryPageManifest {
+            memory_id: 1,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 1,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            content_hash: sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: "tok-g4".into(),
+            token_ids: vec![1, 2, 3, 4],
+            byte_token_map: vec![],
+            embedder_fingerprint: "emb-g4".into(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "gemma4-26b".into(),
+            adapter_fingerprint: None,
+            layer_set: lids30.to_vec(),
+            shape: vec![5, 4, 2],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "abs_rope_sw512".into(),
+            payload_reference: "gemma4_30l_p1".into(),
+            checksum: compute_combined_checksum(&raw, Some(&wire30_v2)),
+            ..Default::default()
+        };
+        man.validate_mongrel_kv_scope(MongrelKvScope::GenericGlobal)
+            .unwrap();
+        store
+            .stage_and_publish(
+                &man,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(wire30_v2.clone()),
+                },
+            )
+            .unwrap();
+        let (insp_meta, insp_len) = store
+            .inspect_latent_metadata_with_len("gemma4_30l_p1")
+            .unwrap();
+        assert_eq!(insp_len, wire30_v2.len());
+        assert_eq!(insp_meta.scope, MongrelKvScope::GenericGlobal);
+        assert_eq!(insp_meta.layer_head_dims, vec![512u16; 5]);
+
+        let mut sess = MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 32 * 1024 * 1024,
+                max_entries: 16,
+            },
+            128,
+            1_000_000.0,
+        );
+        let prep = sess
+            .prepare_page_with_mode(
+                &store,
+                "gemma4_30l_p1",
+                1,
+                1,
+                1,
+                1,
+                100,
+                "tok-g4",
+                "gemma4-26b",
+                None,
+                MongrelKvScope::GenericGlobal,
+                ExpectedPageQuant::MixedV2,
+                0,
+                16,
+                PagePrepareMode::EagerF32,
+            )
+            .unwrap();
+        assert_eq!(prep.scope, MongrelKvScope::GenericGlobal);
+        assert!(prep.rebased);
+        assert_eq!(prep.layers_k_f32.len(), 5);
+        assert_eq!(prep.layers_v_f32.len(), 5);
+
+        // 5. Negatives: unsorted, duplicate, v1 is_global=0/2, n_layers=0, n_layers=65, scope=99/255
+        let mut bad_unsorted = blob30_v1.clone();
+        bad_unsorted.layers.swap(1, 2);
+        assert!(encode_mongrel_kv_blob(&bad_unsorted).is_err());
+
+        let mut bad_dup = blob30_v1.clone();
+        bad_dup.layers[2].layer_id = bad_dup.layers[1].layer_id;
+        assert!(encode_mongrel_kv_blob(&bad_dup).is_err());
+
+        let mut bad_local = blob30_v1.clone();
+        bad_local.layers[0].is_global = false;
+        assert!(encode_mongrel_kv_blob(&bad_local).is_err());
+
+        let mut bad_empty = blob30_v1.clone();
+        bad_empty.layers.clear();
+        assert!(encode_mongrel_kv_blob(&bad_empty).is_err());
+
+        let bad_65 = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Int4Group32,
+            group_size: 32,
+            n_tokens: 1,
+            n_kv_heads: 1,
+            is_mixed_v2: false,
+            layers: (0u16..65)
+                .map(|lid| build_layer(lid, 1, 1, 32, true, KvQuantKind::Int4Group32, false))
+                .collect(),
+        };
+        assert!(encode_mongrel_kv_blob(&bad_65).is_err());
+
+        // Wire decode & inspect negatives
+        let mut mut_v1 = wire30_v1.clone();
+        mut_v1[MONGREL_KV_HEADER_BYTES + 4] = 0;
+        assert!(decode_mongrel_kv_blob(&mut_v1).is_err());
+        assert!(inspect_mongrel_kv_metadata(&mut_v1).is_err());
+        mut_v1[MONGREL_KV_HEADER_BYTES + 4] = 2;
+        assert!(decode_mongrel_kv_blob(&mut_v1).is_err());
+        assert!(inspect_mongrel_kv_metadata(&mut_v1).is_err());
+
+        let l1_v1_off =
+            MONGREL_KV_HEADER_BYTES + MONGREL_KV_LAYER_DESC_BYTES + 2 * (2 * 2 * 512 * 2);
+        let mut mut_dup_v1 = wire30_v1.clone();
+        mut_dup_v1[l1_v1_off..l1_v1_off + 2].copy_from_slice(&5u16.to_le_bytes());
+        assert!(decode_mongrel_kv_blob(&mut_dup_v1).is_err());
+        assert!(inspect_mongrel_kv_metadata(&mut_dup_v1).is_err());
+
+        let mut mut_unsorted_v1 = wire30_v1.clone();
+        mut_unsorted_v1[l1_v1_off..l1_v1_off + 2].copy_from_slice(&3u16.to_le_bytes());
+        assert!(decode_mongrel_kv_blob(&mut_unsorted_v1).is_err());
+        assert!(inspect_mongrel_kv_metadata(&mut_unsorted_v1).is_err());
+
+        for bad_n in [0u16, 65u16] {
+            let mut mut_n = wire30_v2.clone();
+            mut_n[16..18].copy_from_slice(&bad_n.to_le_bytes());
+            assert!(decode_mongrel_kv_blob(&mut_n).is_err());
+            assert!(inspect_mongrel_kv_metadata(&mut_n).is_err());
+        }
+        for bad_s in [99u8, 255u8] {
+            let mut mut_s = wire30_v2.clone();
+            mut_s[6] = bad_s;
+            assert!(decode_mongrel_kv_blob(&mut_s).is_err());
+            assert!(inspect_mongrel_kv_metadata(&mut_s).is_err());
+        }
     }
 }
