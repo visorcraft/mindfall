@@ -829,8 +829,9 @@ _DIRECT_MULT_MIXED_ARCH_RE = re.compile(
     r"(?:^|\.)(?:ssm_norm|linear_attn\.norm)(?:\.weight)?$", re.IGNORECASE
 )
 _MIXED_ARCH_SIGNATURE_RE = re.compile(
-    r"(?:^|\.)(?:hc_attn_norm|hc_ffn_norm|hc_head_norm|output_hc_norm|"
-    r"ssm_norm|ple_norm_key|ple_norm_query|ple_norm_conv)(?:\.weight)?$",
+    r"(?:^|\.)(?:hc_norm|hc_attn_norm|hc_ffn_norm|hc_head_norm|output_hc_norm|"
+    r"ssm_norm|ple_norm_key|ple_norm_query|ple_norm_conv|"
+    r"ple\.norm_key|ple\.norm_query|ple\.norm_conv)(?:\.weight)?$",
     re.IGNORECASE,
 )
 _HC_NORM_KEY_RE = re.compile(
@@ -1673,11 +1674,14 @@ def patch_gguf_rmsnorm(
     parsed = parse_gguf_tensors(src_path)
     tensors = parsed["tensors"]
     target_names = set(tensors.keys())
-    arch_raw = parsed["kv_map"].get("general.architecture")
-    if arch_raw is not None and not isinstance(arch_raw, str):
-        raise ValueError(
-            f"Invalid non-string general.architecture metadata in GGUF: {arch_raw!r}"
-        )
+    if "general.architecture" in parsed["kv_map"]:
+        arch_raw = parsed["kv_map"]["general.architecture"]
+        if not isinstance(arch_raw, str):
+            raise ValueError(
+                f"Invalid non-string general.architecture metadata in GGUF: {arch_raw!r}"
+            )
+    else:
+        arch_raw = None
     gguf_arch = arch_raw.strip().lower() if isinstance(arch_raw, str) else ""
     is_mixed_arch = gguf_arch in GGUF_ZERO_CENTERED_MIXED_ARCHES
     has_mixed_sig = any(_MIXED_ARCH_SIGNATURE_RE.search(n) for n in target_names)
@@ -2583,7 +2587,7 @@ def _build_torch_primitives():
                 return w_uniq, inv
             if idx_t.dtype not in self._VALID_INT_INDEX_DTYPES:
                 raise IndexError(
-                    f"tensors used as indices must be long, int, byte or bool tensors, got {idx_t.dtype}"
+                    f"tensors used as indices must be int32 or int64 tensors, got {idx_t.dtype}"
                 )
             idx_long = idx_t.long()
             if idx_long.numel() > 0:
@@ -2622,7 +2626,7 @@ def _build_torch_primitives():
                     return self._dequant_dim0_direct(mask)
                 if t.dtype not in self._VALID_INT_INDEX_DTYPES:
                     raise IndexError(
-                        f"tensors used as indices must be long, int, byte or bool tensors, got {t.dtype}"
+                        f"tensors used as indices must be int32, int64, uint8, or bool tensors, got {t.dtype}"
                     )
                 if t.ndim == 0 or t.numel() <= 1:
                     return self._dequant_dim0_direct(t.long())
@@ -2932,20 +2936,37 @@ def _build_torch_primitives():
 
                 def _wrapped(*args, **kwargs):
                     in_dtype = None
-                    # Always prefer explicitly named primary activation kwargs (incl. variadic `norm(aux, hidden_states=x)`)
-                    for pk in preferred_kw_names:
-                        if pk in kwargs:
-                            in_dtype = _first_fp_dtype(kwargs[pk])
-                            if in_dtype is not None:
-                                break
-                    if in_dtype is None and sig is not None:
+                    if sig is not None:
                         try:
                             bound = sig.bind(*args, **kwargs)
+                            # 1. Check explicitly named primary activation parameters first
                             for pk in preferred_kw_names:
-                                if pk in bound.arguments:
+                                p_spec = sig.parameters.get(pk)
+                                if (
+                                    p_spec is not None
+                                    and p_spec.kind not in (
+                                        inspect.Parameter.VAR_POSITIONAL,
+                                        inspect.Parameter.VAR_KEYWORD,
+                                    )
+                                    and pk in bound.arguments
+                                ):
                                     in_dtype = _first_fp_dtype(bound.arguments[pk])
                                     if in_dtype is not None:
                                         break
+                            # 2. For variadic signatures, check preferred names in VAR_KEYWORD before VAR_POSITIONAL
+                            if in_dtype is None:
+                                for pname, p_spec in sig.parameters.items():
+                                    if p_spec.kind == inspect.Parameter.VAR_KEYWORD and pname in bound.arguments:
+                                        kw_map = bound.arguments[pname]
+                                        if isinstance(kw_map, dict):
+                                            for pk in preferred_kw_names:
+                                                if pk in kw_map:
+                                                    in_dtype = _first_fp_dtype(kw_map[pk])
+                                                    if in_dtype is not None:
+                                                        break
+                                    if in_dtype is not None:
+                                        break
+                            # 3. Fallback to bound argument order (positional / VAR_POSITIONAL / remaining)
                             if in_dtype is None:
                                 for v in bound.arguments.values():
                                     in_dtype = _first_fp_dtype(v)
@@ -2953,6 +2974,12 @@ def _build_torch_primitives():
                                         break
                         except TypeError:
                             pass
+                    if in_dtype is None:
+                        for pk in preferred_kw_names:
+                            if pk in kwargs:
+                                in_dtype = _first_fp_dtype(kwargs[pk])
+                                if in_dtype is not None:
+                                    break
                     if in_dtype is None:
                         in_dtype = _first_fp_dtype(args)
                     if in_dtype is None:
@@ -3122,25 +3149,13 @@ def _build_torch_primitives():
 
     def collect_rmsnorm_param_names(model: "nn.Module") -> List[str]:
         """Collect all trainable RMSNorm/LayerNorm weight and `layer_scalar` parameter names."""
-        norm_module_prefixes: set[str] = set()
-        for mod_name, mod in model.named_modules():
-            if is_excluded_multimodal_key(mod_name) or is_moe_router_key(mod_name):
-                continue
-            cls_name = mod.__class__.__name__.lower()
-            if "rmsnorm" in cls_name or "layernorm" in cls_name:
-                norm_module_prefixes.add(mod_name)
-
         names: List[str] = []
         for pname, _p in model.named_parameters():
             if is_scale_mult_key(pname) or is_excluded_multimodal_key(pname) or is_moe_router_key(pname):
                 continue
             if not is_rmsnorm_or_scalar_key(pname):
                 continue
-            if is_layer_scalar_key(pname):
-                names.append(pname)
-                continue
-            parent_prefix = pname.rsplit(".", 1)[0] if "." in pname else ""
-            if (parent_prefix in norm_module_prefixes or is_rmsnorm_or_scalar_key(pname)) and pname.endswith(".weight"):
+            if is_layer_scalar_key(pname) or pname.endswith(".weight"):
                 names.append(pname)
         return sorted(set(names))
 

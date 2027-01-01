@@ -63,6 +63,18 @@ def _build_synthetic_gguf(
             header.extend(vb)
         elif vtype == pq.GGUF_TYPE_BOOL:
             header.extend(struct.pack("<?", bool(val)))
+        elif vtype == pq.GGUF_TYPE_ARRAY:
+            elem_type, elems = val
+            header.extend(struct.pack("<IQ", int(elem_type), len(elems)))
+            for elem in elems:
+                if elem_type == pq.GGUF_TYPE_STRING:
+                    eb = str(elem).encode("utf-8")
+                    header.extend(struct.pack("<Q", len(eb)))
+                    header.extend(eb)
+                elif elem_type == pq.GGUF_TYPE_UINT32:
+                    header.extend(struct.pack("<I", int(elem)))
+                else:
+                    raise ValueError(f"Helper unsupported array elem_type {elem_type}")
         else:
             raise ValueError(f"Helper unsupported vtype {vtype}")
 
@@ -1387,6 +1399,32 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing `general.architecture`"):
                 pq.apply_rmsnorm_overlay(ov_no_arch, gg_no_arch, root / "bad_no_arch.gguf")
 
+            # v5 P1-01 regression: PLE / NextN alias signatures (`ple.norm_key`, `nextn_hc_head.hc_norm`)
+            # ALSO fail closed when `general.architecture` is absent without explicit offsets!
+            for sig_tname in ("blk.0.ple.norm_key.weight", "blk.0.nextn_hc_head.hc_norm.weight"):
+                gg_alias = root / f"no_arch_{sig_tname.replace('.', '_')}.gguf"
+                _build_synthetic_gguf(
+                    gg_alias,
+                    [
+                        (sig_tname, [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                        ("output_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ],
+                )
+                with self.assertRaisesRegex(ValueError, "missing `general.architecture`"):
+                    pq.apply_rmsnorm_overlay(ov_no_arch, gg_alias, root / "bad_alias_no_arch.gguf")
+
+            # v5 P2-01 regression: array-typed `general.architecture` (decodes to None in kv_map) fails closed!
+            gg_arr_arch = root / "arr_arch.gguf"
+            _build_synthetic_gguf(
+                gg_arr_arch,
+                [("output_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32"))],
+                kv_entries=[
+                    ("general.architecture", pq.GGUF_TYPE_ARRAY, (pq.GGUF_TYPE_STRING, ["qwen4exp"])),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "non-string general.architecture"):
+                pq.apply_rmsnorm_overlay(ov_no_arch, gg_arr_arch, root / "bad_arr_arch.gguf")
+
             # P2-03: architecture_auto_offset_applied is False when all tensors are explicitly overridden
             all_off = root / "all_off.json"
             all_off.write_text(json.dumps({"output_norm.weight": 1.0}), encoding="utf-8")
@@ -2224,6 +2262,29 @@ class TestLivePyTorchKlPolish(unittest.TestCase):
             self.assertEqual(out_kw.dtype, torch.bfloat16)
         finally:
             for m, fn in patched:
+                m.forward = fn
+
+        # v5 P2-02 regression: non-variadic `forward(self, hidden_states, x)` invoked as `norm(h_bf16, x=aux_fp32)`
+        # MUST bind via signature first so `hidden_states` (BF16) beats kwarg `x` (FP32)!
+        class _TwoPreferredNorm(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(8, dtype=torch.float32))
+
+            def forward(self, hidden_states: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+                return hidden_states * self.weight + 0.0 * x
+
+        tpmod = nn.Module()
+        tpmod.norm = _TwoPreferredNorm()
+        patched_tp = tp["_wrap_fp32_norm_modules"](tpmod, {"norm.weight"})
+        try:
+            out_tp = tpmod.norm(
+                torch.ones(2, 8, dtype=torch.bfloat16),
+                x=torch.ones(2, 8, dtype=torch.float32),
+            )
+            self.assertEqual(out_tp.dtype, torch.bfloat16)
+        finally:
+            for m, fn in patched_tp:
                 m.forward = fn
 
         # P2-02 regression: variadic `forward(*args, **kwargs)` & tuple output cast back to primary input dtype
