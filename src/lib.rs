@@ -1,5 +1,6 @@
 pub mod adaptation_gate;
 pub mod adaptive_router;
+pub mod async_page_compile;
 pub mod attribution;
 pub mod batch_replay;
 pub mod canary;
@@ -60,6 +61,12 @@ pub use adaptation_gate::{
 
 pub use adaptive_router::{
     choose_execution_route, AdaptiveRoutingPolicy, ExecutionRoute, RoutingSignals,
+};
+pub use async_page_compile::{
+    ActiveTurnGuard, AsyncCompileEnqueueOutcome, AsyncCompileEvidenceItem, AsyncCompileTelemetry,
+    AsyncPageCompileConfig, AsyncPageCompileRequest, AsyncPageCompileScheduler,
+    CompiledPageArtifact, HttpPageCompiler, PageCompiler, DEFAULT_ASYNC_COMPILE_HTTP_TIMEOUT_SECS,
+    DEFAULT_ASYNC_COMPILE_QUEUE_CAP,
 };
 pub use attribution::{
     export_span_attributions, verify_attribution_grounding, AttributionAuditReport,

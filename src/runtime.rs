@@ -3749,6 +3749,13 @@ pub struct RuntimeConfig {
     /// against a backend lacking `supports_mongrelkv_attn_sculpt: true` returns a validation error.
     /// Set `true` only to degrade gracefully without attention sculpting.
     pub allow_kv_attn_sculpt_fallback: bool,
+    /// Opt-in non-critical-path post-turn asynchronous page compilation (Fix #5 / A1a).
+    /// Default `false` preserves 100% existing synchronous behavior.
+    pub async_compile_pages: bool,
+    /// Bounded pending queue capacity when `async_compile_pages` is enabled (default `16`).
+    pub async_compile_max_queue: usize,
+    /// When `true`, evict the oldest queued compile request on full queue instead of rejecting.
+    pub async_compile_drop_oldest: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -3797,6 +3804,9 @@ impl Default for RuntimeConfig {
             page_hmac_key: None,
             kv_attn_sculpt: None,
             allow_kv_attn_sculpt_fallback: false,
+            async_compile_pages: false,
+            async_compile_max_queue: crate::async_page_compile::DEFAULT_ASYNC_COMPILE_QUEUE_CAP,
+            async_compile_drop_oldest: false,
         }
     }
 }
@@ -3841,6 +3851,8 @@ pub struct RuntimeTurnOutput {
     pub kv_telemetry: Option<KvTurnTelemetry>,
     /// Optional `MongrelKV` attention sculpting (`p10b`) report when sculpting was requested/active.
     pub kv_attn_sculpt: Option<KvAttnSculptTurnReport>,
+    /// Optional post-turn async page compilation telemetry snapshot when a scheduler is attached.
+    pub async_page_compile: Option<crate::async_page_compile::AsyncCompileTelemetry>,
     /// Backend completion finish reason for the final step of this turn (`"stop"`, `"length"`, etc.).
     pub finish_reason: String,
 }
@@ -3855,6 +3867,7 @@ pub struct MindfallRuntime<B: LlamaBackend> {
     turn_ledger: Option<Arc<std::sync::Mutex<TurnLedger>>>,
     kv_page_session: Option<Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>>,
     kv_page_store: Option<Arc<crate::memory_page::MemoryPageStore>>,
+    async_page_compiler: Option<Arc<crate::async_page_compile::AsyncPageCompileScheduler>>,
     active_kv_page: Option<crate::memory_page::PreparedKvPage>,
     kv_page_ref: Option<String>,
     kv_expected_tokenizer_fp: Option<String>,
@@ -3881,6 +3894,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             turn_ledger: None,
             kv_page_session: None,
             kv_page_store: None,
+            async_page_compiler: None,
             active_kv_page: None,
             kv_page_ref: None,
             kv_expected_tokenizer_fp: None,
@@ -3923,6 +3937,22 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     ) -> Self {
         self.kv_page_session = session;
         self
+    }
+
+    /// Attach an opt-in post-turn [`crate::async_page_compile::AsyncPageCompileScheduler`]
+    /// for non-critical-path background compilation of novel retrieved evidence bundles.
+    pub fn with_async_page_compiler(
+        mut self,
+        scheduler: Option<Arc<crate::async_page_compile::AsyncPageCompileScheduler>>,
+    ) -> Self {
+        self.async_page_compiler = scheduler;
+        self
+    }
+
+    pub fn async_page_compiler(
+        &self,
+    ) -> Option<&Arc<crate::async_page_compile::AsyncPageCompileScheduler>> {
+        self.async_page_compiler.as_ref()
     }
 
     fn verify_runtime_branch_authority(
@@ -5094,6 +5124,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             }
         }
         let turn_start = std::time::Instant::now();
+        let mut active_turn_guard = self.async_page_compiler.as_ref().map(|s| s.enter_turn());
         let mut pipeline_scheduler = PipelineScheduler::new(4);
         let mut next_prefetch_task_id = 1u64;
         let mut speculative_task_id: Option<u64> = None;
@@ -5217,6 +5248,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         // validation/injection so authorization checks use the exact turn timestamp (Codex R15 P1-01).
         let mut turn_snapshot = self.store.begin_turn_snapshot();
         let mut frozen_read_ts = self.next_op_ts();
+        let mut compile_scope_epoch = self
+            .async_page_compiler
+            .as_ref()
+            .map(|s| s.scope_epoch(self.config.tenant_id, self.config.default_repo_id));
         // Always clear any unconsumed staged MongrelKV page or confirmation from a prior turn
         // before authorizing and staging the current turn (Codex R21-P1-01).
         self.backend.clear_pending_mongrel_kv_state();
@@ -5709,6 +5744,22 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         let _ = pipeline_scheduler
                             .advance_scope_epoch(turn_start.elapsed().as_micros() as u64);
                         speculative_task_id = None;
+                        if let Some(ref sched) = self.async_page_compiler {
+                            let new_epoch = if self
+                                .config
+                                .allowed_repos
+                                .as_ref()
+                                .is_some_and(|set| set.len() > 1)
+                            {
+                                sched.bump_tenant_scope_epoch(self.config.tenant_id)
+                            } else {
+                                sched.bump_scope_epoch(
+                                    self.config.tenant_id,
+                                    self.config.default_repo_id,
+                                )
+                            };
+                            compile_scope_epoch = Some(new_epoch);
+                        }
                     }
 
                     let (outcome, injected_xml) = match exec_res {
@@ -6262,6 +6313,75 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .unwrap_or("stop")
             .to_string();
         self.advance_session_hybrid_branch_turn();
+
+        // Release active-turn guard BEFORE enqueueing post-turn async compilation (A1a pattern:
+        // zero Turn-0 blocking, zero same-GPU decode/compile contention).
+        let _ = active_turn_guard.take();
+        let async_page_compile = if let Some(ref sched) = self.async_page_compiler {
+            if self.config.async_compile_pages
+                && sched.is_enabled()
+                && !injected_latent_kv
+                && !evidence_map.is_empty()
+                && self.config.tenant_id > 0
+            {
+                let mut compile_records: Vec<crate::store::MemoryRecord> = Vec::new();
+                let mut seen_ids = HashSet::new();
+                for entry in evidence_map.entries() {
+                    if !seen_ids.insert(entry.memory_id) {
+                        continue;
+                    }
+                    if let Ok(Some(rec)) = self
+                        .store
+                        .get_memory_at(entry.memory_id, Some(turn_snapshot.snapshot()))
+                    {
+                        let repo_ok = match self.config.allowed_repos.as_ref() {
+                            Some(set) => set.contains(&rec.repo_id),
+                            None => rec.repo_id == self.config.default_repo_id,
+                        };
+                        if rec.state == "active"
+                            && rec.tenant_id == self.config.tenant_id
+                            && repo_ok
+                            && frozen_read_ts >= rec.valid_from_ts
+                            && frozen_read_ts <= rec.valid_to_ts
+                        {
+                            compile_records.push(rec);
+                        }
+                    }
+                }
+                if !compile_records.is_empty() {
+                    let target_repo = compile_records[0].repo_id;
+                    let single_repo_records: Vec<crate::store::MemoryRecord> = compile_records
+                        .into_iter()
+                        .filter(|r| r.repo_id == target_repo)
+                        .collect();
+                    let req_epoch = if target_repo == self.config.default_repo_id {
+                        compile_scope_epoch.unwrap_or_else(|| {
+                            sched.scope_epoch(self.config.tenant_id, target_repo)
+                        })
+                    } else {
+                        sched.scope_epoch(self.config.tenant_id, target_repo)
+                    };
+                    if let Ok(req) =
+                        crate::async_page_compile::AsyncPageCompileRequest::from_evidence_records(
+                            self.config.tenant_id,
+                            target_repo,
+                            req_epoch,
+                            self.config.min_policy_generation.max(1),
+                            &single_repo_records,
+                            self.kv_expected_model_fp.clone(),
+                            self.kv_expected_tokenizer_fp.clone(),
+                            self.kv_expected_adapter_fp.clone(),
+                        )
+                    {
+                        let _ = sched.enqueue(req);
+                    }
+                }
+            }
+            Some(sched.telemetry())
+        } else {
+            None
+        };
+
         Ok(RuntimeTurnOutput {
             full_transcript,
             final_answer,
@@ -6278,6 +6398,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             alias_map,
             kv_telemetry,
             kv_attn_sculpt,
+            async_page_compile,
             finish_reason,
         })
     }
@@ -9084,6 +9205,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             alias_map: BTreeMap::new(),
             kv_telemetry: self.backend.last_kv_turn_telemetry(),
             kv_attn_sculpt: None,
+            async_page_compile: self.async_page_compiler.as_ref().map(|s| s.telemetry()),
             finish_reason: self
                 .backend
                 .last_finish_reason()

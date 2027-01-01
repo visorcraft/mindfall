@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mongreldb_core::EmbeddingProvider;
 
+use crate::async_page_compile::AsyncPageCompileScheduler;
 use crate::embedder::EmbedCacheStats;
 use crate::error::{MindfallError, Result};
 use crate::ledger::TurnLedger;
@@ -100,6 +101,7 @@ pub struct ServiceResources {
     pub turn_ledger: Option<Arc<Mutex<TurnLedger>>>,
     pub kv_page_session: Option<Arc<Mutex<MongrelKvPageSession>>>,
     pub kv_page_store: Option<Arc<MemoryPageStore>>,
+    pub async_page_compiler: Option<Arc<AsyncPageCompileScheduler>>,
     pub turn_ids: Arc<TurnIdAllocator>,
 }
 
@@ -113,6 +115,7 @@ impl ServiceResources {
             turn_ledger: None,
             kv_page_session: None,
             kv_page_store: None,
+            async_page_compiler: None,
             turn_ids: Arc::new(TurnIdAllocator::new()),
         }
     }
@@ -145,6 +148,14 @@ impl ServiceResources {
 
     pub fn with_kv_page_store(mut self, page_store: Option<Arc<MemoryPageStore>>) -> Self {
         self.kv_page_store = page_store;
+        self
+    }
+
+    pub fn with_async_page_compiler(
+        mut self,
+        scheduler: Option<Arc<AsyncPageCompileScheduler>>,
+    ) -> Self {
+        self.async_page_compiler = scheduler;
         self
     }
 
@@ -646,6 +657,7 @@ mod tests {
         assert_shared::<ConversationGate>();
         assert_shared::<Mutex<TurnLedger>>();
         assert_shared::<Mutex<MongrelKvPageSession>>();
+        assert_shared::<AsyncPageCompileScheduler>();
         assert_shared::<RuntimePool<ScriptedLlamaBackend>>();
     }
 

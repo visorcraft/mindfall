@@ -1692,6 +1692,7 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
         alias_map: std::collections::BTreeMap::new(),
         kv_telemetry: None,
         kv_attn_sculpt: None,
+        async_page_compile: None,
         finish_reason: "stop".into(),
     };
     let prov = format_turn_provenance(&fake_out).expect("provenance");

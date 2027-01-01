@@ -191,6 +191,18 @@ fn print_usage() {
         "  --kv-page-dir <DIR>         Attach a MemoryPageStore dir for automatic LatentKvInjection (--prompt/--repl/--serve)"
     );
     println!(
+        "  --async-compile-pages       Opt-in post-turn background KV page compilation on cache misses (A1a; default: off)"
+    );
+    println!(
+        "  --async-compile-endpoint <URL>  Override backend HTTP compile URL (default: http://<server>/v1/mongrelkv/compile)"
+    );
+    println!(
+        "  --async-compile-queue-cap <N>   Bounded pending queue cap for --async-compile-pages (default: 16)"
+    );
+    println!(
+        "  --async-compile-drop-oldest     Evict oldest queued compile job when queue is full (default: reject)"
+    );
+    println!(
         "  --kv-expected-model-fp <FP> Expected model fingerprint for --kv-page-dir auto-resolution"
     );
     println!(
@@ -607,6 +619,10 @@ struct CliArgs {
     max_concurrent_turns: usize,
     max_queued_turns: usize,
     queue_timeout_ms: u64,
+    async_compile_pages: bool,
+    async_compile_endpoint: Option<String>,
+    async_compile_queue_cap: usize,
+    async_compile_drop_oldest: bool,
     api_key: Option<String>,
     allow_writes: bool,
     allow_retire: bool,
@@ -771,6 +787,10 @@ where
         max_concurrent_turns: 1,
         max_queued_turns: 16,
         queue_timeout_ms: 30_000,
+        async_compile_pages: false,
+        async_compile_endpoint: None,
+        async_compile_queue_cap: mindfall::async_page_compile::DEFAULT_ASYNC_COMPILE_QUEUE_CAP,
+        async_compile_drop_oldest: false,
         api_key: std::env::var("MINDFALL_API_KEY")
             .ok()
             .filter(|v| !v.is_empty()),
@@ -1674,6 +1694,33 @@ where
                     return Err("--queue-timeout-ms must be in 100..=600000".into());
                 }
                 cli.queue_timeout_ms = ms;
+            }
+            "--async-compile-pages" => {
+                cli.async_compile_pages = true;
+            }
+            "--async-compile-endpoint" => {
+                let v = args
+                    .next()
+                    .ok_or("--async-compile-endpoint requires an http:// URL")?;
+                if v.is_empty() {
+                    return Err("--async-compile-endpoint cannot be empty".into());
+                }
+                cli.async_compile_endpoint = Some(v);
+            }
+            "--async-compile-queue-cap" => {
+                let v = args
+                    .next()
+                    .ok_or("--async-compile-queue-cap requires an integer in 1..=256")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --async-compile-queue-cap '{v}'"))?;
+                if !(1..=256).contains(&n) {
+                    return Err("--async-compile-queue-cap must be in 1..=256".into());
+                }
+                cli.async_compile_queue_cap = n;
+            }
+            "--async-compile-drop-oldest" => {
+                cli.async_compile_drop_oldest = true;
             }
             "--api-key" => {
                 let v = args.next().ok_or("--api-key requires a secret value")?;
@@ -4505,6 +4552,11 @@ fn serve_http_proxy_listener<B: LlamaBackend + 'static>(
                                     serde_json::to_value(sculpt)
                                         .unwrap_or(serde_json::Value::Null);
                             }
+                            if let Some(ref async_compile) = out.async_page_compile {
+                                resp_json["mindfall_async_page_compile"] =
+                                    serde_json::to_value(async_compile)
+                                        .unwrap_or(serde_json::Value::Null);
+                            }
                             write_http_json(&mut stream, "200 OK", &resp_json.to_string());
                         }
                         Err(e) => {
@@ -5085,6 +5137,8 @@ fn main() {
             || cli.queue_timeout_ms != 30_000
             || cli.max_mcp_clients != DEFAULT_MAX_MCP_CLIENTS
             || cli.max_mcp_inflight != DEFAULT_MAX_MCP_INFLIGHT
+            || cli.async_compile_pages
+            || cli.async_compile_endpoint.is_some()
         {
             eprintln!(
                 "error: --mcp-connect is a thin stdio bridge and cannot be combined with --db, --mcp, --mcp-socket, --serve, --allow-writes, concurrency/pool flags, repo sync, or backend flags"
@@ -5105,6 +5159,15 @@ fn main() {
 
     if cli.mcp_socket.is_some() && cli.allow_retire && !cli.allow_writes {
         eprintln!("error: --allow-retire in --mcp-socket requires --allow-writes");
+        process::exit(2);
+    }
+
+    if cli.mcp_socket.is_some()
+        && cli.serve.is_none()
+        && !cli.allow_writes
+        && (cli.async_compile_pages || cli.async_compile_endpoint.is_some())
+    {
+        eprintln!("error: --async-compile-pages is disabled in read-only --mcp-socket mode without --allow-writes");
         process::exit(2);
     }
 
@@ -5190,7 +5253,9 @@ fn main() {
             || cli.recall_bridge.is_some()
             || cli.archive_media.is_some()
             || cli.query_media.is_some()
-            || cli.route_shards.is_some())
+            || cli.route_shards.is_some()
+            || cli.async_compile_pages
+            || cli.async_compile_endpoint.is_some())
     {
         eprintln!(
             "error: --mcp cannot be combined with page/MongrelKV/cartridge/evidence/qualify/bridge/media/routing CLI flags (stdout must remain pure JSON-RPC 2.0)"
@@ -7201,6 +7266,9 @@ fn main() {
         page_hmac_key,
         kv_attn_sculpt: cli.kv_attn_sculpt.clone(),
         allow_kv_attn_sculpt_fallback: cli.allow_kv_attn_sculpt_fallback,
+        async_compile_pages: cli.async_compile_pages,
+        async_compile_max_queue: cli.async_compile_queue_cap,
+        async_compile_drop_oldest: cli.async_compile_drop_oldest,
         ..Default::default()
     };
 
@@ -7239,10 +7307,115 @@ fn main() {
             process::exit(2);
         }
     };
-    let kv_session = kv_attachments.session;
-    let kv_page_store = kv_attachments.page_store;
+    let mut kv_session = kv_attachments.session;
+    let mut kv_page_store = kv_attachments.page_store;
     let kv_page_ref = kv_attachments.page_ref;
     let _kv_temp_guard = kv_attachments._temp_guard;
+
+    let async_page_compiler = if cli.async_compile_pages {
+        let endpoint_url = if let Some(ref explicit) = cli.async_compile_endpoint {
+            explicit.clone()
+        } else if let Some(ref addr) = cli.tripi_server {
+            format!("http://{addr}/v1/mongrelkv/compile")
+        } else if let Some(ref addr) = cli.llama_server {
+            format!("http://{addr}/v1/mongrelkv/compile")
+        } else {
+            eprintln!(
+                "error: --async-compile-pages requires --async-compile-endpoint <URL>, --tripi-server <H:P>, or --llama-server <H:P>"
+            );
+            process::exit(2);
+        };
+        let compile_page_store = match kv_page_store.clone() {
+            Some(ps) => ps,
+            None => {
+                let auto_dir = db_path.join("memory_pages");
+                match MemoryPageStore::open(&auto_dir) {
+                    Ok(ps) => {
+                        let ps = Arc::new(ps);
+                        if cli.max_concurrent_turns == 1 {
+                            kv_page_store = Some(Arc::clone(&ps));
+                            if kv_session.is_none() {
+                                let mut sess = MongrelKvPageSession::new(
+                                    WorkingSetBudget {
+                                        max_bytes: max_decoded_cache_bytes.max(1024 * 1024),
+                                        max_entries: 64,
+                                    },
+                                    128,
+                                    1_000_000.0,
+                                )
+                                .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
+                                if let Some(ref key) = cfg.page_hmac_key {
+                                    sess.set_hmac_key(Some(key.as_bytes().to_vec()));
+                                }
+                                kv_session = Some(Arc::new(Mutex::new(sess)));
+                            }
+                        }
+                        ps
+                    }
+                    Err(e) => {
+                        eprintln!("async compile page store open error: {e}");
+                        process::exit(1);
+                    }
+                }
+            }
+        };
+        let http_compiler = match mindfall::async_page_compile::HttpPageCompiler::from_url(
+            &endpoint_url,
+            std::time::Duration::from_secs(
+                mindfall::async_page_compile::DEFAULT_ASYNC_COMPILE_HTTP_TIMEOUT_SECS,
+            ),
+            cli.kv_expected_tokenizer_fp
+                .clone()
+                .unwrap_or_else(|| "default_tokenizer".into()),
+            cli.kv_expected_model_fp
+                .clone()
+                .unwrap_or_else(|| "default_model".into()),
+            cli.kv_expected_adapter_fp.clone(),
+            cfg.page_hmac_key.clone(),
+        ) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                eprintln!("error: {e}");
+                process::exit(2);
+            }
+        };
+        let sched_cfg = mindfall::async_page_compile::AsyncPageCompileConfig {
+            enabled: true,
+            max_queue_len: cli.async_compile_queue_cap,
+            max_inflight: 1,
+            drop_oldest_on_full: cli.async_compile_drop_oldest,
+            wait_for_idle_turn: true,
+            persist_prefix_index: true,
+            compile_endpoint_url: Some(endpoint_url),
+            http_timeout: std::time::Duration::from_secs(
+                mindfall::async_page_compile::DEFAULT_ASYNC_COMPILE_HTTP_TIMEOUT_SECS,
+            ),
+            page_hmac_key: cfg.page_hmac_key.clone(),
+        };
+        let standalone_idx = if kv_session.is_none() {
+            let loaded = PrefixKvCacheIndex::load_from_store(&compile_page_store)
+                .unwrap_or_else(|_| PrefixKvCacheIndex::new());
+            Some(Arc::new(Mutex::new(loaded)))
+        } else {
+            None
+        };
+        match mindfall::async_page_compile::AsyncPageCompileScheduler::with_standalone_prefix_index(
+            sched_cfg,
+            http_compiler,
+            Some(Arc::clone(&store)),
+            Some(compile_page_store),
+            kv_session.clone(),
+            standalone_idx,
+        ) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                eprintln!("async page compiler init error: {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
 
     let shared_resources = ServiceResources::new(Arc::clone(&store), Arc::clone(&embedder))
         .with_embed_cache_stats(embed_cache_stats_fn.clone())
@@ -7250,6 +7423,7 @@ fn main() {
         .with_turn_ledger(runtime_turn_ledger.clone())
         .with_kv_page_session(kv_session.clone())
         .with_kv_page_store(kv_page_store.clone())
+        .with_async_page_compiler(async_page_compiler.clone())
         .with_turn_ids(Arc::clone(&service_turn_ids));
 
     // Combined mode: when --mcp-socket is passed alongside --serve/backend, start the
@@ -7302,6 +7476,7 @@ fn main() {
             .with_turn_id_allocator(Some(Arc::clone(&service_turn_ids)))
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store.clone())
+            .with_async_page_compiler(async_page_compiler.clone())
             .with_kv_page_ref(kv_page_ref)
             .with_kv_expected_fingerprints(
                 cli.kv_expected_tokenizer_fp.clone(),
@@ -7379,6 +7554,7 @@ fn main() {
             .with_turn_id_allocator(Some(Arc::clone(&shared_for_llama.turn_ids)))
             .with_kv_page_session(shared_for_llama.kv_page_session.clone())
             .with_kv_page_store(shared_for_llama.kv_page_store.clone())
+            .with_async_page_compiler(shared_for_llama.async_page_compiler.clone())
             .with_kv_page_ref(kv_page_ref_for_llama.clone())
             .with_kv_expected_fingerprints(
                 kv_expected_tokenizer_fp.clone(),
@@ -7482,6 +7658,7 @@ fn main() {
             .with_turn_id_allocator(Some(Arc::clone(&shared_for_tripi.turn_ids)))
             .with_kv_page_session(shared_for_tripi.kv_page_session.clone())
             .with_kv_page_store(shared_for_tripi.kv_page_store.clone())
+            .with_async_page_compiler(shared_for_tripi.async_page_compiler.clone())
             .with_kv_page_ref(kv_page_ref_for_tripi.clone())
             .with_kv_expected_fingerprints(
                 cli_for_tripi.kv_expected_tokenizer_fp.clone(),
@@ -7552,6 +7729,7 @@ fn main() {
             .with_turn_id_allocator(Some(Arc::clone(&service_turn_ids)))
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store.clone())
+            .with_async_page_compiler(async_page_compiler.clone())
             .with_kv_page_ref(kv_page_ref)
             .with_kv_expected_fingerprints(
                 cli.kv_expected_tokenizer_fp.clone(),
