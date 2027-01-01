@@ -21,9 +21,9 @@ use mindfall::memory_page::{
     compute_combined_checksum, encode_mongrel_kv_blob_v2, invalidate_sync_report_kv_cache,
     quantize_tensor_to_mongrel_kv, sha256_bytes_hex, KvQuantKind, MemoryPageManifest,
     MemoryPageStore, MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession,
-    MongrelKvPrefixKeyInput, OrderedRevision, PagePayload, PrefixKvCacheIndex, PreparedKvPage,
-    MONGREL_KV_VERSION_V2, PAGE_CATALOG_FILENAME, PREFIX_KV_INDEX_FILENAME,
-    PREFIX_KV_INDEX_WAL_FILENAME,
+    MongrelKvPrefixKeyInput, OrderedRevision, PagePayload, PrefixKvCacheIndex,
+    PrefixObservationClass, PreparedKvPage, MONGREL_KV_VERSION_V2, PAGE_CATALOG_FILENAME,
+    PREFIX_KV_INDEX_FILENAME, PREFIX_KV_INDEX_WAL_FILENAME,
 };
 use mindfall::model_family::FamilyContract;
 use mindfall::qwen4_state_page::{
@@ -2415,10 +2415,55 @@ fn v2_catalog_rejects_incomplete_and_inconsistent_put_for_mkkv_and_hybrid_and_au
     .unwrap();
     let cold_hyb2 = MemoryPageStore::open(&hyb_dir).unwrap();
     let scan2 = cold_hyb2
-        .scan_hybrid_exact_bundle_candidates(HybridFamily::Qwen4, 1, &[rev], &HashSet::new())
+        .scan_hybrid_exact_bundle_candidates(
+            HybridFamily::Qwen4,
+            1,
+            std::slice::from_ref(&rev),
+            &HashSet::new(),
+        )
         .unwrap();
     assert_eq!(scan2.candidates, vec!["hyb_v2_page".to_string()]);
     assert_eq!(cold_hyb2.metrics_snapshot().catalog_rebuilds, 1);
+
+    // Case B3: Tampered `constituents_valid = false` with non-empty `constituent_memory_ids` ->
+    // MUST reject and rebuild for BOTH MKKV (multi-constituent) and Hybrid composite!
+    let mut flipped_mkkv_lines = Vec::new();
+    for line in valid_cat.lines() {
+        let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(obj) = v.get_mut("entry").and_then(|e| e.as_object_mut()) {
+            obj.insert("constituents_valid".into(), serde_json::json!(false));
+            obj.remove("exact_bundle_hash");
+        }
+        flipped_mkkv_lines.push(serde_json::to_string(&v).unwrap());
+    }
+    fs::write(&cat_path, format!("{}\n", flipped_mkkv_lines.join("\n"))).unwrap();
+    let cold_a3 = MemoryPageStore::open(&mkkv_dir).unwrap();
+    let mut cur_a3 = cold_a3
+        .open_mkkv_candidate_cursor(1, vec![1, 2, 10], Some(1_000), HashSet::new())
+        .unwrap();
+    assert_eq!(
+        cold_a3.next_ranked_mkkv_candidates(&mut cur_a3, 1).unwrap(),
+        vec!["p_high".to_string()]
+    );
+    assert_eq!(cold_a3.metrics_snapshot().catalog_rebuilds, 1);
+
+    let mut flipped_hyb_lines = Vec::new();
+    for line in hyb_cat_raw.lines() {
+        let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(obj) = v.get_mut("entry").and_then(|e| e.as_object_mut()) {
+            obj.insert("constituents_valid".into(), serde_json::json!(false));
+            obj.remove("exact_bundle_hash");
+            obj.remove("hybrid_revisions_digest");
+        }
+        flipped_hyb_lines.push(serde_json::to_string(&v).unwrap());
+    }
+    fs::write(&hyb_cat_path, format!("{}\n", flipped_hyb_lines.join("\n"))).unwrap();
+    let cold_hyb3 = MemoryPageStore::open(&hyb_dir).unwrap();
+    let scan3 = cold_hyb3
+        .scan_hybrid_exact_bundle_candidates(HybridFamily::Qwen4, 1, &[rev], &HashSet::new())
+        .unwrap();
+    assert_eq!(scan3.candidates, vec!["hyb_v2_page".to_string()]);
+    assert_eq!(cold_hyb3.metrics_snapshot().catalog_rebuilds, 1);
 }
 
 #[test]
@@ -2567,6 +2612,70 @@ fn prefix_wal_persists_lookup_hit_count_and_last_hit_seq_across_cold_reload() {
             .get_entry(&k_replaced)
             .map(|e| (e.page_ref.as_str(), e.hit_count)),
         Some(("p_rep_v2", 0))
+    );
+
+    // Case 5: Save 2 fast-WAL upsert after Save 1 checkpoint merge (`set_observation_class`
+    // mutates same incarnation without changing `inserted_seq`) MUST preserve Writer A's
+    // persisted hit_count/last_hit_seq on WAL replay (not roll back to Writer B's stale 0/0)!
+    writer_b
+        .set_observation_class(&k_shared, PrefixObservationClass::EphemeralObservation)
+        .unwrap();
+    let snap_b2 = writer_b.snapshot_for_persist();
+    let (_p, nb_b2) = PrefixKvCacheIndex::save_snapshot_to_store(&snap_b2, &mw_store).unwrap();
+    assert!(
+        nb_b2 < 2_048 && mw_store.root().join(PREFIX_KV_INDEX_WAL_FILENAME).is_file(),
+        "Save 2 should take fast-WAL upsert path (got {nb_b2} bytes)"
+    );
+    let after_b2 = PrefixKvCacheIndex::load_from_store(&mw_store).unwrap();
+    assert_eq!(
+        after_b2.get_entry(&k_shared).unwrap().observation_class,
+        PrefixObservationClass::EphemeralObservation
+    );
+    assert_eq!(
+        after_b2.get_entry(&k_shared).unwrap().hit_count,
+        a_shared_hits,
+        "fast-WAL upsert of same incarnation must not roll back persisted hit_count"
+    );
+    assert_eq!(
+        after_b2.get_entry(&k_shared).unwrap().last_hit_seq,
+        a_shared_seq,
+        "fast-WAL upsert of same incarnation must not roll back persisted last_hit_seq"
+    );
+
+    // Case 6: Fresh re-insert of the EXACT SAME `page_ref` creates a new incarnation
+    // (`inserted_seq` advances) and resets `hit_count == 0` consistently on BOTH fast-WAL
+    // upsert AND authoritative checkpoint merge!
+    // 6a: Fast-WAL path (Writer B re-inserts same `p_shared_v1` -> hit_count resets to 0).
+    writer_b
+        .insert(&make_prefix_key_input(10), "p_shared_v1", 64, 4, None)
+        .unwrap();
+    let snap_b3 = writer_b.snapshot_for_persist();
+    PrefixKvCacheIndex::save_snapshot_to_store(&snap_b3, &mw_store).unwrap();
+    let after_reinsert_wal = PrefixKvCacheIndex::load_from_store(&mw_store).unwrap();
+    assert_eq!(
+        after_reinsert_wal.get_entry(&k_shared).unwrap().hit_count,
+        0,
+        "fresh re-insert of same page_ref via fast-WAL must reset hit_count to 0"
+    );
+
+    // 6b: Authoritative checkpoint merge path (Writer C hits, saves; Writer D re-inserts same
+    // page_ref with new inserted_seq and saves -> hit_count resets to 0).
+    let mut writer_c = PrefixKvCacheIndex::load_from_store(&mw_store).unwrap();
+    let mut writer_d = PrefixKvCacheIndex::load_from_store(&mw_store).unwrap();
+    assert_eq!(
+        writer_c.lookup_by_key(&k_shared, None).as_deref(),
+        Some("p_shared_v1")
+    );
+    writer_c.save_to_store(&mw_store).unwrap();
+    writer_d
+        .insert(&make_prefix_key_input(10), "p_shared_v1", 64, 4, None)
+        .unwrap();
+    writer_d.save_to_store(&mw_store).unwrap();
+    let after_reinsert_ckpt = PrefixKvCacheIndex::load_from_store(&mw_store).unwrap();
+    assert_eq!(
+        after_reinsert_ckpt.get_entry(&k_shared).unwrap().hit_count,
+        0,
+        "fresh re-insert of same page_ref via checkpoint merge must reset hit_count to 0"
     );
 }
 

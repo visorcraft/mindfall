@@ -5010,6 +5010,8 @@ impl PageCatalogEntry {
                         ))
             } else {
                 self.exact_bundle_hash.is_none()
+                    && (self.constituent_memory_ids.is_empty()
+                        || self.constituent_memory_ids.as_slice() == [self.memory_id])
             }
         } else if self.is_composite {
             if let Some(fam) = self.hybrid_family.as_deref() {
@@ -5024,7 +5026,9 @@ impl PageCatalogEntry {
                                 ))
                         })
                 } else {
-                    self.exact_bundle_hash.is_none() && self.hybrid_revisions_digest.is_none()
+                    self.exact_bundle_hash.is_none()
+                        && self.hybrid_revisions_digest.is_none()
+                        && self.constituent_memory_ids.is_empty()
                 }
             } else {
                 self.exact_bundle_hash.is_none() && self.hybrid_revisions_digest.is_none()
@@ -8431,6 +8435,18 @@ fn parse_prefix_wal_bytes(bytes: &[u8], ckpt_rev: u64, ckpt_xxh3: u64) -> Result
     })
 }
 
+fn same_prefix_entry_incarnation(a: &PrefixKvCacheEntry, b: &PrefixKvCacheEntry) -> bool {
+    a.prefix_key == b.prefix_key
+        && a.page_ref == b.page_ref
+        && a.tenant_id == b.tenant_id
+        && a.repo_id == b.repo_id
+        && a.policy_generation == b.policy_generation
+        && a.revisions == b.revisions
+        && a.blob_bytes == b.blob_bytes
+        && a.n_tokens == b.n_tokens
+        && a.inserted_seq == b.inserted_seq
+}
+
 fn apply_prefix_wal_record(state: &mut PrefixKvCacheIndexState, rec: PrefixWalDeltaRecord) {
     state.disk_revision = rec.disk_revision;
     state.last_writer_id = rec.writer_id;
@@ -8473,8 +8489,14 @@ fn apply_prefix_wal_record(state: &mut PrefixKvCacheIndexState, rec: PrefixWalDe
         for pk in rec.removals {
             entries.remove(&pk);
         }
-        for e in rec.upserts {
+        for mut e in rec.upserts {
             let pk = e.prefix_key.clone();
+            if let Some(prev) = entries.get(&pk) {
+                if same_prefix_entry_incarnation(&e, prev.entry.as_ref()) {
+                    e.last_hit_seq = e.last_hit_seq.max(prev.last_hit_seq);
+                    e.hit_count = e.hit_count.max(prev.hit_count);
+                }
+            }
             entries.insert(
                 pk,
                 SharedPrefixEntry {
@@ -10024,21 +10046,13 @@ impl PrefixKvCacheIndex {
                 }
                 let mut cloned = entry.clone();
                 if let Some(disk_entry) = on_disk.entries.get(k) {
-                    let cur = cloned.entry.as_ref();
-                    let d = disk_entry.entry.as_ref();
-                    let same_identity = cur.prefix_key == d.prefix_key
-                        && cur.page_ref == d.page_ref
-                        && cur.tenant_id == d.tenant_id
-                        && cur.repo_id == d.repo_id
-                        && cur.policy_generation == d.policy_generation
-                        && cur.revisions == d.revisions
-                        && cur.blob_bytes == d.blob_bytes
-                        && cur.n_tokens == d.n_tokens
-                        && cur.observation_class == d.observation_class;
-                    if same_identity {
-                        let max_seq = cur.last_hit_seq.max(d.last_hit_seq);
-                        let max_hits = cur.hit_count.max(d.hit_count);
-                        if max_seq != cur.last_hit_seq || max_hits != cur.hit_count {
+                    if same_prefix_entry_incarnation(
+                        cloned.entry.as_ref(),
+                        disk_entry.entry.as_ref(),
+                    ) {
+                        let max_seq = cloned.last_hit_seq.max(disk_entry.last_hit_seq);
+                        let max_hits = cloned.hit_count.max(disk_entry.hit_count);
+                        if max_seq != cloned.last_hit_seq || max_hits != cloned.hit_count {
                             let inner = Arc::make_mut(&mut cloned.entry);
                             inner.last_hit_seq = max_seq;
                             inner.hit_count = max_hits;
