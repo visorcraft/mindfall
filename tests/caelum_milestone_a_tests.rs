@@ -4723,3 +4723,362 @@ fn milestone_a_v6_non_destructive_cap_hmac_rotation_and_mkkv_nullable_json() {
         srv.join().unwrap();
     }
 }
+
+#[test]
+fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
+    use mindfall::hybrid_state_page::HybridRecurrentQuant;
+    use mindfall::model_family::FamilyContract;
+    use mindfall::runtime::{
+        HybridCaptureOutcome, RuntimeConfig, TriPiBackend, TriPiConfig, TriPiMode,
+        TriPiServerEndpoint,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let page_dir = dir.path().join("pages");
+    let store = Arc::new(MindfallStore::create(&db_dir, 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    insert_mem(
+        &store,
+        &embedder,
+        1,
+        1,
+        1,
+        "qwen35::beacon",
+        "cobalt beacon port 9473 qwen35 mhsp resident lease test",
+        1_000,
+    );
+
+    let contract_path = dir.path().join("qwen35_contract.json");
+    let contract_json = serde_json::json!({
+        "family": "qwen4",
+        "arch": "qwen35",
+        "tripi_version": "3.1.0",
+        "gguf_sha256": "gguf-sha",
+        "tokenizer_sha256": "tok-sha",
+        "renderer": "recorded-live",
+        "use_jinja": false,
+        "enable_thinking": false,
+        "reasoning_effort": null,
+        "separator": "\u{241f}MINDFALL-SPLIT\u{241f}",
+        "model_fingerprint": HYBRID_MODEL_FP_HEX,
+        "tokenizer_fingerprint": HYBRID_TOK_FP_HEX,
+        "tripi_model_fp": "tripi-qwen35-fp",
+        "max_hybrid_page_bytes": 8 * 1024 * 1024,
+        "renderer_digest": "digest-qwen35-1",
+        "user_content_verbatim": true,
+        "add_special": false,
+        "add_generation_prompt": true,
+        "system_prompt": "You are a concise assistant.",
+        "stop": ["</mem_query>", "<|im_end|>"],
+        "assistant_prefix_utf8": "<|im_start|>assistant\n",
+        "assistant_prefix_sha256": "prefix-sha",
+        "continuation_sha256": "continuation-sha",
+        "prompt_matrix": [
+            {"name": "user_thinking_off", "sha256": "a", "utf8_path": "/tmp/a.txt"},
+            {"name": "assistant_prefill", "sha256": "b", "utf8_path": "/tmp/b.txt"}
+        ]
+    });
+    std::fs::write(
+        &contract_path,
+        serde_json::to_vec_pretty(&contract_json).unwrap(),
+    )
+    .unwrap();
+    let contract = FamilyContract::load(&contract_path).unwrap();
+    let mhsp_v1 =
+        mindfall::memory_page::expand_hybrid_page_to_v1_fp32(&make_valid_mhsp_v2_bytes(8, 4096))
+            .unwrap()
+            .into_owned();
+    let mhsp_sha = sha256_bytes_hex(&mhsp_v1);
+    let env = HybridEnvelope::decode(&mhsp_v1).unwrap();
+    let prefix_sha: String = env
+        .prefix_token_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mhsp_for_srv = mhsp_v1.clone();
+    let mhsp_sha_srv = mhsp_sha.clone();
+    let prefix_sha_srv = prefix_sha.clone();
+    let full_uploads = Arc::new(AtomicUsize::new(0));
+    let lease_probes = Arc::new(AtomicUsize::new(0));
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let text_rag_calls = Arc::new(AtomicUsize::new(0));
+    let full_uploads_c = Arc::clone(&full_uploads);
+    let lease_probes_c = Arc::clone(&lease_probes);
+    let delete_calls_c = Arc::clone(&delete_calls);
+    let text_rag_calls_c = Arc::clone(&text_rag_calls);
+
+    let srv = thread::spawn(move || {
+        let mut probe_count = 0usize;
+        for _ in 0..20 {
+            let (mut stream, _) = match listener.accept() {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let (first, head, body) = read_http_request(&mut stream);
+            let hdr_val = |name: &str| -> Option<String> {
+                head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case(name)
+                        .then(|| v.trim().to_string())
+                })
+            };
+            if first.starts_with("GET /health") {
+                let resp = serde_json::json!({
+                    "status": "ok",
+                    "model": "minicpm-v-4.7-1b",
+                    "arch": "qwen35",
+                    "supports_assistant_prefill": true,
+                    "supports_qwen4_hybrid_state": true,
+                    "supports_cascade_hybrid_state": false,
+                    "supports_mongrel_kv_v2": false,
+                    "supports_mongrel_kv_page_cache": false
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            } else if first.starts_with("POST /v1/hybridstate/qwen4/capture") {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-TriPi-Hybrid-Family: qwen4\r\nX-TriPi-Hybrid-Model: minicpm-v-4.7-1b\r\nX-TriPi-Hybrid-Sha256: {mhsp_sha_srv}\r\nX-TriPi-Hybrid-N-Pos: 8\r\nX-TriPi-Hybrid-Prefix-Sha256: {prefix_sha_srv}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    mhsp_for_srv.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&mhsp_for_srv);
+            } else if first.starts_with("POST /v1/hybridstate/qwen4/load") {
+                let handle = hdr_val("x-tripi-hybrid-handle").unwrap();
+                let lease = hdr_val("x-tripi-hybrid-lease").unwrap_or_default();
+                assert_eq!(lease, "true");
+                if body.is_empty() {
+                    lease_probes_c.fetch_add(1, Ordering::AcqRel);
+                    probe_count += 1;
+                    if probe_count == 1 {
+                        // Turn 2 warm resident lease hit!
+                        let resp = serde_json::json!({
+                            "stored": true,
+                            "reused": true,
+                            "page_handle": handle,
+                            "sha256": mhsp_sha_srv,
+                            "n_pos": 8
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                        let _ = stream.write_all(raw.as_bytes());
+                    } else {
+                        // Turn 3 simulated eviction -> 404 forces seamless full re-upload!
+                        let resp = "{\"error\":\"not resident\"}";
+                        let raw = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                        let _ = stream.write_all(raw.as_bytes());
+                    }
+                } else {
+                    full_uploads_c.fetch_add(1, Ordering::AcqRel);
+                    let sha = sha256_bytes_hex(&body);
+                    let resp = serde_json::json!({
+                        "stored": true,
+                        "reused": false,
+                        "page_handle": handle,
+                        "sha256": sha,
+                        "n_pos": 8
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes());
+                }
+            } else if first.starts_with("DELETE /v1/hybridstate/qwen4/pages/") {
+                delete_calls_c.fetch_add(1, Ordering::AcqRel);
+                let raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(raw.as_bytes());
+            } else if first.starts_with("POST /v1/chat/completions") {
+                let req_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if req_json.get("hybrid_state_page_handle").is_some() {
+                    let resp = serde_json::json!({
+                        "choices": [{"message": {"content": "Port 9473 [mem:1]."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+                        "tripi_stats": {
+                            "renderer_digest": "digest-qwen35-1",
+                            "prompt_sha256": "p1",
+                            "ttft_ms": 18.5,
+                            "decode_tps": 84.2,
+                            "pp_tps": 520.0,
+                            "toks_per_pass": 3.1,
+                            "hybrid_state_restored": true,
+                            "hybrid_state_inject_ms": 11.25
+                        },
+                        "hybrid_state_restored": true
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes());
+                } else {
+                    text_rag_calls_c.fetch_add(1, Ordering::AcqRel);
+                    let user_text = req_json["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|m| m["role"] == "user")
+                        .unwrap()["content"]
+                        .as_str()
+                        .unwrap();
+                    assert!(
+                        user_text.contains("9473"),
+                        "text RAG must pack retrieved evidence"
+                    );
+                    let resp = serde_json::json!({
+                        "choices": [{"message": {"content": "Port 9473 cold RAG."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 64, "completion_tokens": 5},
+                        "tripi_stats": {
+                            "renderer_digest": "digest-qwen35-1",
+                            "prompt_sha256": "p-rag",
+                            "ttft_ms": 140.0,
+                            "decode_tps": 81.0,
+                            "pp_tps": 480.0
+                        }
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes());
+                    break;
+                }
+            }
+        }
+    });
+
+    let page_store = Arc::new(MemoryPageStore::open(&page_dir).unwrap());
+    let mk_backend = |keep_resident: bool| {
+        TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                model_name: "minicpm-v-4.7-1b".to_string(),
+            },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: contract.system_prompt.clone(),
+            pin_prefix: false,
+            conversation_id: Some("qwen35-resident-test".into()),
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 32,
+            repeat_penalty: None,
+            effective_context_window: Some(4096),
+            extra_cli_args: Vec::new(),
+        })
+        .with_family_contract(Some(contract.clone()))
+        .with_keep_hybrid_resident(keep_resident)
+    };
+
+    let mut cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+        ..Default::default()
+    };
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        mk_backend(true),
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        cfg.clone(),
+    )
+    .with_kv_page_store(Some(Arc::clone(&page_store)));
+
+    // Capture & publish v2 int8_g32 MHSP page for qwen35
+    let cap = rt
+        .capture_hybrid_state_for_question(
+            "What port is the cobalt beacon on?",
+            contract.system_prompt.as_deref(),
+            Some(contract.separator.as_str()),
+            4096,
+            Some(64),
+            Some(32),
+            None,
+            &page_store,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(cap, HybridCaptureOutcome::Published { .. }));
+
+    // Turn 1: cold upload with X-TriPi-Hybrid-Lease: true, zero DELETE on exit
+    let t1 = rt
+        .run_turn_with_hybrid_routing("What port is the cobalt beacon on?")
+        .unwrap();
+    assert_eq!(
+        t1.backend_injection_confirmation,
+        mindfall::runtime::BackendInjectionConfirmation::Confirmed
+    );
+    let tel1 = t1.kv_telemetry.expect("turn 1 telemetry");
+    assert!(!tel1.used_resident_handle);
+    assert_eq!(tel1.hybrid_state_inject_ms, Some(11.25));
+    assert!(tel1.retrieval_ms.unwrap() >= 0.0);
+    assert!(tel1.page_resolution_ms.unwrap() >= 0.0);
+    assert_eq!(tel1.ttft_ms, Some(18.5));
+    assert_eq!(tel1.toks_per_pass, Some(3.1));
+
+    // Turn 2: warm resident zero-body lease probe HIT!
+    let t2 = rt
+        .run_turn_with_hybrid_routing("What port is the cobalt beacon on?")
+        .unwrap();
+    let tel2 = t2.kv_telemetry.expect("turn 2 telemetry");
+    assert!(tel2.used_resident_handle);
+    assert_eq!(tel2.stage_hash_ms, 0.0);
+    assert_eq!(tel2.hybrid_state_inject_ms, Some(11.25));
+
+    // Turn 3: probe receives 404 eviction -> seamless fallback to full disk upload!
+    let t3 = rt
+        .run_turn_with_hybrid_routing("What port is the cobalt beacon on?")
+        .unwrap();
+    let tel3 = t3.kv_telemetry.expect("turn 3 telemetry");
+    assert!(!tel3.used_resident_handle);
+
+    assert_eq!(full_uploads.load(Ordering::Acquire), 2);
+    assert_eq!(lease_probes.load(Ordering::Acquire), 2);
+    assert_eq!(delete_calls.load(Ordering::Acquire), 0);
+
+    // Arm 1: cold hybrid_text_rag sends exact packed evidence without page handle
+    cfg.hybrid_text_rag = true;
+    let mut rt_rag = MindfallRuntime::new(
+        Arc::clone(&store),
+        mk_backend(false),
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        cfg,
+    );
+    let tr = rt_rag
+        .run_turn_with_hybrid_routing("What port is the cobalt beacon on?")
+        .unwrap();
+    assert_eq!(
+        tr.execution_route,
+        Some(mindfall::adaptive_router::ExecutionRoute::ExplicitAuditPath)
+    );
+    assert!(tr.final_answer.contains("9473"));
+    let telr = tr.kv_telemetry.expect("text RAG telemetry");
+    assert!(!telr.mongrel_kv_injected);
+    assert_eq!(telr.ttft_ms, Some(140.0));
+    assert!(telr.retrieval_ms.unwrap() >= 0.0);
+    assert_eq!(text_rag_calls.load(Ordering::Acquire), 1);
+
+    srv.join().unwrap();
+}

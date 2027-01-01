@@ -281,6 +281,12 @@ fn print_usage() {
     println!(
         "  --hybrid-disk-quant <fp32|int8_g32|bf16>  Disk-only recurrent-state quantization for captured MHSP/CHSP pages (default: fp32 v1; int8_g32/bf16 write v2 and restore FP32 once on load)"
     );
+    println!(
+        "  --hybrid-keep-resident  Keep leased hybrid-state pages resident in tripi-server RAM across turns (default: off)"
+    );
+    println!(
+        "  --hybrid-text-rag       Run cold Text RAG over the exact hybrid-packed evidence prompt without page injection (default: off)"
+    );
     println!("  --prompt-file <PATH>  Read query prompt text from file (for --bench-kv-turn)");
     println!(
         "  --rag-prompt-file <PATH>  Optional full prompt-text RAG baseline file (for --bench-kv-turn)"
@@ -666,6 +672,10 @@ struct CliArgs {
     /// `--hybrid-disk-quant`: disk-only recurrent-state storage format (`fp32` v1 default,
     /// `int8_g32` or `bf16` v2).
     hybrid_disk_recurrent_quant: HybridRecurrentQuant,
+    /// `--hybrid-keep-resident`: keep leased hybrid-state pages resident across turns.
+    hybrid_keep_resident: bool,
+    /// `--hybrid-text-rag`: cold Text RAG over hybrid-packed evidence prompt without page injection.
+    hybrid_text_rag: bool,
     /// Evidence/question separator taken from the loaded `--family-contract`.
     hybrid_separator: Option<String>,
 }
@@ -838,6 +848,8 @@ where
         max_hybrid_page_bytes: None,
         capture_hybrid_state: false,
         hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
+        hybrid_keep_resident: false,
+        hybrid_text_rag: false,
         hybrid_separator: None,
     };
     let mut kv_attn_sculpt_preset: Option<Option<MongrelKvAttnSculptConfig>> = None;
@@ -1093,6 +1105,12 @@ where
                     .ok_or("--hybrid-disk-quant requires one of fp32, int8_g32, or bf16")?;
                 cli.hybrid_disk_recurrent_quant =
                     HybridRecurrentQuant::from_cli_str(&v).map_err(|e| e.to_string())?;
+            }
+            "--hybrid-keep-resident" => {
+                cli.hybrid_keep_resident = true;
+            }
+            "--hybrid-text-rag" => {
+                cli.hybrid_text_rag = true;
             }
             "--kv-expected-model-fp" => {
                 let v = args
@@ -1931,6 +1949,12 @@ where
         }
         if cli.capture_hybrid_state {
             return Err("--capture-hybrid-state cannot be combined with --mcp".into());
+        }
+        if cli.hybrid_keep_resident {
+            return Err("--hybrid-keep-resident cannot be combined with --mcp".into());
+        }
+        if cli.hybrid_text_rag {
+            return Err("--hybrid-text-rag cannot be combined with --mcp".into());
         }
         if cli.max_hybrid_page_bytes.is_some() {
             return Err("--max-hybrid-page-bytes cannot be combined with --mcp".into());
@@ -7349,6 +7373,7 @@ fn main() {
         max_hybrid_page_bytes: cli.max_hybrid_page_bytes,
         hybrid_disk_recurrent_quant: cli.hybrid_disk_recurrent_quant,
         hybrid_separator: cli.hybrid_separator.clone(),
+        hybrid_text_rag: cli.hybrid_text_rag,
         page_hmac_key,
         kv_attn_sculpt: cli.kv_attn_sculpt.clone(),
         allow_kv_attn_sculpt_fallback: cli.allow_kv_attn_sculpt_fallback,
@@ -7751,7 +7776,8 @@ fn main() {
                 extra_cli_args: Vec::new(),
             })
             .with_lora_memory_scale(cli_for_tripi.lora_memory_scale);
-            let backend = attach_family_contract(backend, &cli_for_tripi);
+            let backend = attach_family_contract(backend, &cli_for_tripi)
+                .with_keep_hybrid_resident(cli_for_tripi.hybrid_keep_resident);
             let backend = match cli_for_tripi.max_hybrid_page_bytes {
                 Some(cap) => backend.with_max_hybrid_page_bytes(cap),
                 None => backend,
@@ -9478,6 +9504,22 @@ mod tests {
                 .map(String::from),
         )
         .is_err());
+        let cli_res =
+            parse_args_from(["--hybrid-keep-resident"].into_iter().map(String::from)).unwrap();
+        assert!(cli_res.hybrid_keep_resident);
+        assert!(!cli_res.hybrid_text_rag);
+        let cli_rag = parse_args_from(["--hybrid-text-rag"].into_iter().map(String::from)).unwrap();
+        assert!(cli_rag.hybrid_text_rag);
+        assert!(!cli_rag.hybrid_keep_resident);
+        assert!(parse_args_from(
+            ["--mcp", "--hybrid-keep-resident"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        assert!(
+            parse_args_from(["--mcp", "--hybrid-text-rag"].into_iter().map(String::from),).is_err()
+        );
 
         let unverified = inspect_hybrid_pages(&store, None);
         assert!(

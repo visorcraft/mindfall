@@ -267,6 +267,46 @@ pub trait LlamaBackend: Send {
     /// Delete any registered hybrid handle and clear pending hybrid-state fields.
     /// Default backends are a no-op.
     fn clear_hybrid_state(&mut self) {}
+    /// Whether this backend keeps leased hybrid-state pages resident in the server cache
+    /// across turns (`--hybrid-keep-resident`; default `false`).
+    fn keep_hybrid_resident(&self) -> bool {
+        false
+    }
+    /// Probe whether a previously leased hybrid page is still resident in the server cache
+    /// using a zero-body `X-TriPi-Hybrid-Lease: true` request. Returns `Ok(None)` on cache miss.
+    fn probe_resident_hybrid_state(
+        &mut self,
+        _family: HybridFamily,
+        _page_ref: &str,
+        _manifest_checksum: &str,
+        _manifest_content_hash: &str,
+        _tenant_id: &str,
+        _model: Option<&str>,
+    ) -> Result<Option<HybridLoadOutcome>> {
+        Ok(None)
+    }
+    /// Record the most recently loaded hybrid handle in the local resident lease table.
+    fn record_resident_hybrid_page(
+        &mut self,
+        _family: HybridFamily,
+        _page_ref: &str,
+        _manifest_checksum: &str,
+        _manifest_content_hash: &str,
+        _tenant_id: &str,
+    ) {
+    }
+    /// Execute one cold Approach 1 Text RAG chat turn over ordered hybrid-packed messages
+    /// without injecting any hybrid state page.
+    fn run_hybrid_text_rag_messages(
+        &mut self,
+        _messages: Vec<serde_json::Value>,
+        _max_tokens: usize,
+        _model: Option<&str>,
+    ) -> Result<String> {
+        Err(MindfallError::Validation(
+            "backend does not support direct hybrid text RAG messages".into(),
+        ))
+    }
     /// Stage the ordered chat messages restored alongside a loaded hybrid page handle.
     /// Default backends fail closed.
     fn stage_hybrid_restore(
@@ -408,6 +448,12 @@ pub struct KvTurnTelemetry {
     pub mongrel_kv_cite_lock_triggered: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mongrel_kv_cited_chunk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_state_inject_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_resolution_ms: Option<f64>,
 }
 
 /// Per-turn `MongrelKV` attention sculpting (`p10b`) report surfaced in `RuntimeTurnOutput`.
@@ -819,7 +865,38 @@ pub struct TriPiBackend {
     /// Adapter fingerprint every hybrid page envelope must carry; `None` means
     /// "no request-time adapter loaded", which requires an all-zero envelope field.
     expected_hybrid_adapter_fp: Option<[u8; HYBRID_FINGERPRINT_BYTES]>,
+    /// Opt-in resident hybrid lease mode (`--hybrid-keep-resident`, default `false`).
+    keep_hybrid_resident: bool,
+    /// Bounded in-process lease table mapping verified manifest + fingerprint tuple to
+    /// `(handle, wire_sha256, n_pos, wire_bytes)` for zero-body warm lease probes.
+    resident_hybrid_leases:
+        std::collections::HashMap<ResidentHybridLeaseKey, ResidentHybridLeaseVal>,
+    pending_hybrid_stage_hash_ms: f64,
+    pending_hybrid_register_ms: f64,
+    pending_hybrid_used_resident: bool,
+    pending_hybrid_wire_bytes: usize,
 }
+
+type ResidentHybridLeaseKey = (
+    String,
+    HybridFamily,
+    String,
+    String,
+    String,
+    [u8; HYBRID_FINGERPRINT_BYTES],
+    [u8; HYBRID_FINGERPRINT_BYTES],
+    [u8; HYBRID_FINGERPRINT_BYTES],
+);
+
+#[derive(Debug, Clone)]
+struct ResidentHybridLeaseVal {
+    handle: String,
+    wire_sha256: String,
+    n_pos: u32,
+    wire_bytes: usize,
+}
+
+const MAX_RESIDENT_HYBRID_LEASES: usize = 64;
 
 impl TriPiBackend {
     /// Construct a backend speaking clean OpenAI / `llama.cpp` HTTP/1.1 to `llama-server`.
@@ -925,6 +1002,12 @@ impl TriPiBackend {
             confirmed_hybrid_state_restored: None,
             max_hybrid_page_bytes: MAX_HYBRID_PAGE_BYTES,
             expected_hybrid_adapter_fp: None,
+            keep_hybrid_resident: false,
+            resident_hybrid_leases: std::collections::HashMap::new(),
+            pending_hybrid_stage_hash_ms: 0.0,
+            pending_hybrid_register_ms: 0.0,
+            pending_hybrid_used_resident: false,
+            pending_hybrid_wire_bytes: 0,
         }
     }
 
@@ -1681,6 +1764,9 @@ impl TriPiBackend {
                     mongrel_kv_decode_pos_shift: None,
                     mongrel_kv_cite_lock_triggered: None,
                     mongrel_kv_cited_chunk_id: None,
+                    hybrid_state_inject_ms: None,
+                    retrieval_ms: None,
+                    page_resolution_ms: None,
                 };
                 self.last_kv_telemetry = match self.last_kv_telemetry.take() {
                     Some(mut prev) if prev.mongrel_kv_injected && !step_tel.mongrel_kv_injected => {
@@ -2260,6 +2346,9 @@ impl TriPiBackend {
                         .or_else(|| bool_opt("mkkv_cite_lock_triggered")),
                     mongrel_kv_cited_chunk_id: str_opt("mongrel_kv_cited_chunk_id")
                         .or_else(|| str_opt("mkkv_cited_chunk_id")),
+                    hybrid_state_inject_ms: num_opt("hybrid_state_inject_ms"),
+                    retrieval_ms: None,
+                    page_resolution_ms: None,
                 };
                 // Preserve first-step MongrelKV injection metrics and TTFT across multi-step
                 // continuation turns while accumulating total HTTP roundtrip latency (Codex P2-04).
@@ -3190,6 +3279,55 @@ impl LlamaBackend for TriPiBackend {
         self.clear_hybrid_state_impl();
     }
 
+    fn keep_hybrid_resident(&self) -> bool {
+        self.keep_hybrid_resident
+    }
+
+    fn probe_resident_hybrid_state(
+        &mut self,
+        family: HybridFamily,
+        page_ref: &str,
+        manifest_checksum: &str,
+        manifest_content_hash: &str,
+        tenant_id: &str,
+        model: Option<&str>,
+    ) -> Result<Option<HybridLoadOutcome>> {
+        self.probe_resident_hybrid_state_impl(
+            family,
+            page_ref,
+            manifest_checksum,
+            manifest_content_hash,
+            tenant_id,
+            model,
+        )
+    }
+
+    fn record_resident_hybrid_page(
+        &mut self,
+        family: HybridFamily,
+        page_ref: &str,
+        manifest_checksum: &str,
+        manifest_content_hash: &str,
+        tenant_id: &str,
+    ) {
+        self.record_resident_hybrid_page_impl(
+            family,
+            page_ref,
+            manifest_checksum,
+            manifest_content_hash,
+            tenant_id,
+        );
+    }
+
+    fn run_hybrid_text_rag_messages(
+        &mut self,
+        messages: Vec<serde_json::Value>,
+        max_tokens: usize,
+        model: Option<&str>,
+    ) -> Result<String> {
+        self.run_hybrid_text_rag_messages_impl(messages, max_tokens, model)
+    }
+
     fn stage_hybrid_restore(
         &mut self,
         tenant_id: &str,
@@ -3774,6 +3912,9 @@ pub struct RuntimeConfig {
     pub hybrid_disk_recurrent_quant: HybridRecurrentQuant,
     /// Optional evidence/question separator used by the ordered hybrid prefix packer.
     pub hybrid_separator: Option<String>,
+    /// Opt-in cold Text RAG mode over the exact same ordered hybrid-packed prompt messages
+    /// without injecting any hybrid state page (default `false`).
+    pub hybrid_text_rag: bool,
     /// Optional store HMAC key: schema-2 hybrid pages are signed on publish and every load
     /// fails closed on a missing or tampered signature.
     pub page_hmac_key: Option<PageHmacKey>,
@@ -3836,6 +3977,7 @@ impl Default for RuntimeConfig {
             max_hybrid_page_bytes: None,
             hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
             hybrid_separator: None,
+            hybrid_text_rag: false,
             page_hmac_key: None,
             kv_attn_sculpt: None,
             allow_kv_attn_sculpt_fallback: false,
@@ -8102,7 +8244,7 @@ fn sha256_bytes(bytes: &[u8]) -> Vec<u8> {
 pub fn hybrid_family_for_arch(arch: &str) -> Option<HybridFamily> {
     match arch.trim().to_ascii_lowercase().as_str() {
         "nemotron_h" | "nemotron_h_moe" => Some(HybridFamily::Cascade),
-        "qwen4exp" | "qwen4_moe" => Some(HybridFamily::Qwen4),
+        "qwen4exp" | "qwen4_moe" | "qwen35" | "qwen35moe" => Some(HybridFamily::Qwen4),
         _ => None,
     }
 }
@@ -8482,6 +8624,12 @@ impl TriPiBackend {
         self
     }
 
+    /// Enable or disable resident hybrid page lease reuse across turns (`--hybrid-keep-resident`).
+    pub fn with_keep_hybrid_resident(mut self, keep: bool) -> Self {
+        self.keep_hybrid_resident = keep;
+        self
+    }
+
     /// Adapter fingerprint enforced on capture and load (all-zero when unset).
     fn enforced_hybrid_adapter_fp(&self) -> [u8; HYBRID_FINGERPRINT_BYTES] {
         self.expected_hybrid_adapter_fp
@@ -8502,6 +8650,10 @@ impl TriPiBackend {
         self.pending_hybrid_tenant = None;
         self.pending_hybrid_fallback_occurred = false;
         self.confirmed_hybrid_state_restored = None;
+        self.pending_hybrid_stage_hash_ms = 0.0;
+        self.pending_hybrid_register_ms = 0.0;
+        self.pending_hybrid_used_resident = false;
+        self.pending_hybrid_wire_bytes = 0;
     }
 
     fn hybrid_family(&self) -> Result<HybridFamily> {
@@ -8683,6 +8835,7 @@ impl TriPiBackend {
                 page_bytes.len()
             )));
         }
+        let t_stage = std::time::Instant::now();
         let envelope = HybridEnvelope::decode(page_bytes)?;
         let expected_adapter = self.enforced_hybrid_adapter_fp();
         envelope.verify_fingerprints(
@@ -8702,15 +8855,20 @@ impl TriPiBackend {
         let handle = hybrid_page_handle(&wire_bytes);
         validate_hybrid_handle(&handle)?;
         let expected_sha = hex_encode(&sha256_bytes(&wire_bytes));
+        let stage_hash_ms = t_stage.elapsed().as_secs_f64() * 1000.0;
         let (host, port) = self.hybrid_server()?;
         let mut headers: Vec<(&str, &str)> = vec![
             ("X-TriPi-Hybrid-Handle", handle.as_str()),
             ("X-Tenant-Id", tenant_id),
         ];
+        if self.keep_hybrid_resident {
+            headers.push(("X-TriPi-Hybrid-Lease", "true"));
+        }
         if let Some(model) = model.filter(|m| !m.is_empty()) {
             headers.push(("X-TriPi-Model", model));
         }
         let path = format!("/v1/hybridstate/{}/load", family.route_segment());
+        let t_reg = std::time::Instant::now();
         let response = hybrid_http_request(&HybridHttpRequest {
             method: "POST",
             host: host.as_str(),
@@ -8721,6 +8879,7 @@ impl TriPiBackend {
             body: wire_bytes.as_ref(),
             cap,
         })?;
+        let register_ms = t_reg.elapsed().as_secs_f64() * 1000.0;
         let outcome = parse_hybrid_load_response(
             &handle,
             &expected_sha,
@@ -8739,32 +8898,190 @@ impl TriPiBackend {
             self.pending_hybrid_page_handle = Some(handle);
             self.pending_hybrid_sha256 = Some(expected_sha);
             self.pending_hybrid_n_pos = Some(n_pos);
+            self.pending_hybrid_stage_hash_ms = stage_hash_ms;
+            self.pending_hybrid_register_ms = register_ms;
+            self.pending_hybrid_used_resident = false;
+            self.pending_hybrid_wire_bytes = wire_bytes.len();
         }
         Ok(outcome)
     }
 
-    fn clear_hybrid_state_impl(&mut self) {
-        if let (Some(family), Some(handle)) = (
-            self.pending_hybrid_family,
+    fn resident_hybrid_lease_key(
+        &self,
+        family: HybridFamily,
+        page_ref: &str,
+        manifest_checksum: &str,
+        manifest_content_hash: &str,
+        tenant_id: &str,
+    ) -> Result<ResidentHybridLeaseKey> {
+        let (model_fp, tokenizer_fp, _) = self.hybrid_contract_fingerprints()?;
+        let adapter_fp = self.enforced_hybrid_adapter_fp();
+        Ok((
+            tenant_id.to_string(),
+            family,
+            page_ref.to_string(),
+            manifest_checksum.to_string(),
+            manifest_content_hash.to_string(),
+            model_fp,
+            tokenizer_fp,
+            adapter_fp,
+        ))
+    }
+
+    fn probe_resident_hybrid_state_impl(
+        &mut self,
+        family: HybridFamily,
+        page_ref: &str,
+        manifest_checksum: &str,
+        manifest_content_hash: &str,
+        tenant_id: &str,
+        model: Option<&str>,
+    ) -> Result<Option<HybridLoadOutcome>> {
+        if !self.keep_hybrid_resident {
+            return Ok(None);
+        }
+        self.clear_pending_hybrid_fields();
+        let served = self.hybrid_family()?;
+        if served != family {
+            return Err(MindfallError::Validation(format!(
+                "cross-family hybrid lease probe: backend serves '{}' but the page is '{}'",
+                served.as_str(),
+                family.as_str()
+            )));
+        }
+        validate_hybrid_tenant(tenant_id)?;
+        let key = self.resident_hybrid_lease_key(
+            family,
+            page_ref,
+            manifest_checksum,
+            manifest_content_hash,
+            tenant_id,
+        )?;
+        let Some(cached) = self.resident_hybrid_leases.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let (_, _, contract_cap) = self.hybrid_contract_fingerprints()?;
+        let cap = effective_hybrid_cap(self.max_hybrid_page_bytes, contract_cap)?;
+        let (host, port) = self.hybrid_server()?;
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("X-TriPi-Hybrid-Handle", cached.handle.as_str()),
+            ("X-Tenant-Id", tenant_id),
+            ("X-TriPi-Hybrid-Lease", "true"),
+        ];
+        if let Some(model) = model.filter(|m| !m.is_empty()) {
+            headers.push(("X-TriPi-Model", model));
+        }
+        let path = format!("/v1/hybridstate/{}/load", family.route_segment());
+        let t_reg = std::time::Instant::now();
+        let response = hybrid_http_request(&HybridHttpRequest {
+            method: "POST",
+            host: host.as_str(),
+            port,
+            path: path.as_str(),
+            content_type: Some("application/octet-stream"),
+            extra_headers: &headers,
+            body: &[],
+            cap,
+        })?;
+        let register_ms = t_reg.elapsed().as_secs_f64() * 1000.0;
+        if response.status == 404 {
+            self.resident_hybrid_leases.remove(&key);
+            return Ok(None);
+        }
+        let outcome = parse_hybrid_load_response(
+            &cached.handle,
+            &cached.wire_sha256,
+            response.status,
+            &response.status_text,
+            &response.body,
+        )?;
+        if let HybridLoadOutcome::Stored { n_pos } = outcome {
+            if n_pos != cached.n_pos {
+                self.resident_hybrid_leases.remove(&key);
+                return Err(MindfallError::Validation(format!(
+                    "hybrid lease probe n_pos {n_pos} disagrees with cached n_pos {}",
+                    cached.n_pos
+                )));
+            }
+            self.pending_hybrid_family = Some(family);
+            self.pending_hybrid_page_handle = Some(cached.handle);
+            self.pending_hybrid_sha256 = Some(cached.wire_sha256);
+            self.pending_hybrid_n_pos = Some(n_pos);
+            self.pending_hybrid_stage_hash_ms = 0.0;
+            self.pending_hybrid_register_ms = register_ms;
+            self.pending_hybrid_used_resident = true;
+            self.pending_hybrid_wire_bytes = cached.wire_bytes;
+        }
+        Ok(Some(outcome))
+    }
+
+    fn record_resident_hybrid_page_impl(
+        &mut self,
+        family: HybridFamily,
+        page_ref: &str,
+        manifest_checksum: &str,
+        manifest_content_hash: &str,
+        tenant_id: &str,
+    ) {
+        if !self.keep_hybrid_resident {
+            return;
+        }
+        let (Some(handle), Some(wire_sha256), Some(n_pos)) = (
             self.pending_hybrid_page_handle.clone(),
-        ) {
-            let tenant = self
-                .pending_hybrid_tenant
-                .clone()
-                .or_else(|| self.runtime_tenant_id.clone());
-            if let (Ok((host, port)), Some(tenant)) = (self.hybrid_server(), tenant) {
-                let path = format!("/v1/hybridstate/{}/pages/{handle}", family.route_segment());
-                let cap = self.max_hybrid_page_bytes.clamp(1, MAX_HYBRID_PAGE_BYTES);
-                let _ = hybrid_http_request(&HybridHttpRequest {
-                    method: "DELETE",
-                    host: host.as_str(),
-                    port,
-                    path: path.as_str(),
-                    content_type: None,
-                    extra_headers: &[("X-Tenant-Id", tenant.as_str())],
-                    body: &[],
-                    cap,
-                });
+            self.pending_hybrid_sha256.clone(),
+            self.pending_hybrid_n_pos,
+        ) else {
+            return;
+        };
+        let Ok(key) = self.resident_hybrid_lease_key(
+            family,
+            page_ref,
+            manifest_checksum,
+            manifest_content_hash,
+            tenant_id,
+        ) else {
+            return;
+        };
+        if self.resident_hybrid_leases.len() >= MAX_RESIDENT_HYBRID_LEASES
+            && !self.resident_hybrid_leases.contains_key(&key)
+        {
+            self.resident_hybrid_leases.clear();
+        }
+        self.resident_hybrid_leases.insert(
+            key,
+            ResidentHybridLeaseVal {
+                handle,
+                wire_sha256,
+                n_pos,
+                wire_bytes: self.pending_hybrid_wire_bytes,
+            },
+        );
+    }
+
+    fn clear_hybrid_state_impl(&mut self) {
+        if !self.keep_hybrid_resident {
+            if let (Some(family), Some(handle)) = (
+                self.pending_hybrid_family,
+                self.pending_hybrid_page_handle.clone(),
+            ) {
+                let tenant = self
+                    .pending_hybrid_tenant
+                    .clone()
+                    .or_else(|| self.runtime_tenant_id.clone());
+                if let (Ok((host, port)), Some(tenant)) = (self.hybrid_server(), tenant) {
+                    let path = format!("/v1/hybridstate/{}/pages/{handle}", family.route_segment());
+                    let cap = self.max_hybrid_page_bytes.clamp(1, MAX_HYBRID_PAGE_BYTES);
+                    let _ = hybrid_http_request(&HybridHttpRequest {
+                        method: "DELETE",
+                        host: host.as_str(),
+                        port,
+                        path: path.as_str(),
+                        content_type: None,
+                        extra_headers: &[("X-Tenant-Id", tenant.as_str())],
+                        body: &[],
+                        cap,
+                    });
+                }
             }
         }
         // Always clear locally, including on error exits, so a leftover handle can never
@@ -8822,8 +9139,10 @@ impl TriPiBackend {
         if let Some(m) = model.as_deref().filter(|s| !s.is_empty()) {
             payload["model"] = serde_json::Value::String(m.to_string());
         }
+        let t_http = std::time::Instant::now();
         let (status_code, status_text, body_bytes) =
             post_json_http_raw(host, port, "/v1/chat/completions", &payload.to_string())?;
+        let http_roundtrip_ms = t_http.elapsed().as_secs_f64() * 1000.0;
         if status_code == 400 {
             self.pending_hybrid_fallback_occurred = true;
             return Err(MindfallError::Validation(format!(
@@ -8858,6 +9177,45 @@ impl TriPiBackend {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         self.enforce_renderer_digest()?;
+        let num_opt = |k: &str| {
+            ts_stats
+                .and_then(|t| t.get(k))
+                .and_then(|v| v.as_f64())
+                .or_else(|| parsed.get(k).and_then(|v| v.as_f64()))
+        };
+        let bool_opt = |k: &str| {
+            ts_stats
+                .and_then(|t| t.get(k))
+                .and_then(|v| v.as_bool())
+                .or_else(|| parsed.get(k).and_then(|v| v.as_bool()))
+        };
+        self.last_kv_telemetry = Some(KvTurnTelemetry {
+            stage_hash_ms: self.pending_hybrid_stage_hash_ms,
+            b64_encode_ms: 0.0,
+            register_ms: self.pending_hybrid_register_ms,
+            http_roundtrip_ms,
+            used_resident_handle: self.pending_hybrid_used_resident,
+            used_inline_fallback: false,
+            mongrel_kv_injected: self.confirmed_hybrid_state_restored == Some(true),
+            raw_mongrel_kv_bytes: self.pending_hybrid_wire_bytes,
+            ttft_ms: num_opt("ttft_ms"),
+            decode_tps: num_opt("decode_tps"),
+            pp_tps: num_opt("pp_tps"),
+            toks_per_pass: num_opt("toks_per_pass"),
+            mongrel_kv_dequant_ms: None,
+            mongrel_kv_inject_ms: num_opt("hybrid_state_inject_ms"),
+            pld_l2_accepted: ts_stats
+                .and_then(|t| t.get("pld_l2_accepted"))
+                .and_then(|v| v.as_u64()),
+            prefix_hit: bool_opt("prefix_hit"),
+            mongrel_kv_attn_sculpt: None,
+            mongrel_kv_decode_pos_shift: None,
+            mongrel_kv_cite_lock_triggered: None,
+            mongrel_kv_cited_chunk_id: None,
+            hybrid_state_inject_ms: num_opt("hybrid_state_inject_ms"),
+            retrieval_ms: None,
+            page_resolution_ms: None,
+        });
         let step_usage = parsed.get("usage").and_then(|usage| {
             let pt = usize::try_from(usage.get("prompt_tokens")?.as_u64()?).ok()?;
             let ct = usize::try_from(usage.get("completion_tokens")?.as_u64()?).ok()?;
@@ -8895,6 +9253,136 @@ impl TriPiBackend {
             Some(serde_json::Value::Null) => Ok(String::new()),
             _ => Err(MindfallError::Runtime(
                 "hybrid-state restore response missing choices[0].message.content".into(),
+            )),
+        }
+    }
+
+    fn run_hybrid_text_rag_messages_impl(
+        &mut self,
+        messages: Vec<serde_json::Value>,
+        effective_max_tokens: usize,
+        model: Option<&str>,
+    ) -> Result<String> {
+        self.last_renderer_digest = None;
+        self.last_prompt_sha256 = None;
+        self.last_kv_telemetry = None;
+        self.enforce_family_gate()?;
+        let (host, port) = self.hybrid_server()?;
+        let mut payload = serde_json::json!({
+            "messages": messages,
+            "pin_prefix": false,
+            "max_tokens": effective_max_tokens,
+            "temperature": 0.0,
+            "stream": false,
+            "enable_thinking": false,
+            "include_tripi_stats": true,
+            "conversation_id": self.session_conversation_id,
+            "stop": self.chat_stop_sequences(),
+        });
+        let eff_model = model.filter(|s| !s.is_empty()).or_else(|| {
+            self.resolved_model_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(m) = eff_model {
+            payload["model"] = serde_json::Value::String(m.to_string());
+        }
+        let t_http = std::time::Instant::now();
+        let (status_code, status_text, body_bytes) =
+            post_json_http_raw(&host, port, "/v1/chat/completions", &payload.to_string())?;
+        let http_roundtrip_ms = t_http.elapsed().as_secs_f64() * 1000.0;
+        if !(200..300).contains(&status_code) {
+            return Err(MindfallError::Runtime(format!(
+                "hybrid text RAG failed HTTP {status_text}: {}",
+                String::from_utf8_lossy(&body_bytes)
+            )));
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&body_bytes)?;
+        let ts_stats = parsed.get("tripi_stats");
+        self.last_renderer_digest = ts_stats
+            .and_then(|t| t.get("renderer_digest"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.last_prompt_sha256 = ts_stats
+            .and_then(|t| t.get("prompt_sha256"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.enforce_renderer_digest()?;
+        let num_opt = |k: &str| {
+            ts_stats
+                .and_then(|t| t.get(k))
+                .and_then(|v| v.as_f64())
+                .or_else(|| parsed.get(k).and_then(|v| v.as_f64()))
+        };
+        let bool_opt = |k: &str| {
+            ts_stats
+                .and_then(|t| t.get(k))
+                .and_then(|v| v.as_bool())
+                .or_else(|| parsed.get(k).and_then(|v| v.as_bool()))
+        };
+        self.last_kv_telemetry = Some(KvTurnTelemetry {
+            stage_hash_ms: 0.0,
+            b64_encode_ms: 0.0,
+            register_ms: 0.0,
+            http_roundtrip_ms,
+            used_resident_handle: false,
+            used_inline_fallback: false,
+            mongrel_kv_injected: false,
+            raw_mongrel_kv_bytes: 0,
+            ttft_ms: num_opt("ttft_ms"),
+            decode_tps: num_opt("decode_tps"),
+            pp_tps: num_opt("pp_tps"),
+            toks_per_pass: num_opt("toks_per_pass"),
+            mongrel_kv_dequant_ms: None,
+            mongrel_kv_inject_ms: None,
+            pld_l2_accepted: ts_stats
+                .and_then(|t| t.get("pld_l2_accepted"))
+                .and_then(|v| v.as_u64()),
+            prefix_hit: bool_opt("prefix_hit"),
+            mongrel_kv_attn_sculpt: None,
+            mongrel_kv_decode_pos_shift: None,
+            mongrel_kv_cite_lock_triggered: None,
+            mongrel_kv_cited_chunk_id: None,
+            hybrid_state_inject_ms: None,
+            retrieval_ms: None,
+            page_resolution_ms: None,
+        });
+        let step_usage = parsed.get("usage").and_then(|usage| {
+            let pt = usize::try_from(usage.get("prompt_tokens")?.as_u64()?).ok()?;
+            let ct = usize::try_from(usage.get("completion_tokens")?.as_u64()?).ok()?;
+            Some((pt, ct))
+        });
+        if let Some((p, c)) = step_usage {
+            self.accum_prompt_tokens = p;
+            self.accum_completion_tokens = c;
+            self.latest_prompt_tokens = Some(p);
+            self.latest_completion_tokens = Some(c);
+            self.usage_steps = 1;
+            self.usage_complete = true;
+        }
+        let choice = parsed
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .ok_or_else(|| {
+                MindfallError::Runtime("hybrid text RAG response missing choices[0]".into())
+            })?;
+        let finish_reason = choice
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        self.last_finish_reason = (!finish_reason.is_empty()).then(|| finish_reason.to_string());
+        let content_val = choice
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .or_else(|| choice.get("text"));
+        match content_val {
+            Some(serde_json::Value::String(s)) => Ok(s.clone()),
+            Some(serde_json::Value::Null) => Ok(String::new()),
+            _ => Err(MindfallError::Runtime(
+                "hybrid text RAG response missing choices[0].message.content".into(),
             )),
         }
     }
@@ -9186,15 +9674,20 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         Ok(family)
     }
 
-    /// Exact-match candidate selection over the shared page store.
-    ///
-    /// `question_sha256` is audit metadata only and never blocks reuse.
-    pub fn select_hybrid_page(
+    /// Resolve the best matching hybrid page manifest candidate (O(1) v2 catalog lookup plus
+    /// durable invalidation merge and contract filter) without loading `.raw`/`.lat` blobs.
+    fn select_hybrid_page_manifest_candidate(
         &self,
         family: HybridFamily,
         packed: &PackedHybridPrefix,
         page_store: &crate::memory_page::MemoryPageStore,
-    ) -> Result<Option<HybridPageSelection>> {
+    ) -> Result<
+        Option<(
+            String,
+            crate::memory_page::MemoryPageManifest,
+            HybridScanCounts,
+        )>,
+    > {
         let contract = self
             .backend
             .hybrid_serving_contract()
@@ -9347,9 +9840,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 .cmp(&a.1.policy_generation)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        let Some((page_ref, _manifest)) = matched.into_iter().next() else {
+        let Some((page_ref, manifest)) = matched.into_iter().next() else {
             return Ok(None);
         };
+        Ok(Some((page_ref, manifest, counts)))
+    }
+
+    fn load_verified_hybrid_selection(
+        &self,
+        family: HybridFamily,
+        page_ref: String,
+        counts: HybridScanCounts,
+        page_store: &crate::memory_page::MemoryPageStore,
+    ) -> Result<HybridPageSelection> {
         let hmac_key = self.config.page_hmac_key.as_ref().map(|key| key.as_bytes());
         let (manifest, raw_bytes, latent) =
             match page_store.load_verified_for_cartridge(&page_ref, hmac_key) {
@@ -9386,13 +9889,32 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 family.as_str()
             )));
         }
-        Ok(Some(HybridPageSelection {
+        Ok(HybridPageSelection {
             page_ref,
             manifest,
             raw_bytes,
             latent_bytes,
             scan: counts,
-        }))
+        })
+    }
+
+    /// Exact-match candidate selection over the shared page store.
+    ///
+    /// `question_sha256` is audit metadata only and never blocks reuse.
+    pub fn select_hybrid_page(
+        &self,
+        family: HybridFamily,
+        packed: &PackedHybridPrefix,
+        page_store: &crate::memory_page::MemoryPageStore,
+    ) -> Result<Option<HybridPageSelection>> {
+        let Some((page_ref, _manifest, counts)) =
+            self.select_hybrid_page_manifest_candidate(family, packed, page_store)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.load_verified_hybrid_selection(
+            family, page_ref, counts, page_store,
+        )?))
     }
 
     fn authorize_hybrid_page(
@@ -9514,8 +10036,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
 
     /// Whether this runtime can execute an Approach 2 hybrid-state turn: a serving contract is
     /// loaded, the served family advertises `supports_*_hybrid_state`, and a `--kv-page-dir`
-    /// store (or explicit `--kv-page`) is attached.
+    /// store (or explicit `--kv-page`) is attached (or `--hybrid-text-rag` cold baseline is set).
     fn hybrid_turn_enabled(&mut self) -> bool {
+        if self.config.hybrid_text_rag {
+            if self.backend.hybrid_serving_contract().is_none() {
+                return false;
+            }
+            self.backend.ensure_capabilities_discovered();
+            return true;
+        }
         if self.kv_page_store.is_none() && self.kv_page_ref.is_none() {
             return false;
         }
@@ -9544,12 +10073,6 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         question: &str,
         prev_max_tokens_override: Option<usize>,
     ) -> Result<RuntimeTurnOutput> {
-        let family = self.hybrid_turn_family()?;
-        let Some(page_store) = self.kv_page_store.clone() else {
-            return Err(MindfallError::Validation(
-                "hybrid-state turns require a --kv-page-dir backed MemoryPageStore".into(),
-            ));
-        };
         let contract = self
             .backend
             .hybrid_serving_contract()
@@ -9565,8 +10088,97 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .clone()
             .unwrap_or_else(|| contract.separator.clone());
         let system_prompt = contract.system_prompt.clone();
+
+        if self.config.hybrid_text_rag {
+            let frozen_read_ts = self.next_op_ts();
+            let snap = self.store.begin_turn_snapshot();
+            let t_ret = std::time::Instant::now();
+            let packed_opt = pack_ordered_hybrid_prefix(
+                &self.store,
+                &self.config,
+                self.embedder.as_ref(),
+                question,
+                system_prompt.as_deref(),
+                &separator,
+                snap.snapshot(),
+                frozen_read_ts,
+            )?;
+            let retrieval_ms = t_ret.elapsed().as_secs_f64() * 1000.0;
+            let (messages, desired_evidence_ids) = match packed_opt {
+                Some(packed) => {
+                    let ids: Vec<i64> = packed
+                        .ordered_revisions
+                        .iter()
+                        .map(|r| r.memory_id)
+                        .collect();
+                    (packed.messages, ids)
+                }
+                None => {
+                    let mut msgs = Vec::with_capacity(2);
+                    if let Some(sys) = system_prompt.as_deref() {
+                        msgs.push(serde_json::json!({"role": "system", "content": sys}));
+                    }
+                    msgs.push(serde_json::json!({"role": "user", "content": question}));
+                    (msgs, Vec::new())
+                }
+            };
+            let eff_max_tokens = self
+                .backend
+                .effective_max_tokens_per_step()
+                .map(|b| b.min(self.config.max_tokens))
+                .unwrap_or(self.config.max_tokens);
+            let answer =
+                self.backend
+                    .run_hybrid_text_rag_messages(messages, eff_max_tokens, None)?;
+            let tokens_generated = self
+                .backend
+                .last_usage()
+                .map(|(_, completion)| completion)
+                .unwrap_or(0);
+            let kv_telemetry = self.backend.last_kv_turn_telemetry().map(|mut t| {
+                t.retrieval_ms = Some(retrieval_ms);
+                t
+            });
+            return Ok(RuntimeTurnOutput {
+                full_transcript: answer.clone(),
+                final_answer: sanitize_final_answer(&answer),
+                events: Vec::new(),
+                tokens_generated,
+                kv_tokens_ingested: 0,
+                final_kv_position: self.backend.kv_position(),
+                verification: None,
+                citation_trie_audit: None,
+                execution_route: Some(ExecutionRoute::ExplicitAuditPath),
+                recommended_route: None,
+                attribution_audit: None,
+                pipeline_overlap: None,
+                alias_map: BTreeMap::new(),
+                kv_telemetry,
+                kv_attn_sculpt: None,
+                async_page_compile: self.async_page_compiler.as_ref().map(|s| s.telemetry()),
+                backend_injection_confirmation: BackendInjectionConfirmation::Unknown,
+                injected_page_ref: None,
+                injected_page_format: None,
+                desired_evidence_ids,
+                selected_evidence_ids: Vec::new(),
+                partial_page_hit: false,
+                finish_reason: self
+                    .backend
+                    .last_finish_reason()
+                    .unwrap_or("stop")
+                    .to_string(),
+            });
+        }
+
+        let family = self.hybrid_turn_family()?;
+        let Some(page_store) = self.kv_page_store.clone() else {
+            return Err(MindfallError::Validation(
+                "hybrid-state turns require a --kv-page-dir backed MemoryPageStore".into(),
+            ));
+        };
         let frozen_read_ts = self.next_op_ts();
         let snap = self.store.begin_turn_snapshot();
+        let t_ret = std::time::Instant::now();
         let Some(packed) = pack_ordered_hybrid_prefix(
             &self.store,
             &self.config,
@@ -9580,6 +10192,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         else {
             return self.run_turn_with_kv_page_and_hints(question, None, None, None);
         };
+        let retrieval_ms = t_ret.elapsed().as_secs_f64() * 1000.0;
         let make_hybrid_miss_ctx = |packed_ref: &PackedHybridPrefix| -> HybridMissCompileContext {
             let adapter_fp = self
                 .expected_hybrid_adapter_fp()
@@ -9600,52 +10213,166 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 tmax,
             }
         };
-        let Some(selection) = self.select_hybrid_page(family, &packed, &page_store)? else {
-            let hctx = make_hybrid_miss_ctx(&packed);
-            return self.run_turn_with_kv_page_and_hints_with_hybrid_miss(
-                question,
-                None,
-                None,
-                None,
-                Some(hctx),
-            );
-        };
-        let _active_turn_guard = self.async_page_compiler.as_ref().map(|s| s.enter_turn());
-        self.authorize_hybrid_page(&selection, snap.snapshot(), frozen_read_ts)?;
+
         let expected_adapter = self.expected_hybrid_adapter_fp()?;
-        let page_adapter = match selection.manifest.adapter_fingerprint.as_deref() {
-            Some(fp) => hex_decode_32(fp).ok_or_else(|| {
-                MindfallError::Validation(format!(
-                    "hybrid page {} adapter_fingerprint is not a 64-character hex SHA-256",
-                    selection.page_ref
-                ))
-            })?,
-            None => [0u8; HYBRID_FINGERPRINT_BYTES],
-        };
-        if family == HybridFamily::Cascade && page_adapter != [0u8; HYBRID_FINGERPRINT_BYTES] {
-            return Err(MindfallError::Authorization(
-                "request-time LoRA is rejected on Cascade hybrid-state turns".into(),
-            ));
-        }
-        if page_adapter != expected_adapter {
-            return Err(MindfallError::Authorization(format!(
-                "hybrid page {} adapter_fingerprint does not match the loaded adapter",
-                selection.page_ref
-            )));
-        }
-        self.backend
-            .set_expected_hybrid_adapter_fingerprint(Some(expected_adapter));
         let tenant = format!("mf_t{}", self.config.tenant_id);
-        match self
-            .backend
-            .load_hybrid_state(family, &selection.latent_bytes, &tenant, None)?
-        {
-            HybridLoadOutcome::Stored { .. } => {}
-            HybridLoadOutcome::CacheFull => {
-                drop(_active_turn_guard);
-                self.backend.clear_hybrid_state();
-                return self.run_turn_with_kv_page_and_hints(question, None, None, None);
+        let t_res = std::time::Instant::now();
+        let _active_turn_guard;
+        let page_ref: String;
+        let selected_evidence_ids: Vec<i64>;
+        let page_resolution_ms: f64;
+
+        if self.backend.keep_hybrid_resident() {
+            let Some((cand_ref, cand_manifest, cand_counts)) =
+                self.select_hybrid_page_manifest_candidate(family, &packed, &page_store)?
+            else {
+                let hctx = make_hybrid_miss_ctx(&packed);
+                return self.run_turn_with_kv_page_and_hints_with_hybrid_miss(
+                    question,
+                    None,
+                    None,
+                    None,
+                    Some(hctx),
+                );
+            };
+            _active_turn_guard = self.async_page_compiler.as_ref().map(|s| s.enter_turn());
+            if let Some(key) = self.config.page_hmac_key.as_ref().map(|k| k.as_bytes()) {
+                cand_manifest.verify_hmac(key)?;
             }
+            self.authorize_hybrid_manifest(
+                &cand_ref,
+                &cand_manifest,
+                snap.snapshot(),
+                frozen_read_ts,
+            )?;
+            let page_adapter = match cand_manifest.adapter_fingerprint.as_deref() {
+                Some(fp) => hex_decode_32(fp).ok_or_else(|| {
+                    MindfallError::Validation(format!(
+                        "hybrid page {cand_ref} adapter_fingerprint is not a 64-character hex SHA-256"
+                    ))
+                })?,
+                None => [0u8; HYBRID_FINGERPRINT_BYTES],
+            };
+            if family == HybridFamily::Cascade && page_adapter != [0u8; HYBRID_FINGERPRINT_BYTES] {
+                return Err(MindfallError::Authorization(
+                    "request-time LoRA is rejected on Cascade hybrid-state turns".into(),
+                ));
+            }
+            if page_adapter != expected_adapter {
+                return Err(MindfallError::Authorization(format!(
+                    "hybrid page {cand_ref} adapter_fingerprint does not match the loaded adapter"
+                )));
+            }
+            self.backend
+                .set_expected_hybrid_adapter_fingerprint(Some(expected_adapter));
+            let probed = self.backend.probe_resident_hybrid_state(
+                family,
+                &cand_ref,
+                &cand_manifest.checksum,
+                &cand_manifest.content_hash,
+                &tenant,
+                None,
+            )?;
+            if matches!(probed, Some(HybridLoadOutcome::Stored { .. })) {
+                page_resolution_ms = t_res.elapsed().as_secs_f64() * 1000.0;
+                page_ref = cand_ref;
+                selected_evidence_ids = cand_manifest
+                    .ordered_revisions
+                    .iter()
+                    .map(|r| r.memory_id)
+                    .collect();
+            } else {
+                let selection = self.load_verified_hybrid_selection(
+                    family,
+                    cand_ref,
+                    cand_counts,
+                    &page_store,
+                )?;
+                self.authorize_hybrid_page(&selection, snap.snapshot(), frozen_read_ts)?;
+                page_resolution_ms = t_res.elapsed().as_secs_f64() * 1000.0;
+                match self.backend.load_hybrid_state(
+                    family,
+                    &selection.latent_bytes,
+                    &tenant,
+                    None,
+                )? {
+                    HybridLoadOutcome::Stored { .. } => {
+                        self.backend.record_resident_hybrid_page(
+                            family,
+                            &selection.page_ref,
+                            &selection.manifest.checksum,
+                            &selection.manifest.content_hash,
+                            &tenant,
+                        );
+                    }
+                    HybridLoadOutcome::CacheFull => {
+                        drop(_active_turn_guard);
+                        self.backend.clear_hybrid_state();
+                        return self.run_turn_with_kv_page_and_hints(question, None, None, None);
+                    }
+                }
+                page_ref = selection.page_ref;
+                selected_evidence_ids = selection
+                    .manifest
+                    .ordered_revisions
+                    .iter()
+                    .map(|r| r.memory_id)
+                    .collect();
+            }
+        } else {
+            let Some(selection) = self.select_hybrid_page(family, &packed, &page_store)? else {
+                let hctx = make_hybrid_miss_ctx(&packed);
+                return self.run_turn_with_kv_page_and_hints_with_hybrid_miss(
+                    question,
+                    None,
+                    None,
+                    None,
+                    Some(hctx),
+                );
+            };
+            _active_turn_guard = self.async_page_compiler.as_ref().map(|s| s.enter_turn());
+            self.authorize_hybrid_page(&selection, snap.snapshot(), frozen_read_ts)?;
+            page_resolution_ms = t_res.elapsed().as_secs_f64() * 1000.0;
+            let page_adapter = match selection.manifest.adapter_fingerprint.as_deref() {
+                Some(fp) => hex_decode_32(fp).ok_or_else(|| {
+                    MindfallError::Validation(format!(
+                        "hybrid page {} adapter_fingerprint is not a 64-character hex SHA-256",
+                        selection.page_ref
+                    ))
+                })?,
+                None => [0u8; HYBRID_FINGERPRINT_BYTES],
+            };
+            if family == HybridFamily::Cascade && page_adapter != [0u8; HYBRID_FINGERPRINT_BYTES] {
+                return Err(MindfallError::Authorization(
+                    "request-time LoRA is rejected on Cascade hybrid-state turns".into(),
+                ));
+            }
+            if page_adapter != expected_adapter {
+                return Err(MindfallError::Authorization(format!(
+                    "hybrid page {} adapter_fingerprint does not match the loaded adapter",
+                    selection.page_ref
+                )));
+            }
+            self.backend
+                .set_expected_hybrid_adapter_fingerprint(Some(expected_adapter));
+            match self
+                .backend
+                .load_hybrid_state(family, &selection.latent_bytes, &tenant, None)?
+            {
+                HybridLoadOutcome::Stored { .. } => {}
+                HybridLoadOutcome::CacheFull => {
+                    drop(_active_turn_guard);
+                    self.backend.clear_hybrid_state();
+                    return self.run_turn_with_kv_page_and_hints(question, None, None, None);
+                }
+            }
+            page_ref = selection.page_ref;
+            selected_evidence_ids = selection
+                .manifest
+                .ordered_revisions
+                .iter()
+                .map(|r| r.memory_id)
+                .collect();
         }
         self.backend.set_tenant_id(tenant.clone());
         self.backend
@@ -9720,12 +10447,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .iter()
             .map(|r| r.memory_id)
             .collect();
-        let selected_evidence_ids: Vec<i64> = selection
-            .manifest
-            .ordered_revisions
-            .iter()
-            .map(|r| r.memory_id)
-            .collect();
+        let kv_telemetry = self.backend.last_kv_turn_telemetry().map(|mut t| {
+            t.retrieval_ms = Some(retrieval_ms);
+            t.page_resolution_ms = Some(page_resolution_ms);
+            t
+        });
 
         self.advance_session_hybrid_branch_turn();
         Ok(RuntimeTurnOutput {
@@ -9742,11 +10468,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             attribution_audit: None,
             pipeline_overlap: None,
             alias_map: BTreeMap::new(),
-            kv_telemetry: self.backend.last_kv_turn_telemetry(),
+            kv_telemetry,
             kv_attn_sculpt: None,
             async_page_compile: self.async_page_compiler.as_ref().map(|s| s.telemetry()),
             backend_injection_confirmation,
-            injected_page_ref: Some(selection.page_ref),
+            injected_page_ref: Some(page_ref),
             injected_page_format: Some(
                 crate::async_page_compile::CompiledPageFormat::from_hybrid_family(family)
                     .as_str()
@@ -10237,6 +10963,11 @@ mod hybrid_state_transport_tests {
         );
         assert_eq!(
             hybrid_family_for_arch("qwen4_moe"),
+            Some(HybridFamily::Qwen4)
+        );
+        assert_eq!(hybrid_family_for_arch("qwen35"), Some(HybridFamily::Qwen4));
+        assert_eq!(
+            hybrid_family_for_arch("qwen35moe"),
             Some(HybridFamily::Qwen4)
         );
         assert_eq!(hybrid_family_for_arch("qwen4"), None);

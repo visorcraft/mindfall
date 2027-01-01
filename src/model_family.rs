@@ -35,7 +35,7 @@ impl ModelFamily {
         match normalized.as_str() {
             "gemma4" => Ok(ModelFamily::Bolt),
             "nemotron_h" | "nemotron_h_moe" => Ok(ModelFamily::Cascade3),
-            "qwen4exp" | "qwen4_moe" => Ok(ModelFamily::Qwen4),
+            "qwen4exp" | "qwen4_moe" | "qwen35" | "qwen35moe" => Ok(ModelFamily::Qwen4),
             "qwen4" => Err(MindfallError::Validation(
                 "arch 'qwen4' is not a recognized Mindfall arch string; the Qwen4 backbone arch is 'qwen4exp' (or HF 'qwen4_moe')"
                     .to_string(),
@@ -72,7 +72,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Bolt => &["gemma4"],
             ModelFamily::Cascade3 => &["nemotron_h", "nemotron_h_moe"],
-            ModelFamily::Qwen4 => &["qwen4exp", "qwen4_moe"],
+            ModelFamily::Qwen4 => &["qwen4exp", "qwen4_moe", "qwen35", "qwen35moe"],
         }
     }
 
@@ -367,6 +367,14 @@ mod tests {
             ModelFamily::from_arch("qwen4_moe").unwrap(),
             ModelFamily::Qwen4
         );
+        assert_eq!(
+            ModelFamily::from_arch("qwen35").unwrap(),
+            ModelFamily::Qwen4
+        );
+        assert_eq!(
+            ModelFamily::from_arch("qwen35moe").unwrap(),
+            ModelFamily::Qwen4
+        );
         assert!(!ModelFamily::Bolt.requires_family_contract());
         assert!(ModelFamily::Cascade3.requires_family_contract());
         assert!(ModelFamily::Qwen4.requires_family_contract());
@@ -421,6 +429,12 @@ mod tests {
             FamilyContract::from_json_str(&valid_contract_json("qwen4", "qwen4exp")).unwrap();
         assert_eq!(qwen.family().unwrap(), ModelFamily::Qwen4);
         assert_eq!(qwen.reasoning_effort(), None);
+
+        let qwen35 =
+            FamilyContract::from_json_str(&valid_contract_json("qwen4", "qwen35")).unwrap();
+        assert_eq!(qwen35.family().unwrap(), ModelFamily::Qwen4);
+        assert_eq!(qwen35.arch(), "qwen35");
+        assert!(FamilyContract::from_json_str(&valid_contract_json("cascade3", "qwen35")).is_err());
     }
 
     #[test]
