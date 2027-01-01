@@ -96,6 +96,15 @@ fn attach_family_contract(backend: TriPiBackend, cli: &CliArgs) -> TriPiBackend 
     }
 }
 
+fn configure_tripi_hybrid_backend(backend: TriPiBackend, cli: &CliArgs) -> TriPiBackend {
+    let backend =
+        attach_family_contract(backend, cli).with_keep_hybrid_resident(cli.hybrid_keep_resident);
+    match cli.max_hybrid_page_bytes {
+        Some(cap) => backend.with_max_hybrid_page_bytes(cap),
+        None => backend,
+    }
+}
+
 fn print_usage() {
     println!("mindfall_runtime {}", env!("CARGO_PKG_VERSION"));
     println!(
@@ -7776,12 +7785,7 @@ fn main() {
                 extra_cli_args: Vec::new(),
             })
             .with_lora_memory_scale(cli_for_tripi.lora_memory_scale);
-            let backend = attach_family_contract(backend, &cli_for_tripi)
-                .with_keep_hybrid_resident(cli_for_tripi.hybrid_keep_resident);
-            let backend = match cli_for_tripi.max_hybrid_page_bytes {
-                Some(cap) => backend.with_max_hybrid_page_bytes(cap),
-                None => backend,
-            };
+            let backend = configure_tripi_hybrid_backend(backend, &cli_for_tripi);
             MindfallRuntime::new(
                 Arc::clone(&shared_for_tripi.store),
                 backend,
@@ -7959,28 +7963,31 @@ fn main() {
                 None
             };
             let backend = match kind {
-                LocalServerKind::TriPi => TriPiBackend::new(TriPiConfig {
-                    mode: TriPiMode::Server {
-                        host: "127.0.0.1".into(),
-                        port,
-                        model_name,
-                    },
-                    server_endpoint: cli.tripi_endpoint,
-                    system_prompt,
-                    pin_prefix: true,
-                    conversation_id: None,
-                    drafter_path: cli.draft_model.clone(),
-                    drafter_k: cli.drafter_k.or(Some(3)),
-                    mmproj_path: cli.mmproj.clone(),
-                    image_path: cli.image.clone(),
-                    npu_cache_path: cli.npu_cache.clone(),
-                    profile: cli.profile.clone(),
-                    max_tokens_per_step: cli.max_tokens_per_step,
-                    repeat_penalty: cli.repeat_penalty,
-                    effective_context_window: cli.context_window,
-                    extra_cli_args: Vec::new(),
-                })
-                .with_lora_memory_scale(cli.lora_memory_scale),
+                LocalServerKind::TriPi => configure_tripi_hybrid_backend(
+                    TriPiBackend::new(TriPiConfig {
+                        mode: TriPiMode::Server {
+                            host: "127.0.0.1".into(),
+                            port,
+                            model_name,
+                        },
+                        server_endpoint: cli.tripi_endpoint,
+                        system_prompt,
+                        pin_prefix: true,
+                        conversation_id: None,
+                        drafter_path: cli.draft_model.clone(),
+                        drafter_k: cli.drafter_k.or(Some(3)),
+                        mmproj_path: cli.mmproj.clone(),
+                        image_path: cli.image.clone(),
+                        npu_cache_path: cli.npu_cache.clone(),
+                        profile: cli.profile.clone(),
+                        max_tokens_per_step: cli.max_tokens_per_step,
+                        repeat_penalty: cli.repeat_penalty,
+                        effective_context_window: cli.context_window,
+                        extra_cli_args: Vec::new(),
+                    })
+                    .with_lora_memory_scale(cli.lora_memory_scale),
+                    &cli,
+                ),
                 LocalServerKind::Llama => TriPiBackend::llama_server(LlamaServerConfig {
                     host: "127.0.0.1".into(),
                     port,

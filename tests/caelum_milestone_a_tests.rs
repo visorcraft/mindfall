@@ -5020,7 +5020,10 @@ fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
             None,
         )
         .unwrap();
-    assert!(matches!(cap, HybridCaptureOutcome::Published { .. }));
+    let captured_page_ref = match cap {
+        HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+        other => panic!("expected Published, got {other:?}"),
+    };
 
     // Turn 1: cold upload with X-TriPi-Hybrid-Lease: true, zero DELETE on exit
     let t1 = rt
@@ -5057,6 +5060,60 @@ fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
     assert_eq!(full_uploads.load(Ordering::Acquire), 2);
     assert_eq!(lease_probes.load(Ordering::Acquire), 2);
     assert_eq!(delete_calls.load(Ordering::Acquire), 0);
+
+    // Negative security check (P1-01): tampering envelope-bound manifest field on disk while
+    // keeping checksum/content_hash untouched (page_hmac_key == None) MUST miss the lease key,
+    // emit ZERO lease probe, and fail closed in verify_manifest_and_hybrid_blob!
+    let man_path = page_dir.join(format!("{captured_page_ref}.manifest.json"));
+    let orig_man_bytes = std::fs::read(&man_path).unwrap();
+    let mut tampered_man: serde_json::Value = serde_json::from_slice(&orig_man_bytes).unwrap();
+    tampered_man["prefix_token_sha256"] = serde_json::json!("ff".repeat(32));
+    std::fs::write(&man_path, serde_json::to_vec_pretty(&tampered_man).unwrap()).unwrap();
+    let err_tamper = rt
+        .run_turn_with_hybrid_routing("What port is the cobalt beacon on?")
+        .expect_err("tampered manifest prefix_token_sha256 must fail closed");
+    assert!(
+        err_tamper.to_string().contains("prefix_token_sha256")
+            || err_tamper.to_string().contains("mismatch")
+            || err_tamper.to_string().contains("hybrid"),
+        "unexpected tamper error: {err_tamper}"
+    );
+    assert_eq!(
+        lease_probes.load(Ordering::Acquire),
+        2,
+        "tampered manifest must NOT emit a warm lease probe"
+    );
+    assert_eq!(
+        full_uploads.load(Ordering::Acquire),
+        2,
+        "tampered manifest must NOT upload to server"
+    );
+    // Restore original manifest, then verify unauthorized manifest (retired memory / pending
+    // invalidation or elevated policy floor) emits ZERO lease probe and fails closed!
+    std::fs::write(&man_path, &orig_man_bytes).unwrap();
+    let mut unauth_cfg = cfg.clone();
+    unauth_cfg.min_policy_generation = 99;
+    let mut rt_unauth = MindfallRuntime::new(
+        Arc::clone(&store),
+        mk_backend(true),
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        unauth_cfg,
+    )
+    .with_kv_page_store(Some(Arc::clone(&page_store)))
+    .with_kv_page_ref(Some(captured_page_ref.clone()));
+    rt_unauth.backend_mut().ensure_capabilities_discovered();
+    let err_unauth = rt_unauth
+        .run_turn_with_hybrid_state("What port is the cobalt beacon on?")
+        .expect_err("policy_generation below floor must fail closed before probing");
+    assert!(
+        err_unauth.to_string().contains("policy_generation"),
+        "expected policy_generation error, got: {err_unauth}"
+    );
+    assert_eq!(
+        lease_probes.load(Ordering::Acquire),
+        2,
+        "unauthorized manifest must NOT emit a warm lease probe"
+    );
 
     // Arm 1: cold hybrid_text_rag sends exact packed evidence without page handle
     cfg.hybrid_text_rag = true;

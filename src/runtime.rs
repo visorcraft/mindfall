@@ -274,12 +274,14 @@ pub trait LlamaBackend: Send {
     }
     /// Probe whether a previously leased hybrid page is still resident in the server cache
     /// using a zero-body `X-TriPi-Hybrid-Lease: true` request. Returns `Ok(None)` on cache miss.
+    /// `manifest_digest` binds the complete canonical serialized manifest (including envelope
+    /// fields such as `prefix_token_sha256`, `shape`, `quantization`, `position_contract`, and
+    /// `representation_kind`).
     fn probe_resident_hybrid_state(
         &mut self,
         _family: HybridFamily,
         _page_ref: &str,
-        _manifest_checksum: &str,
-        _manifest_content_hash: &str,
+        _manifest_digest: &[u8; 32],
         _tenant_id: &str,
         _model: Option<&str>,
     ) -> Result<Option<HybridLoadOutcome>> {
@@ -290,8 +292,7 @@ pub trait LlamaBackend: Send {
         &mut self,
         _family: HybridFamily,
         _page_ref: &str,
-        _manifest_checksum: &str,
-        _manifest_content_hash: &str,
+        _manifest_digest: &[u8; 32],
         _tenant_id: &str,
     ) {
     }
@@ -867,10 +868,11 @@ pub struct TriPiBackend {
     expected_hybrid_adapter_fp: Option<[u8; HYBRID_FINGERPRINT_BYTES]>,
     /// Opt-in resident hybrid lease mode (`--hybrid-keep-resident`, default `false`).
     keep_hybrid_resident: bool,
-    /// Bounded in-process lease table mapping verified manifest + fingerprint tuple to
-    /// `(handle, wire_sha256, n_pos, wire_bytes)` for zero-body warm lease probes.
+    /// Bounded in-process lease table mapping canonical full-manifest digest + fingerprint tuple
+    /// to `(handle, wire_sha256, n_pos, wire_bytes, seq)` for zero-body warm lease probes.
     resident_hybrid_leases:
         std::collections::HashMap<ResidentHybridLeaseKey, ResidentHybridLeaseVal>,
+    resident_hybrid_lease_seq: u64,
     pending_hybrid_stage_hash_ms: f64,
     pending_hybrid_register_ms: f64,
     pending_hybrid_used_resident: bool,
@@ -881,8 +883,7 @@ type ResidentHybridLeaseKey = (
     String,
     HybridFamily,
     String,
-    String,
-    String,
+    [u8; 32],
     [u8; HYBRID_FINGERPRINT_BYTES],
     [u8; HYBRID_FINGERPRINT_BYTES],
     [u8; HYBRID_FINGERPRINT_BYTES],
@@ -894,6 +895,7 @@ struct ResidentHybridLeaseVal {
     wire_sha256: String,
     n_pos: u32,
     wire_bytes: usize,
+    seq: u64,
 }
 
 const MAX_RESIDENT_HYBRID_LEASES: usize = 64;
@@ -1004,6 +1006,7 @@ impl TriPiBackend {
             expected_hybrid_adapter_fp: None,
             keep_hybrid_resident: false,
             resident_hybrid_leases: std::collections::HashMap::new(),
+            resident_hybrid_lease_seq: 0,
             pending_hybrid_stage_hash_ms: 0.0,
             pending_hybrid_register_ms: 0.0,
             pending_hybrid_used_resident: false,
@@ -3287,36 +3290,21 @@ impl LlamaBackend for TriPiBackend {
         &mut self,
         family: HybridFamily,
         page_ref: &str,
-        manifest_checksum: &str,
-        manifest_content_hash: &str,
+        manifest_digest: &[u8; 32],
         tenant_id: &str,
         model: Option<&str>,
     ) -> Result<Option<HybridLoadOutcome>> {
-        self.probe_resident_hybrid_state_impl(
-            family,
-            page_ref,
-            manifest_checksum,
-            manifest_content_hash,
-            tenant_id,
-            model,
-        )
+        self.probe_resident_hybrid_state_impl(family, page_ref, manifest_digest, tenant_id, model)
     }
 
     fn record_resident_hybrid_page(
         &mut self,
         family: HybridFamily,
         page_ref: &str,
-        manifest_checksum: &str,
-        manifest_content_hash: &str,
+        manifest_digest: &[u8; 32],
         tenant_id: &str,
     ) {
-        self.record_resident_hybrid_page_impl(
-            family,
-            page_ref,
-            manifest_checksum,
-            manifest_content_hash,
-            tenant_id,
-        );
+        self.record_resident_hybrid_page_impl(family, page_ref, manifest_digest, tenant_id);
     }
 
     fn run_hybrid_text_rag_messages(
@@ -8910,8 +8898,7 @@ impl TriPiBackend {
         &self,
         family: HybridFamily,
         page_ref: &str,
-        manifest_checksum: &str,
-        manifest_content_hash: &str,
+        manifest_digest: &[u8; 32],
         tenant_id: &str,
     ) -> Result<ResidentHybridLeaseKey> {
         let (model_fp, tokenizer_fp, _) = self.hybrid_contract_fingerprints()?;
@@ -8920,8 +8907,7 @@ impl TriPiBackend {
             tenant_id.to_string(),
             family,
             page_ref.to_string(),
-            manifest_checksum.to_string(),
-            manifest_content_hash.to_string(),
+            *manifest_digest,
             model_fp,
             tokenizer_fp,
             adapter_fp,
@@ -8932,8 +8918,7 @@ impl TriPiBackend {
         &mut self,
         family: HybridFamily,
         page_ref: &str,
-        manifest_checksum: &str,
-        manifest_content_hash: &str,
+        manifest_digest: &[u8; 32],
         tenant_id: &str,
         model: Option<&str>,
     ) -> Result<Option<HybridLoadOutcome>> {
@@ -8950,13 +8935,7 @@ impl TriPiBackend {
             )));
         }
         validate_hybrid_tenant(tenant_id)?;
-        let key = self.resident_hybrid_lease_key(
-            family,
-            page_ref,
-            manifest_checksum,
-            manifest_content_hash,
-            tenant_id,
-        )?;
+        let key = self.resident_hybrid_lease_key(family, page_ref, manifest_digest, tenant_id)?;
         let Some(cached) = self.resident_hybrid_leases.get(&key).cloned() else {
             return Ok(None);
         };
@@ -9019,8 +8998,7 @@ impl TriPiBackend {
         &mut self,
         family: HybridFamily,
         page_ref: &str,
-        manifest_checksum: &str,
-        manifest_content_hash: &str,
+        manifest_digest: &[u8; 32],
         tenant_id: &str,
     ) {
         if !self.keep_hybrid_resident {
@@ -9033,20 +9011,46 @@ impl TriPiBackend {
         ) else {
             return;
         };
-        let Ok(key) = self.resident_hybrid_lease_key(
-            family,
-            page_ref,
-            manifest_checksum,
-            manifest_content_hash,
-            tenant_id,
-        ) else {
+        let Ok(key) = self.resident_hybrid_lease_key(family, page_ref, manifest_digest, tenant_id)
+        else {
             return;
         };
         if self.resident_hybrid_leases.len() >= MAX_RESIDENT_HYBRID_LEASES
             && !self.resident_hybrid_leases.contains_key(&key)
         {
-            self.resident_hybrid_leases.clear();
+            if let Some(oldest_key) = self
+                .resident_hybrid_leases
+                .iter()
+                .min_by_key(|(_, v)| v.seq)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(evicted) = self.resident_hybrid_leases.remove(&oldest_key) {
+                    if let Ok((host, port)) = self.hybrid_server() {
+                        let path = format!(
+                            "/v1/hybridstate/{}/pages/{}",
+                            oldest_key.1.route_segment(),
+                            evicted.handle
+                        );
+                        let cap = self.max_hybrid_page_bytes.clamp(1, MAX_HYBRID_PAGE_BYTES);
+                        let _ = hybrid_http_request(&HybridHttpRequest {
+                            method: "DELETE",
+                            host: host.as_str(),
+                            port,
+                            path: path.as_str(),
+                            content_type: None,
+                            extra_headers: &[
+                                ("X-Tenant-Id", oldest_key.0.as_str()),
+                                ("X-TriPi-Hybrid-Revoke", "true"),
+                            ],
+                            body: &[],
+                            cap,
+                        });
+                    }
+                }
+            }
         }
+        self.resident_hybrid_lease_seq = self.resident_hybrid_lease_seq.wrapping_add(1);
+        let seq = self.resident_hybrid_lease_seq;
         self.resident_hybrid_leases.insert(
             key,
             ResidentHybridLeaseVal {
@@ -9054,6 +9058,7 @@ impl TriPiBackend {
                 wire_sha256,
                 n_pos,
                 wire_bytes: self.pending_hybrid_wire_bytes,
+                seq,
             },
         );
     }
@@ -9349,6 +9354,12 @@ impl TriPiBackend {
             retrieval_ms: None,
             page_resolution_ms: None,
         });
+        self.accum_prompt_tokens = 0;
+        self.accum_completion_tokens = 0;
+        self.latest_prompt_tokens = None;
+        self.latest_completion_tokens = None;
+        self.usage_steps = 0;
+        self.usage_complete = false;
         let step_usage = parsed.get("usage").and_then(|usage| {
             let pt = usize::try_from(usage.get("prompt_tokens")?.as_u64()?).ok()?;
             let ct = usize::try_from(usage.get("completion_tokens")?.as_u64()?).ok()?;
@@ -10265,11 +10276,17 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             }
             self.backend
                 .set_expected_hybrid_adapter_fingerprint(Some(expected_adapter));
+            let cand_manifest_digest: [u8; 32] = {
+                let raw_man = serde_json::to_vec(&cand_manifest)?;
+                let h = sha256_bytes(&raw_man);
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&h);
+                arr
+            };
             let probed = self.backend.probe_resident_hybrid_state(
                 family,
                 &cand_ref,
-                &cand_manifest.checksum,
-                &cand_manifest.content_hash,
+                &cand_manifest_digest,
                 &tenant,
                 None,
             )?;
@@ -10289,6 +10306,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     &page_store,
                 )?;
                 self.authorize_hybrid_page(&selection, snap.snapshot(), frozen_read_ts)?;
+                let verified_manifest_digest: [u8; 32] = {
+                    let raw_man = serde_json::to_vec(&selection.manifest)?;
+                    let h = sha256_bytes(&raw_man);
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&h);
+                    arr
+                };
                 page_resolution_ms = t_res.elapsed().as_secs_f64() * 1000.0;
                 match self.backend.load_hybrid_state(
                     family,
@@ -10300,8 +10324,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         self.backend.record_resident_hybrid_page(
                             family,
                             &selection.page_ref,
-                            &selection.manifest.checksum,
-                            &selection.manifest.content_hash,
+                            &verified_manifest_digest,
                             &tenant,
                         );
                     }
