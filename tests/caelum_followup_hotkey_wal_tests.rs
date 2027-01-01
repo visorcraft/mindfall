@@ -2499,4 +2499,255 @@ fn prefix_wal_persists_lookup_hit_count_and_last_hit_seq_across_cold_reload() {
         reloaded_3.get_entry(&k3).unwrap().last_hit_seq,
         expected_hit_seq_3
     );
+
+    // Case 4: Multi-writer checkpoint merge preserves Writer A's persisted hit_count/last_hit_seq
+    // when Writer B (holding stale 0/0 metadata for the same entry) inserts an unrelated key and
+    // triggers an authoritative checkpoint merge (while replacing an entry's page_ref resets it).
+    let mw_store = MemoryPageStore::open(dir.path().join("hit_mw")).unwrap();
+    let mut seed = PrefixKvCacheIndex::new();
+    let k_shared = seed
+        .insert(&make_prefix_key_input(10), "p_shared_v1", 64, 4, None)
+        .unwrap();
+    let k_replaced = seed
+        .insert(&make_prefix_key_input(11), "p_rep_v1", 64, 4, None)
+        .unwrap();
+    seed.save_to_store(&mw_store).unwrap();
+
+    let mut writer_a = PrefixKvCacheIndex::load_from_store(&mw_store).unwrap();
+    let mut writer_b = PrefixKvCacheIndex::load_from_store(&mw_store).unwrap();
+
+    // Writer A hits both entries and saves via WAL.
+    assert_eq!(
+        writer_a.lookup_by_key(&k_shared, None).as_deref(),
+        Some("p_shared_v1")
+    );
+    assert_eq!(
+        writer_a.lookup_by_key(&k_shared, None).as_deref(),
+        Some("p_shared_v1")
+    );
+    assert_eq!(
+        writer_a.lookup_by_key(&k_replaced, None).as_deref(),
+        Some("p_rep_v1")
+    );
+    let a_shared_hits = writer_a.get_entry(&k_shared).unwrap().hit_count;
+    let a_shared_seq = writer_a.get_entry(&k_shared).unwrap().last_hit_seq;
+    assert_eq!(a_shared_hits, 2);
+    writer_a.save_to_store(&mw_store).unwrap();
+
+    // Writer B (stale 0 hits on k_shared) inserts unrelated k_b AND replaces k_replaced with a
+    // distinct page_ref, then saves (triggering authoritative checkpoint merge).
+    assert_eq!(writer_b.get_entry(&k_shared).unwrap().hit_count, 0);
+    let k_b = writer_b
+        .insert(&make_prefix_key_input(12), "p_from_b", 64, 4, None)
+        .unwrap();
+    writer_b
+        .insert(&make_prefix_key_input(11), "p_rep_v2", 64, 4, None)
+        .unwrap();
+    writer_b.save_to_store(&mw_store).unwrap();
+
+    let merged_disk = PrefixKvCacheIndex::load_from_store(&mw_store).unwrap();
+    assert!(merged_disk.stats().hits >= 3);
+    assert_eq!(
+        merged_disk.get_entry(&k_shared).unwrap().hit_count,
+        a_shared_hits,
+        "multi-writer checkpoint merge must preserve Writer A's higher hit_count for identical entry"
+    );
+    assert_eq!(
+        merged_disk.get_entry(&k_shared).unwrap().last_hit_seq,
+        a_shared_seq,
+        "multi-writer checkpoint merge must preserve Writer A's higher last_hit_seq for identical entry"
+    );
+    assert_eq!(
+        merged_disk.get_entry(&k_b).map(|e| e.page_ref.as_str()),
+        Some("p_from_b")
+    );
+    // Replaced entry with different page_ref must NOT inherit old page's hit_count.
+    assert_eq!(
+        merged_disk
+            .get_entry(&k_replaced)
+            .map(|e| (e.page_ref.as_str(), e.hit_count)),
+        Some(("p_rep_v2", 0))
+    );
+}
+
+#[test]
+fn v2_catalog_round_trips_edge_case_empty_manifests_without_infinite_cold_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages_dir = dir.path().join("edge_pages");
+    let store = MemoryPageStore::open(&pages_dir).unwrap();
+    let blob = make_mkkv_v2_blob(2);
+    let raw = b"edge_manifest_payload".to_vec();
+    let ch = sha256_bytes_hex(&raw);
+    let cs = compute_combined_checksum(&raw, Some(&blob));
+
+    // Edge case 1: MKKV v2 manifest with memory_id <= 0 and empty constituent_memory_ids/chunk_spans.
+    let mkkv_empty = MemoryPageManifest {
+        memory_id: 0,
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: 0,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1_000,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: ch.clone(),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: TOK_FP.into(),
+        token_ids: Vec::new(),
+        byte_token_map: Vec::new(),
+        embedder_fingerprint: String::new(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: MODEL_FP.into(),
+        adapter_fingerprint: None,
+        layer_set: MongrelKvScope::Fa5To23GlobalOnly.layer_ids().to_vec(),
+        shape: vec![4, 2, 2],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "zero_based_v1".into(),
+        payload_reference: "edge_mkkv_empty".into(),
+        checksum: cs.clone(),
+        manifest_hmac_hex: None,
+        manifest_schema: None,
+        ordered_revisions: Vec::new(),
+        prefix_token_sha256: None,
+        n_pos: None,
+        tmax: None,
+        enable_thinking: None,
+        separator: None,
+        family: None,
+        question_sha256: None,
+        system_prompt_sha256: None,
+        chunk_spans: Vec::new(),
+        rank0_chunk_id: None,
+        chunk_layout_unknown: false,
+        constituent_memory_ids: Vec::new(),
+        captured_token_origin: None,
+    };
+    store
+        .stage_and_publish(
+            &mkkv_empty,
+            &PagePayload {
+                raw_bytes: raw.clone(),
+                latent_blob: Some(blob.clone()),
+            },
+        )
+        .unwrap();
+
+    // Edge case 2: Schema-2 composite hybrid manifest with empty ordered_revisions.
+    let mhsp = make_valid_mhsp_v2_bytes(4, 4096);
+    let env = HybridEnvelope::decode(&mhsp).unwrap();
+    let psha: String = env
+        .prefix_token_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let hyb_cs = compute_combined_checksum(&raw, Some(&mhsp));
+    let hyb_empty = MemoryPageManifest {
+        memory_id: 77,
+        revision_id: 77,
+        parent_id: None,
+        lineage_id: 77,
+        principal_scope: (1, 1),
+        policy_generation: 3,
+        transaction_generation: 1,
+        valid_from_ts: 1_000,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: ch.clone(),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: HYBRID_TOK_FP_HEX.into(),
+        token_ids: Vec::new(),
+        byte_token_map: Vec::new(),
+        embedder_fingerprint: String::new(),
+        representation_kind: "qwen4_hybrid_state".into(),
+        model_fingerprint: HYBRID_MODEL_FP_HEX.into(),
+        adapter_fingerprint: None,
+        layer_set: vec![0, 1],
+        shape: vec![2, 4],
+        dtype: "hybrid_q8".into(),
+        quantization: "q8_0".into(),
+        position_contract: "zero_based_v1".into(),
+        payload_reference: "edge_hyb_empty".into(),
+        checksum: hyb_cs,
+        manifest_hmac_hex: None,
+        manifest_schema: Some(2),
+        ordered_revisions: Vec::new(),
+        prefix_token_sha256: Some(psha),
+        n_pos: Some(4),
+        tmax: Some(4096),
+        enable_thinking: Some(false),
+        separator: Some("\u{241f}MINDFALL-SPLIT\u{241f}".into()),
+        family: Some("qwen4".into()),
+        question_sha256: None,
+        system_prompt_sha256: Some(sha256_bytes_hex(b"sys")),
+        chunk_spans: Vec::new(),
+        rank0_chunk_id: None,
+        chunk_layout_unknown: false,
+        constituent_memory_ids: Vec::new(),
+        captured_token_origin: None,
+    };
+    store
+        .stage_and_publish(
+            &hyb_empty,
+            &PagePayload {
+                raw_bytes: raw.clone(),
+                latent_blob: Some(mhsp),
+            },
+        )
+        .unwrap();
+
+    // Plus one normal valid MKKV page so we verify normal lookups still hit O(1) alongside edges.
+    write_mkkv_page(
+        store.root(),
+        "normal_mkkv_ok",
+        1,
+        1,
+        5,
+        &[5],
+        10,
+        5,
+        1_000,
+        &raw,
+        &ch,
+        &cs,
+        &blob,
+    );
+    assert_eq!(store.rebuild_page_catalog().unwrap(), 3);
+
+    // Cold handle #1 and cold handle #2 MUST BOTH load the v2 catalog with 0 rebuilds & 0 dir scans!
+    for round in 0..2 {
+        let cold = MemoryPageStore::open(&pages_dir).unwrap();
+        let mut cur = cold
+            .open_mkkv_candidate_cursor(1, vec![5], Some(1_000), HashSet::new())
+            .unwrap();
+        let got = cold.next_ranked_mkkv_candidates(&mut cur, 4).unwrap();
+        assert_eq!(got, vec!["normal_mkkv_ok".to_string()]);
+        let rev = OrderedRevision {
+            memory_id: 77,
+            revision_id: 77,
+            lineage_id: 77,
+            content_hash: ch.clone(),
+            valid_from_ts: 1_000,
+            valid_to_ts: VALID_OPEN_END,
+            repo_id: 1,
+        };
+        let hyb_scan = cold
+            .scan_hybrid_exact_bundle_candidates(
+                HybridFamily::Qwen4,
+                1,
+                std::slice::from_ref(&rev),
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert!(
+            hyb_scan.candidates.is_empty(),
+            "schema-invalid empty composite hybrid page must not appear in exact-bundle index"
+        );
+        let m = cold.metrics_snapshot();
+        assert_eq!(
+            m.catalog_rebuilds, 0,
+            "cold handle round {round} must not self-reject & rebuild catalog"
+        );
+        assert_eq!(m.dir_scans, 0);
+    }
 }

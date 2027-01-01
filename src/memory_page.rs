@@ -4893,6 +4893,10 @@ struct PageCatalogEntry {
 
 impl PageCatalogEntry {
     fn from_manifest(manifest: &MemoryPageManifest) -> Self {
+        let hybrid_family = manifest.hybrid_family().map(|f| f.as_str().to_string());
+        let is_mkkv =
+            manifest.representation_kind == "mongrel_kv" && manifest.quantization == "mixed_v2";
+        let is_composite_hybrid = manifest.is_composite() && hybrid_family.is_some();
         let mut constituents = Vec::new();
         let mut seen = HashSet::new();
         let mut constituents_valid = true;
@@ -4902,19 +4906,24 @@ impl PageCatalogEntry {
                     constituents.push(rev.memory_id);
                 }
             }
+        } else if is_composite_hybrid {
+            // Schema-2 composite hybrid manifest with empty `ordered_revisions` is schema-invalid:
+            // mark `constituents_valid = false` so `validate_v2()` accepts it without infinite
+            // cold-load rebuilds while exact-bundle lookups cleanly ignore it.
+            constituents_valid = false;
         } else if let Ok(ids) = manifest.resolve_constituent_memory_ids(&[], &[]) {
             for id in ids {
                 if seen.insert(id) {
                     constituents.push(id);
                 }
             }
+            if is_mkkv && constituents.is_empty() {
+                constituents_valid = false;
+            }
         } else {
             constituents_valid = false;
             constituents.push(manifest.memory_id);
         }
-        let hybrid_family = manifest.hybrid_family().map(|f| f.as_str().to_string());
-        let is_mkkv =
-            manifest.representation_kind == "mongrel_kv" && manifest.quantization == "mixed_v2";
         let (exact_bundle_hash, hybrid_revisions_digest) = if is_mkkv && constituents_valid {
             (
                 Some(hash_mkkv_exact_bundle(
@@ -4923,24 +4932,17 @@ impl PageCatalogEntry {
                 )),
                 None,
             )
-        } else if manifest.is_composite() {
-            if let Some(fam) = hybrid_family.as_deref() {
-                if !manifest.ordered_revisions.is_empty() {
-                    let rev_digest = hash_hybrid_ordered_revisions(&manifest.ordered_revisions);
-                    (
-                        Some(hash_hybrid_exact_bundle_from_digest(
-                            fam,
-                            manifest.principal_scope.0,
-                            rev_digest,
-                        )),
-                        Some(rev_digest),
-                    )
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            }
+        } else if is_composite_hybrid && constituents_valid {
+            let fam = hybrid_family.as_deref().unwrap();
+            let rev_digest = hash_hybrid_ordered_revisions(&manifest.ordered_revisions);
+            (
+                Some(hash_hybrid_exact_bundle_from_digest(
+                    fam,
+                    manifest.principal_scope.0,
+                    rev_digest,
+                )),
+                Some(rev_digest),
+            )
         } else {
             (None, None)
         };
@@ -4974,7 +4976,8 @@ impl PageCatalogEntry {
 
     /// Strictly validate version-2 catalog entry completeness and exact-bundle hash consistency.
     /// Any incomplete or inconsistent entry fails closed so `ensure_catalog_fresh` rebuilds from
-    /// authoritative manifests on disk.
+    /// authoritative manifests on disk. Every manifest parseable by `try_read_manifest` satisfies
+    /// `PageCatalogEntry::from_manifest(&m).validate_v2() == true`.
     fn validate_v2(&self) -> bool {
         if validate_safe_ref(&self.page_ref).is_err() {
             return false;
@@ -5010,15 +5013,19 @@ impl PageCatalogEntry {
             }
         } else if self.is_composite {
             if let Some(fam) = self.hybrid_family.as_deref() {
-                !self.constituent_memory_ids.is_empty()
-                    && self.hybrid_revisions_digest.is_some_and(|rev_digest| {
-                        self.exact_bundle_hash
-                            == Some(hash_hybrid_exact_bundle_from_digest(
-                                fam,
-                                self.tenant_id,
-                                rev_digest,
-                            ))
-                    })
+                if self.constituents_valid {
+                    !self.constituent_memory_ids.is_empty()
+                        && self.hybrid_revisions_digest.is_some_and(|rev_digest| {
+                            self.exact_bundle_hash
+                                == Some(hash_hybrid_exact_bundle_from_digest(
+                                    fam,
+                                    self.tenant_id,
+                                    rev_digest,
+                                ))
+                        })
+                } else {
+                    self.exact_bundle_hash.is_none() && self.hybrid_revisions_digest.is_none()
+                }
             } else {
                 self.exact_bundle_hash.is_none() && self.hybrid_revisions_digest.is_none()
             }
@@ -5338,7 +5345,7 @@ impl ScopedPageCatalogState {
                 .entry(fam.clone())
                 .or_default()
                 .insert(pref.clone());
-            if entry.is_composite {
+            if entry.is_composite && entry.constituents_valid {
                 if let Some(h) = entry.exact_bundle_hash {
                     self.hybrid_exact_by_scope_hash
                         .entry((fam.clone(), entry.tenant_id, h))
@@ -5396,7 +5403,7 @@ impl ScopedPageCatalogState {
                     self.hybrid_by_family.remove(fam);
                 }
             }
-            if old.is_composite {
+            if old.is_composite && old.constituents_valid {
                 if let Some(h) = old.exact_bundle_hash {
                     let hkey = HybridStaticRankKey::from_entry(&old);
                     if let Some(bucket) =
@@ -10015,7 +10022,31 @@ impl PrefixKvCacheIndex {
                 ) {
                     continue;
                 }
-                merged.insert(k.clone(), entry.clone());
+                let mut cloned = entry.clone();
+                if let Some(disk_entry) = on_disk.entries.get(k) {
+                    let cur = cloned.entry.as_ref();
+                    let d = disk_entry.entry.as_ref();
+                    let same_identity = cur.prefix_key == d.prefix_key
+                        && cur.page_ref == d.page_ref
+                        && cur.tenant_id == d.tenant_id
+                        && cur.repo_id == d.repo_id
+                        && cur.policy_generation == d.policy_generation
+                        && cur.revisions == d.revisions
+                        && cur.blob_bytes == d.blob_bytes
+                        && cur.n_tokens == d.n_tokens
+                        && cur.observation_class == d.observation_class;
+                    if same_identity {
+                        let max_seq = cur.last_hit_seq.max(d.last_hit_seq);
+                        let max_hits = cur.hit_count.max(d.hit_count);
+                        if max_seq != cur.last_hit_seq || max_hits != cur.hit_count {
+                            let inner = Arc::make_mut(&mut cloned.entry);
+                            inner.last_hit_seq = max_seq;
+                            inner.hit_count = max_hits;
+                            merged_any_from_disk = true;
+                        }
+                    }
+                }
+                merged.insert(k.clone(), cloned);
             }
             // Preserve unrevoked entries already present on disk (e.g. written by a concurrent
             // process and merged in an earlier or current save) UNLESS unpersisted local
