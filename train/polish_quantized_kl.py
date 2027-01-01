@@ -367,6 +367,54 @@ def unpack_weight_int4_g32_numpy(
     return np.ascontiguousarray(w0, dtype=np.float32)
 
 
+def pack_weight_int4_g32_3d_numpy(
+    weight: np.ndarray, group_size: int = 32
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pack `[E, O, I]` 3D MoE expert weights to canonical symmetric `int4_g32` (`uint8 [E, O, I//2]`, `fp16 [E, O, I//gs]`)."""
+    if group_size < 2 or group_size % 2 != 0:
+        raise ValueError(f"group_size must be a positive even integer, got {group_size}")
+    w = np.ascontiguousarray(weight, dtype=np.float32)
+    if w.ndim != 3:
+        raise ValueError(f"Expected 3D expert weight [E, O, I], got shape {w.shape}")
+    n_exp, out_f, in_f = w.shape
+    if n_exp <= 0 or out_f <= 0 or in_f <= 0:
+        raise ValueError(f"3D expert weight must have positive dimensions, got shape {w.shape}")
+    if in_f % group_size != 0:
+        raise ValueError(f"in_features={in_f} not divisible by group_size={group_size}")
+    if not np.all(np.isfinite(w)):
+        raise ValueError("Cannot quantize 3D expert weight tensor containing non-finite values")
+
+    qp_2d, s_2d = pack_weight_int4_g32_numpy(w.reshape(n_exp * out_f, in_f), group_size=group_size)
+    return (
+        np.ascontiguousarray(qp_2d.reshape(n_exp, out_f, in_f // 2), dtype=np.uint8),
+        np.ascontiguousarray(s_2d.reshape(n_exp, out_f, in_f // group_size), dtype="<f2"),
+    )
+
+
+def unpack_weight_int4_g32_3d_numpy(
+    q_packed: np.ndarray, base_scale_f16: np.ndarray, group_size: int = 32
+) -> np.ndarray:
+    """Zero-borrow XOR-0x88 unpack of 3D `int4_g32` expert weights -> float32 `[E, O, I]`."""
+    qp = np.ascontiguousarray(q_packed, dtype=np.uint8)
+    if qp.ndim != 3:
+        raise ValueError(f"Expected 3D packed expert matrix [E, O, I//2], got shape {qp.shape}")
+    n_exp, out_f, half_in = qp.shape
+    in_f = half_in * 2
+    if in_f % group_size != 0:
+        raise ValueError(f"in_features={in_f} not divisible by group_size={group_size}")
+    expected_scale_shape = (n_exp, out_f, in_f // group_size)
+    if tuple(base_scale_f16.shape) != expected_scale_shape:
+        raise ValueError(
+            f"base_scale_f16 shape mismatch: got {base_scale_f16.shape}, expected {expected_scale_shape}"
+        )
+    w_2d = unpack_weight_int4_g32_numpy(
+        qp.reshape(n_exp * out_f, half_in),
+        np.ascontiguousarray(base_scale_f16, dtype="<f2").reshape(n_exp * out_f, in_f // group_size),
+        group_size=group_size,
+    )
+    return np.ascontiguousarray(w_2d.reshape(n_exp, out_f, in_f), dtype=np.float32)
+
+
 def compute_int4_bitstream_sha256(packed_tensors: Dict[str, np.ndarray]) -> str:
     """Compute collision-free canonical SHA-256 over all frozen `uint8` packed weight tensors.
 
@@ -632,7 +680,7 @@ def load_overlay_as_numpy(
 
 
 # ---------------------------------------------------------------------------
-# RMSNorm Name Classification & HF <-> GGUF Mapping
+# RMSNorm, MoE Router/Expert Classification & HF <-> GGUF Mapping
 # ---------------------------------------------------------------------------
 
 
@@ -644,8 +692,81 @@ def is_excluded_multimodal_key(name: str) -> bool:
     return any(name.startswith(prefix) for prefix in EXCLUDED_MULTIMODAL_PREFIXES)
 
 
+_MOE_ROUTER_LEAF_NAMES = frozenset(
+    {
+        "router",
+        "gate",
+        "shared_expert_gate",
+        "gate_inp",
+        "ffn_gate_inp",
+        "ffn_gate_inp_shexp",
+    }
+)
+
+_MOE_EXPERT_3D_PARAM_NAMES = frozenset(
+    {
+        "gate_up_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+        "w1",
+        "w2",
+        "w3",
+        "wi",
+        "wi_0",
+        "wi_1",
+        "wo",
+        "fc1",
+        "fc2",
+        "gate_up_proj_weight",
+        "down_proj_weight",
+    }
+)
+
+
+def is_moe_router_key(name: str) -> bool:
+    """Return True if `name` identifies an MoE router / expert-gate projection (never quantized).
+
+    Matches router module/parameter paths (e.g. `*.router`, `*.router.proj`, `*.mlp.gate`,
+    `*.mlp.shared_expert_gate`) while strictly preserving SwiGLU/GeGLU `gate_proj` and
+    `gate_up_proj` weights.
+    """
+    parts = [p.lower() for p in name.split(".") if p]
+    if not parts:
+        return False
+    if parts[-1] in ("weight", "bias", "scale_mult"):
+        parts = parts[:-1]
+    if not parts:
+        return False
+    if "router" in parts:
+        return True
+    return parts[-1] in _MOE_ROUTER_LEAF_NAMES
+
+
+def is_moe_expert_3d_param_key(name: str) -> bool:
+    """Return True if a 3D Parameter path identifies a stacked MoE expert projection tensor."""
+    if is_excluded_multimodal_key(name) or is_moe_router_key(name):
+        return False
+    if name == "lm_head" or name.endswith(".lm_head") or name.endswith(".lm_head.weight"):
+        return False
+    parts = [p.lower() for p in name.split(".") if p]
+    if len(parts) < 2:
+        return False
+    leaf = parts[-1]
+    if leaf in ("bias", "scale", "scale_mult", "per_expert_scale"):
+        return False
+    if any(seg in ("conv1d", "conv2d", "conv3d", "embed_tokens", "norm") for seg in parts):
+        return False
+    has_expert_parent = any("expert" in seg for seg in parts[:-1])
+    return has_expert_parent and (leaf in _MOE_EXPERT_3D_PARAM_NAMES or leaf == "weight")
+
+
 _LAYER_SCALAR_RE = re.compile(
     r"(?:^|\.)(?:layer_scalar|layer_output_scale(?:\.weight)?)$", re.IGNORECASE
+)
+_HC_NORM_KEY_RE = re.compile(
+    r"(?:^|\.)(?:hc_norm|hc_attn_norm|hc_ffn_norm|output_hc_norm)(?:\.weight)?$",
+    re.IGNORECASE,
 )
 _RMSNORM_KEY_RE = re.compile(
     r"(?:^|\.)(?:"
@@ -653,6 +774,10 @@ _RMSNORM_KEY_RE = re.compile(
     r"pre_feedforward_layernorm(?:_\d+)?|post_feedforward_layernorm(?:_\d+)?|"
     r"pre_ffw_norm(?:_\d+)?|post_ffw_norm(?:_\d+)?|ffn_norm(?:_\d+)?|"
     r"attn_norm(?:_\d+)?|attn_q_norm|attn_k_norm|q_norm|k_norm|"
+    r"q_layernorm|k_layernorm|ssm_norm|"
+    r"hc_norm|hc_attn_norm|hc_ffn_norm|output_hc_norm|"
+    r"norm_key|norm_query|norm_conv|eh_proj_norm|enorm|hnorm|shared_head_norm|"
+    r"pre_fc_norm_embedding|pre_fc_norm_hidden|"
     r"post_per_layer_input_norm|post_norm|per_layer_projection_norm|per_layer_proj_norm|"
     r"output_norm|final_layernorm|embedding_norm|token_embd_norm|"
     r"rms_norm|layer_norm|layernorm|norm_f|norm_1|norm_2|norm"
@@ -663,14 +788,21 @@ _RMSNORM_KEY_RE = re.compile(
 
 def is_layer_scalar_key(name: str) -> bool:
     """Return True if `name` identifies a per-layer scalar weight (not an RMSNorm vector)."""
-    if is_scale_mult_key(name) or is_excluded_multimodal_key(name):
+    if is_scale_mult_key(name) or is_excluded_multimodal_key(name) or is_moe_router_key(name):
         return False
     return bool(_LAYER_SCALAR_RE.search(name))
 
 
+def is_hyper_connection_norm_key(name: str) -> bool:
+    """Return True if `name` identifies a multi-stream hyper-connection RMSNorm (may be 2D `[hc, H]` in HF)."""
+    if is_scale_mult_key(name) or is_excluded_multimodal_key(name) or is_moe_router_key(name):
+        return False
+    return bool(_HC_NORM_KEY_RE.search(name))
+
+
 def is_rmsnorm_or_scalar_key(name: str) -> bool:
     """Return True if a tensor key names an RMSNorm weight or Gemma4 layer scalar."""
-    if is_scale_mult_key(name) or is_excluded_multimodal_key(name):
+    if is_scale_mult_key(name) or is_excluded_multimodal_key(name) or is_moe_router_key(name):
         return False
     if is_layer_scalar_key(name):
         return True
@@ -705,6 +837,21 @@ def map_overlay_key_to_gguf(
         "model.per_layer_projection_norm.weight": ("per_layer_proj_norm.weight",),
         "per_layer_projection_norm.weight": ("per_layer_proj_norm.weight",),
         "model.embedding_norm.weight": ("token_embd_norm.weight",),
+        # Qwen4 hyper-connection mixer, PLE, and NextN/MTP top-level RMSNorms
+        "model.hyper_connection_mixer.hc_norm.weight": ("output_hc_norm.weight",),
+        "hyper_connection_mixer.hc_norm.weight": ("output_hc_norm.weight",),
+        "model.per_layer_embedding.norm_key.weight": ("ple.norm_key.weight",),
+        "model.per_layer_embedding.norm_query.weight": ("ple.norm_query.weight",),
+        "model.per_layer_embedding.norm_conv.weight": ("ple.norm_conv.weight",),
+        "model.ple.norm_key.weight": ("ple.norm_key.weight",),
+        "model.ple.norm_query.weight": ("ple.norm_query.weight",),
+        "model.ple.norm_conv.weight": ("ple.norm_conv.weight",),
+        "nextn_hc_head.hc_norm.weight": ("nextn_hc_head.hc_norm.weight",),
+        "model.nextn_hc_head.hc_norm.weight": ("nextn_hc_head.hc_norm.weight",),
+        "mtp.hc_head.hc_norm.weight": ("nextn_hc_head.hc_norm.weight",),
+        "mtp.pre_fc_norm_embedding.weight": ("nextn.enorm.weight",),
+        "mtp.pre_fc_norm_hidden.weight": ("nextn.hnorm.weight",),
+        "mtp.norm.weight": ("nextn.shared_head_norm.weight",),
     }
     if norm_key in static_candidates:
         for cand in static_candidates[norm_key]:
@@ -740,6 +887,14 @@ def map_overlay_key_to_gguf(
         "self_attn.q_norm.weight": (f"blk.{bid}.attn_q_norm.weight",),
         "self_attn.k_norm.weight": (f"blk.{bid}.attn_k_norm.weight",),
         "layer_scalar": (f"blk.{bid}.layer_output_scale", f"blk.{bid}.layer_output_scale.weight"),
+        # Qwen4 GDN + QSA + Hyper-Connection + Indexer per-layer RMSNorms
+        "attn_hyper_connection.hc_norm.weight": (f"blk.{bid}.hc_attn_norm.weight",),
+        "mlp_hyper_connection.hc_norm.weight": (f"blk.{bid}.hc_ffn_norm.weight",),
+        "linear_attn.norm.weight": (f"blk.{bid}.ssm_norm.weight",),
+        "self_attn.indexer.q_layernorm.weight": (f"blk.{bid}.indexer.q_norm.weight",),
+        "self_attn.indexer.k_layernorm.weight": (f"blk.{bid}.indexer.k_norm.weight",),
+        "self_attn.indexer.q_norm.weight": (f"blk.{bid}.indexer.q_norm.weight",),
+        "self_attn.indexer.k_norm.weight": (f"blk.{bid}.indexer.k_norm.weight",),
     }
     for cand in per_layer_map.get(suffix, ()):
         if cand in gguf_tensor_names:
@@ -969,14 +1124,73 @@ def _prepare_rmsnorm_overlay_items(
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Overlay tensor {k!r} contains non-finite values")
         squeezed = _squeezed_shape(arr.shape)
-        if len(squeezed) > 1:
+        max_ndim = 2 if is_hyper_connection_norm_key(k) else 1
+        if len(squeezed) > max_ndim:
             raise ValueError(
-                f"Overlay RMSNorm tensor {k!r} must be 0D/1D, got shape {arr.shape}"
+                f"Overlay RMSNorm tensor {k!r} must be <= {max_ndim}D, got shape {arr.shape}"
             )
         out[k] = arr
     if not out:
         raise ValueError("Overlay contains zero RMSNorm / layer-scalar tensors to apply")
     return out
+
+
+def _resolve_norm_offset(
+    okey: str,
+    tname: str,
+    default_offset: float,
+    per_key_offsets: Optional[Dict[str, float]] = None,
+) -> Tuple[float, List[str]]:
+    if per_key_offsets is not None:
+        has_o = okey in per_key_offsets
+        has_t = tname in per_key_offsets
+        if has_o and has_t:
+            if float(per_key_offsets[okey]) != float(per_key_offsets[tname]):
+                raise ValueError(
+                    f"Conflicting --norm-weight-offsets entries for overlay key {okey!r} "
+                    f"({per_key_offsets[okey]}) and target key {tname!r} ({per_key_offsets[tname]})"
+                )
+            return float(per_key_offsets[okey]), [okey, tname]
+        if has_o:
+            return float(per_key_offsets[okey]), [okey]
+        if has_t:
+            return float(per_key_offsets[tname]), [tname]
+    if is_layer_scalar_key(tname) or is_layer_scalar_key(okey):
+        return 0.0, []
+    return float(default_offset), []
+
+
+def _assert_all_norm_offsets_matched(
+    per_key_offsets: Optional[Dict[str, float]],
+    used_keys: set[str],
+    *,
+    allow_partial: bool,
+) -> None:
+    if not per_key_offsets or allow_partial:
+        return
+    unused = sorted(set(per_key_offsets.keys()) - used_keys)
+    if unused:
+        raise ValueError(
+            f"{len(unused)} key(s) in --norm-weight-offsets did not match any patched tensor "
+            f"(e.g. {unused[0]!r}); pass --allow-partial if expected"
+        )
+
+
+def _validate_norm_weight_offsets(
+    offsets: Optional[Dict[str, float]],
+) -> Optional[Dict[str, float]]:
+    if offsets is None:
+        return None
+    if not isinstance(offsets, dict):
+        raise ValueError("norm_weight_offsets must be a dict mapping tensor names to finite floats")
+    clean: Dict[str, float] = {}
+    for k, v in offsets.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"Invalid key in norm_weight_offsets: {k!r}")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"Non-finite or invalid offset for {k!r}: {v!r}")
+        clean[k] = float(v)
+    return clean
 
 
 def _paths_collide(a: Path, b: Path) -> bool:
@@ -1012,6 +1226,7 @@ def patch_safetensors_rmsnorm(
     *,
     custom_name_map: Optional[Dict[str, str]] = None,
     norm_weight_offset: float = 0.0,
+    norm_weight_offsets: Optional[Dict[str, float]] = None,
     ignore_scale_mult: bool = False,
     allow_partial: bool = False,
     in_place: bool = False,
@@ -1020,6 +1235,9 @@ def patch_safetensors_rmsnorm(
     """Patch RMSNorm/layer-scalar tensors in a `.safetensors` file while verifying non-RMSNorm bit-identity."""
     if not src_path.is_file():
         raise FileNotFoundError(f"Source safetensors file not found: {src_path}")
+    if isinstance(norm_weight_offset, bool) or not math.isfinite(float(norm_weight_offset)):
+        raise ValueError(f"norm_weight_offset must be finite, got {norm_weight_offset!r}")
+    per_key_offsets = _validate_norm_weight_offsets(norm_weight_offsets)
     same_target = _paths_collide(src_path, dst_path)
     if same_target and not in_place:
         raise ValueError("src and dst refer to the same file; pass --in-place to replace atomically")
@@ -1055,8 +1273,11 @@ def patch_safetensors_rmsnorm(
         if not is_rmsnorm_or_scalar_key(tname) and not (custom_name_map and okey in custom_name_map):
             raise ValueError(f"Target tensor {tname!r} is not an RMSNorm/layer-scalar tensor")
         t_shape = info["shape"]
-        if len(_squeezed_shape(t_shape)) > 1:
-            raise ValueError(f"Target tensor {tname!r} has non-1D shape {t_shape}; refusing to patch")
+        max_ndim = 2 if (is_hyper_connection_norm_key(tname) or is_hyper_connection_norm_key(okey)) else 1
+        if len(_squeezed_shape(t_shape)) > max_ndim:
+            raise ValueError(
+                f"Target tensor {tname!r} has shape {t_shape} exceeding max ndim {max_ndim}; refusing to patch"
+            )
         if _shape_numel(t_shape) != int(oarr.size):
             raise ValueError(
                 f"Shape/numel mismatch for {tname!r}: target shape {t_shape} ({_shape_numel(t_shape)} elems) "
@@ -1075,6 +1296,7 @@ def patch_safetensors_rmsnorm(
     # Hash every non-patched tensor BEFORE patching and stage output + expected patched hashes
     non_patched_sha_before: Dict[str, str] = {}
     patched_sha_expected: Dict[str, str] = {}
+    used_offset_keys: set[str] = set()
     out_tensors: Dict[str, Tuple[str, Sequence[int], bytes]] = {}
     with open(src_path, "rb") as fh:
         for tname in sorted(tmeta.keys()):
@@ -1083,8 +1305,12 @@ def patch_safetensors_rmsnorm(
             if tname in target_to_overlay:
                 okey, oarr = target_to_overlay[tname]
                 val = oarr.astype(np.float32).reshape(tuple(info["shape"]))
-                if norm_weight_offset != 0.0 and not (is_layer_scalar_key(tname) or is_layer_scalar_key(okey)):
-                    val = val + np.float32(norm_weight_offset)
+                eff_offset, matched_off_keys = _resolve_norm_offset(
+                    okey, tname, norm_weight_offset, per_key_offsets
+                )
+                used_offset_keys.update(matched_off_keys)
+                if eff_offset != 0.0:
+                    val = val + np.float32(eff_offset)
                 raw = encode_float_bytes(val, info["dtype"])
                 patched_sha_expected[tname] = hashlib.sha256(raw).hexdigest()
                 out_tensors[tname] = (info["dtype"], info["shape"], raw)
@@ -1093,6 +1319,7 @@ def patch_safetensors_rmsnorm(
                 raw = fh.read(end - start)
                 non_patched_sha_before[tname] = hashlib.sha256(raw).hexdigest()
                 out_tensors[tname] = (info["dtype"], info["shape"], raw)
+    _assert_all_norm_offsets_matched(per_key_offsets, used_offset_keys, allow_partial=allow_partial)
 
     # Write atomically to temp file, re-parse and verify BOTH non-patched AND patched SHA-256 BEFORE publish
     dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1150,6 +1377,7 @@ def patch_gguf_rmsnorm(
     *,
     custom_name_map: Optional[Dict[str, str]] = None,
     norm_weight_offset: float = 0.0,
+    norm_weight_offsets: Optional[Dict[str, float]] = None,
     ignore_scale_mult: bool = False,
     allow_partial: bool = False,
     in_place: bool = False,
@@ -1162,6 +1390,9 @@ def patch_gguf_rmsnorm(
     """
     if not src_path.is_file():
         raise FileNotFoundError(f"Source GGUF file not found: {src_path}")
+    if isinstance(norm_weight_offset, bool) or not math.isfinite(float(norm_weight_offset)):
+        raise ValueError(f"norm_weight_offset must be finite, got {norm_weight_offset!r}")
+    per_key_offsets = _validate_norm_weight_offsets(norm_weight_offsets)
     same_target = _paths_collide(src_path, dst_path)
     if same_target and not in_place:
         raise ValueError("src and dst refer to the same file; pass --in-place to replace atomically")
@@ -1180,6 +1411,7 @@ def patch_gguf_rmsnorm(
     # Resolve and validate every target tensor BEFORE writing any bytes
     patches: Dict[str, Tuple[str, int, bytes]] = {}  # tname -> (okey, abs_start, payload_bytes)
     missing_keys: List[str] = []
+    used_offset_keys: set[str] = set()
     for okey, oarr in norm_overlay.items():
         tname = map_overlay_key_to_gguf(okey, target_names, custom_name_map=custom_name_map)
         if tname is None:
@@ -1200,8 +1432,11 @@ def patch_gguf_rmsnorm(
         if not is_rmsnorm_or_scalar_key(tname) and not (custom_name_map and okey in custom_name_map):
             raise ValueError(f"Target GGUF tensor {tname!r} is not an RMSNorm/layer-scalar tensor")
         dims = tinfo["dims"]
-        if len(_squeezed_shape(dims)) > 1:
-            raise ValueError(f"Target GGUF tensor {tname!r} has non-1D dims {dims}; refusing to patch")
+        max_ndim = 2 if (is_hyper_connection_norm_key(tname) or is_hyper_connection_norm_key(okey)) else 1
+        if len(_squeezed_shape(dims)) > max_ndim:
+            raise ValueError(
+                f"Target GGUF tensor {tname!r} has dims {dims} exceeding max ndim {max_ndim}; refusing to patch"
+            )
         numel = _shape_numel(dims)
         if numel != int(oarr.size):
             raise ValueError(
@@ -1214,8 +1449,12 @@ def patch_gguf_rmsnorm(
                 f"GGUF tensor {tname!r} requires {expected_nbytes} bytes, exceeding slot {tinfo['slot_bytes']} bytes"
             )
         val = oarr.astype(np.float32).reshape(-1)
-        if norm_weight_offset != 0.0 and not (is_layer_scalar_key(tname) or is_layer_scalar_key(okey)):
-            val = val + np.float32(norm_weight_offset)
+        eff_offset, matched_off_keys = _resolve_norm_offset(
+            okey, tname, norm_weight_offset, per_key_offsets
+        )
+        used_offset_keys.update(matched_off_keys)
+        if eff_offset != 0.0:
+            val = val + np.float32(eff_offset)
         payload = encode_float_bytes(val, dtype_name)
         if len(payload) != expected_nbytes:
             raise RuntimeError(f"Internal payload size mismatch for {tname!r}")
@@ -1228,6 +1467,7 @@ def patch_gguf_rmsnorm(
         )
     if not patches:
         raise ValueError("Zero overlay RMSNorm tensors matched target GGUF file")
+    _assert_all_norm_offsets_matched(per_key_offsets, used_offset_keys, allow_partial=allow_partial)
 
     # Compute per-tensor SHA-256 of EVERY non-patched tensor + expected SHA-256 of patched spans
     non_patched_sha_before: Dict[str, str] = {}
@@ -1319,6 +1559,7 @@ def apply_rmsnorm_overlay(
     fmt: str = "auto",
     name_map_path: Optional[Path] = None,
     norm_weight_offset: float = 0.0,
+    norm_weight_offsets_path: Optional[Path] = None,
     ignore_scale_mult: bool = False,
     allow_partial: bool = False,
     in_place: bool = False,
@@ -1352,6 +1593,11 @@ def apply_rmsnorm_overlay(
             raise ValueError("--name-map JSON must be an object mapping string keys to string tensor names")
         custom_name_map = raw_map
 
+    per_key_offsets: Optional[Dict[str, float]] = None
+    if norm_weight_offsets_path is not None:
+        raw_off = json.loads(norm_weight_offsets_path.read_text(encoding="utf-8"))
+        per_key_offsets = _validate_norm_weight_offsets(raw_off)
+
     overlay_arrays, _, _ = load_overlay_as_numpy(overlay_path)
     if resolved_fmt == "gguf":
         return patch_gguf_rmsnorm(
@@ -1360,6 +1606,7 @@ def apply_rmsnorm_overlay(
             overlay_arrays,
             custom_name_map=custom_name_map,
             norm_weight_offset=norm_weight_offset,
+            norm_weight_offsets=per_key_offsets,
             ignore_scale_mult=ignore_scale_mult,
             allow_partial=allow_partial,
             in_place=in_place,
@@ -1371,6 +1618,7 @@ def apply_rmsnorm_overlay(
         overlay_arrays,
         custom_name_map=custom_name_map,
         norm_weight_offset=norm_weight_offset,
+        norm_weight_offsets=per_key_offsets,
         ignore_scale_mult=ignore_scale_mult,
         allow_partial=allow_partial,
         in_place=in_place,
@@ -1641,19 +1889,102 @@ def _build_torch_primitives():
         q_packed = (q_lo | q_hi).contiguous()
         return q_packed, s_f16.contiguous()
 
+    def pack_weight_int4_g32_3d_torch(
+        weight: "torch.Tensor", group_size: int = 32, *, expert_chunk: int = 32
+    ) -> Tuple["torch.Tensor", "torch.Tensor"]:
+        """Pack `[E, O, I]` 3D MoE expert weights to canonical symmetric `int4_g32` chunked along dim 0."""
+        if group_size < 2 or group_size % 2 != 0:
+            raise ValueError(f"group_size must be a positive even integer, got {group_size}")
+        if weight.ndim != 3:
+            raise ValueError(f"Expected 3D expert weight [E, O, I], got shape {tuple(weight.shape)}")
+        n_exp, out_f, in_f = (int(weight.shape[0]), int(weight.shape[1]), int(weight.shape[2]))
+        if n_exp <= 0 or out_f <= 0 or in_f <= 0:
+            raise ValueError(
+                f"3D expert weight must have positive dimensions, got shape {tuple(weight.shape)}"
+            )
+        if in_f % group_size != 0:
+            raise ValueError(f"in_features={in_f} not divisible by group_size={group_size}")
+        w_det = weight.detach()
+        q_packed = torch.empty((n_exp, out_f, in_f // 2), dtype=torch.uint8, device=w_det.device)
+        s_f16 = torch.empty((n_exp, out_f, in_f // group_size), dtype=torch.float16, device=w_det.device)
+        step = max(1, int(expert_chunk))
+        for start in range(0, n_exp, step):
+            end = min(start + step, n_exp)
+            chunk = w_det[start:end].reshape((end - start) * out_f, in_f)
+            qp_2d, sc_2d = pack_weight_int4_g32_torch(chunk, group_size=group_size)
+            q_packed[start:end] = qp_2d.view(end - start, out_f, in_f // 2)
+            s_f16[start:end] = sc_2d.view(end - start, out_f, in_f // group_size)
+        return q_packed.contiguous(), s_f16.contiguous()
+
+    def unpack_weight_base_nd_torch(
+        q_packed: "torch.Tensor",
+        base_scale_f16: "torch.Tensor",
+        group_size: int,
+        compute_dtype: "torch.dtype",
+    ) -> "torch.Tensor":
+        """Zero-borrow XOR-0x88 unpack for arbitrary leading dims `[..., O, I//2]` -> `[..., O, I]`."""
+        lead = q_packed.shape[:-2]
+        out_f, half_in = int(q_packed.shape[-2]), int(q_packed.shape[-1])
+        in_f = half_in * 2
+        u = torch.bitwise_xor(q_packed, 0x88)
+        lo = (u & 0x0F).to(compute_dtype) - 8.0
+        hi = (u >> 4).to(compute_dtype) - 8.0
+        q = torch.stack((lo, hi), dim=-1).view(*lead, out_f, in_f // group_size, group_size)
+        return (q * base_scale_f16.to(compute_dtype).unsqueeze(-1)).view(*lead, out_f, in_f)
+
     def unpack_weight_base_torch(
         q_packed: "torch.Tensor",
         base_scale_f16: "torch.Tensor",
         group_size: int,
         compute_dtype: "torch.dtype",
     ) -> "torch.Tensor":
-        out_f, half_in = q_packed.shape
-        in_f = half_in * 2
-        u = torch.bitwise_xor(q_packed, 0x88)
-        lo = (u & 0x0F).to(compute_dtype) - 8.0
-        hi = (u >> 4).to(compute_dtype) - 8.0
-        q = torch.stack((lo, hi), dim=-1).view(out_f, in_f // group_size, group_size)
-        return (q * base_scale_f16.to(compute_dtype).unsqueeze(-1)).view(out_f, in_f)
+        return unpack_weight_base_nd_torch(q_packed, base_scale_f16, group_size, compute_dtype)
+
+    class _FrozenInt4DequantFn(torch.autograd.Function):
+        """Exact analytical forward/backward dequantization for arbitrary-rank frozen `int4_g32` slices."""
+
+        @staticmethod
+        def forward(
+            ctx,
+            scale_mult: "torch.Tensor",
+            q_packed: "torch.Tensor",
+            base_scale_f16: "torch.Tensor",
+            group_size: int,
+            overlay_gs: int,
+            compute_dtype: "torch.dtype",
+        ):
+            w0 = unpack_weight_base_nd_torch(q_packed, base_scale_f16, group_size, compute_dtype)
+            lead = w0.shape[:-2]
+            out_f, in_f = int(w0.shape[-2]), int(w0.shape[-1])
+            w = (
+                w0.view(*lead, out_f, in_f // overlay_gs, overlay_gs)
+                * scale_mult.to(compute_dtype).unsqueeze(-1)
+            ).view(*lead, out_f, in_f)
+            ctx.save_for_backward(scale_mult, q_packed, base_scale_f16)
+            ctx.group_size = group_size
+            ctx.overlay_gs = overlay_gs
+            return w
+
+        @staticmethod
+        def backward(ctx, grad_w: "torch.Tensor"):
+            scale_mult, q_packed, base_scale_f16 = ctx.saved_tensors
+            grad_sm = None
+            if ctx.needs_input_grad[0]:
+                acc_dtype = (
+                    torch.float64
+                    if (grad_w.dtype == torch.float64 or scale_mult.dtype == torch.float64)
+                    else torch.float32
+                )
+                w0 = unpack_weight_base_nd_torch(q_packed, base_scale_f16, ctx.group_size, acc_dtype)
+                lead = w0.shape[:-2]
+                out_f, in_f = int(w0.shape[-2]), int(w0.shape[-1])
+                grad_sm = (
+                    (grad_w.to(acc_dtype) * w0)
+                    .view(*lead, out_f, in_f // ctx.overlay_gs, ctx.overlay_gs)
+                    .sum(dim=-1)
+                    .to(scale_mult.dtype)
+                )
+            return grad_sm, None, None, None, None, None
 
     class _FrozenInt4LinearFn(torch.autograd.Function):
         """Exact analytical forward/backward for y = x @ (W0 * repeat(scale_mult))^T + bias."""
@@ -1781,8 +2112,174 @@ def _build_torch_primitives():
                 self.compute_dtype,
             )
 
+    class FrozenInt4Expert3D(nn.Module):
+        """100%-frozen canonical `int4_g32` stacked 3D MoE expert parameter `[E, O, I]` with lazy active-expert unpack.
+
+        Replaces 3D `nn.Parameter` attributes (e.g. Gemma-4 / Qwen4 `experts.gate_up_proj` and
+        `experts.down_proj`) directly on the parent experts module. Indexing `experts.gate_up_proj[idx]`
+        unpacks ONLY the selected expert slice(s) on the fly via `_FrozenInt4DequantFn` with exact
+        analytical backward gradients routed back into `self.scale_mult`.
+        """
+
+        def __init__(
+            self,
+            weight_3d: "torch.Tensor",
+            *,
+            group_size: int = 32,
+            scale_block_size: int = 256,
+            train_scales: bool = True,
+            compute_dtype: Optional["torch.dtype"] = None,
+        ):
+            super().__init__()
+            if weight_3d.ndim != 3:
+                raise ValueError(f"Expected 3D expert tensor [E, O, I], got shape {tuple(weight_3d.shape)}")
+            self.num_experts = int(weight_3d.shape[0])
+            self.out_features = int(weight_3d.shape[1])
+            self.in_features = int(weight_3d.shape[2])
+            self.group_size = int(group_size)
+            self.compute_dtype = compute_dtype if compute_dtype is not None else weight_3d.dtype
+
+            gs = int(scale_block_size)
+            if gs < self.group_size:
+                gs = self.group_size
+            while gs > self.group_size and self.in_features % gs != 0:
+                gs = max(self.group_size, gs // 2)
+            if self.in_features % gs != 0:
+                gs = self.group_size
+            self.scale_block_size = gs
+
+            q_packed, base_scale_f16 = pack_weight_int4_g32_3d_torch(
+                weight_3d, group_size=self.group_size
+            )
+            self.register_buffer("q_packed", q_packed)
+            self.register_buffer("base_scale_f16", base_scale_f16)
+            self.train_scales = bool(train_scales)
+            self.scale_mult = nn.Parameter(
+                torch.ones(
+                    self.num_experts,
+                    self.out_features,
+                    self.in_features // self.scale_block_size,
+                    dtype=torch.float32,
+                    device=q_packed.device,
+                ),
+                requires_grad=self.train_scales,
+            )
+
+        @property
+        def shape(self) -> "torch.Size":
+            return torch.Size((self.num_experts, self.out_features, self.in_features))
+
+        @property
+        def ndim(self) -> int:
+            return 3
+
+        def dim(self) -> int:
+            return 3
+
+        def size(self, dim: Optional[int] = None):
+            return self.shape if dim is None else self.shape[dim]
+
+        def __len__(self) -> int:
+            return self.num_experts
+
+        def numel(self) -> int:
+            return self.num_experts * self.out_features * self.in_features
+
+        @property
+        def dtype(self) -> "torch.dtype":
+            return self.compute_dtype
+
+        @property
+        def device(self) -> "torch.device":
+            return self.q_packed.device
+
+        def reset_scales(self) -> None:
+            with torch.no_grad():
+                self.scale_mult.fill_(1.0)
+
+        def _dequant_dim0(self, idx0) -> "torch.Tensor":
+            sm_slice = self.scale_mult[idx0]
+            qp_slice = self.q_packed[idx0]
+            bs_slice = self.base_scale_f16[idx0]
+            return _FrozenInt4DequantFn.apply(
+                sm_slice,
+                qp_slice,
+                bs_slice,
+                self.group_size,
+                self.scale_block_size,
+                self.compute_dtype,
+            )
+
+        def dequantize_full(self) -> "torch.Tensor":
+            return _FrozenInt4DequantFn.apply(
+                self.scale_mult,
+                self.q_packed,
+                self.base_scale_f16,
+                self.group_size,
+                self.scale_block_size,
+                self.compute_dtype,
+            )
+
+        def __getitem__(self, idx) -> "torch.Tensor":
+            if isinstance(idx, tuple):
+                if len(idx) == 0:
+                    return self.dequantize_full()
+                first, rest = idx[0], idx[1:]
+                if first is Ellipsis or first is None or isinstance(first, bool):
+                    return self.dequantize_full()[idx]
+                if len(rest) == 0:
+                    return self._dequant_dim0(first)
+                if isinstance(first, (int, np.integer)) or (
+                    isinstance(first, torch.Tensor)
+                    and first.ndim == 0
+                    and first.dtype != torch.bool
+                ):
+                    return self._dequant_dim0(first)[rest]
+                if isinstance(first, slice) and all(
+                    (isinstance(r, (int, np.integer, slice)) and not isinstance(r, bool))
+                    or r is None
+                    for r in rest
+                ):
+                    return self._dequant_dim0(first)[(slice(None),) + rest]
+                return self.dequantize_full()[idx]
+            if idx is Ellipsis or idx is None or isinstance(idx, bool):
+                return self.dequantize_full()[idx]
+            return self._dequant_dim0(idx)
+
+        def transpose(self, dim0: int, dim1: int) -> "torch.Tensor":
+            return self.dequantize_full().transpose(dim0, dim1)
+
+        def chunk(self, chunks: int, dim: int = 0):
+            return self.dequantize_full().chunk(chunks, dim=dim)
+
+        def view(self, *shape):
+            return self.dequantize_full().view(*shape)
+
+        def reshape(self, *shape):
+            return self.dequantize_full().reshape(*shape)
+
+        def unbind(self, dim: int = 0):
+            return self.dequantize_full().unbind(dim=dim)
+
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            def _unwrap(obj):
+                if isinstance(obj, cls):
+                    return obj.dequantize_full()
+                if isinstance(obj, tuple):
+                    return tuple(_unwrap(x) for x in obj)
+                if isinstance(obj, list):
+                    return [_unwrap(x) for x in obj]
+                if isinstance(obj, dict):
+                    return {k: _unwrap(v) for k, v in obj.items()}
+                return obj
+
+            new_args = _unwrap(args)
+            new_kwargs = _unwrap(kwargs) if kwargs else {}
+            return func(*new_args, **new_kwargs)
+
     class CpuOffloadEmbedding(nn.Module):
-        """Keeps large per-layer embedding tables (e.g. Bolt-E4B 5.64 GB PLE) pinned on CPU RAM."""
+        """Keeps large per-layer embedding tables (e.g. Bolt-E4B 5.64 GB / Qwen4 PLE) pinned on CPU RAM."""
 
         def __init__(self, orig_embed: "nn.Module"):
             super().__init__()
@@ -1794,15 +2291,46 @@ def _build_torch_primitives():
             # Never allow parent `model.to(device=cuda)` calls to pull `self.orig` onto GPU.
             return self
 
-        def forward(self, input_ids: "torch.Tensor") -> "torch.Tensor":
+        def forward(self, input_ids: "torch.Tensor", *args, **kwargs) -> "torch.Tensor":
             target_dev = input_ids.device
-            out_cpu = self.orig(input_ids.to("cpu"))
+            out_cpu = self.orig(input_ids.to("cpu"), *args, **kwargs)
             return out_cpu.to(target_dev, non_blocking=True)
+
+    def _offload_large_ple_embeddings(model: "nn.Module", device: str) -> List[str]:
+        """Pin large per-layer embedding tables (`embed_tokens_per_layer`, `per_layer_token_embd`, etc.) on CPU RAM."""
+        if not device.startswith("cuda"):
+            return []
+        offloaded: List[str] = []
+        target_attr_names = {
+            "embed_tokens_per_layer",
+            "per_layer_token_embd",
+            "ple_embed_tokens",
+        }
+
+        def _walk(parent: "nn.Module", prefix: str = "") -> None:
+            for name, child in list(parent.named_children()):
+                full = f"{prefix}.{name}" if prefix else name
+                if isinstance(child, CpuOffloadEmbedding) or is_excluded_multimodal_key(full):
+                    continue
+                is_named_ple = name in target_attr_names
+                is_large_ple_embed = (
+                    isinstance(child, nn.Embedding)
+                    and ("per_layer" in full.lower() or ".ple." in full.lower() or full.lower().startswith("ple."))
+                    and child.weight.numel() >= 256_000_000
+                )
+                if (is_named_ple and isinstance(child, nn.Embedding)) or is_large_ple_embed:
+                    setattr(parent, name, CpuOffloadEmbedding(child))
+                    offloaded.append(full)
+                else:
+                    _walk(child, full)
+
+        _walk(model)
+        return offloaded
 
     def _wrap_fp32_norm_modules(
         model: "nn.Module", norm_param_names: set[str]
     ) -> List[Tuple["nn.Module", Any]]:
-        """Ensure FP32 norm weights accept BF16/FP16 activations and return the input dtype."""
+        """Ensure FP32 norm modules accept BF16/FP16 activations (including gated norms) and return input dtype."""
         patched: List[Tuple["nn.Module", Any]] = []
         target_mod_names = {
             pname.rsplit(".", 1)[0] for pname in norm_param_names if pname.endswith(".weight") and "." in pname
@@ -1813,11 +2341,31 @@ def _build_torch_primitives():
             orig_fwd = mod.forward
 
             def _make_wrapped(fn):
-                def _wrapped(x, *args, **kwargs):
-                    in_dtype = x.dtype if isinstance(x, torch.Tensor) else None
-                    x_f32 = x.float() if (in_dtype is not None and in_dtype != torch.float32) else x
-                    out = fn(x_f32, *args, **kwargs)
-                    if in_dtype is not None and isinstance(out, torch.Tensor) and out.dtype != in_dtype:
+                def _cast_fp(v):
+                    if isinstance(v, torch.Tensor) and v.is_floating_point() and v.dtype != torch.float32:
+                        return v.float()
+                    return v
+
+                def _wrapped(*args, **kwargs):
+                    in_dtype = None
+                    for a in args:
+                        if isinstance(a, torch.Tensor) and a.is_floating_point():
+                            in_dtype = a.dtype
+                            break
+                    if in_dtype is None:
+                        for v in kwargs.values():
+                            if isinstance(v, torch.Tensor) and v.is_floating_point():
+                                in_dtype = v.dtype
+                                break
+                    c_args = tuple(_cast_fp(a) for a in args)
+                    c_kwargs = {k: _cast_fp(v) for k, v in kwargs.items()}
+                    out = fn(*c_args, **c_kwargs)
+                    if (
+                        in_dtype is not None
+                        and isinstance(out, torch.Tensor)
+                        and out.is_floating_point()
+                        and out.dtype != in_dtype
+                    ):
                         return out.to(in_dtype)
                     return out
 
@@ -1835,7 +2383,11 @@ def _build_torch_primitives():
         train_scales: bool = True,
         compute_dtype: Optional["torch.dtype"] = None,
     ) -> Dict[str, Any]:
-        """Replace Transformer `nn.Linear` projections (excluding `lm_head` & multimodal towers) with FrozenInt4Linear."""
+        """Replace Transformer `nn.Linear` projections and stacked 3D MoE expert weights with frozen `int4_g32`.
+
+        Strictly excludes `lm_head`, multimodal towers (`vision_tower`/`audio_tower`/`multi_modal_projector`),
+        and MoE routers (`*.router*`, `*.mlp.gate`, `*.shared_expert_gate`).
+        """
         if group_size < 2 or group_size % 2 != 0:
             raise ValueError(f"group_size must be a positive even integer, got {group_size}")
         if scale_block_size < group_size or scale_block_size % group_size != 0:
@@ -1844,19 +2396,75 @@ def _build_torch_primitives():
                 f"and an exact multiple of group_size"
             )
         replaced = 0
+        replaced_3d = 0
+        total_expert_matrices = 0
         total_weights = 0
         total_packed_bytes = 0
         total_base_scale_bytes = 0
         total_overlay_scale_params = 0
         skipped_layers: List[str] = []
+        skipped_3d: List[str] = []
+        excluded_router_layers: List[str] = []
         layer_scale_block_sizes: Dict[str, int] = {}
         fallback_layers = 0
 
         def _replace(parent: "nn.Module", prefix: str = "") -> None:
-            nonlocal replaced, total_weights, total_packed_bytes, total_base_scale_bytes, total_overlay_scale_params, fallback_layers
+            nonlocal replaced, replaced_3d, total_expert_matrices, total_weights
+            nonlocal total_packed_bytes, total_base_scale_bytes, total_overlay_scale_params, fallback_layers
+
+            # 1. Quantize eligible 3D MoE expert parameter tensors attached directly to `parent`
+            if not isinstance(parent, (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.Embedding, FrozenInt4Linear, FrozenInt4Expert3D)):
+                for pname, param in list(parent._parameters.items()):
+                    if param is None or param.ndim != 3:
+                        continue
+                    full_p = f"{prefix}.{pname}" if prefix else pname
+                    if is_excluded_multimodal_key(full_p):
+                        continue
+                    if is_moe_router_key(full_p):
+                        excluded_router_layers.append(full_p)
+                        continue
+                    if not is_moe_expert_3d_param_key(full_p):
+                        continue
+                    in_f = int(param.shape[-1])
+                    if in_f % group_size != 0:
+                        skipped_3d.append(f"{full_p}(shape={list(param.shape)})")
+                        continue
+                    qmod3d = FrozenInt4Expert3D(
+                        param,
+                        group_size=group_size,
+                        scale_block_size=scale_block_size,
+                        train_scales=train_scales,
+                        compute_dtype=compute_dtype,
+                    )
+                    delattr(parent, pname)
+                    setattr(parent, pname, qmod3d)
+                    replaced_3d += 1
+                    total_expert_matrices += qmod3d.num_experts
+                    total_weights += qmod3d.numel()
+                    total_packed_bytes += qmod3d.q_packed.numel()
+                    total_base_scale_bytes += qmod3d.base_scale_f16.numel() * 2
+                    total_overlay_scale_params += qmod3d.scale_mult.numel()
+                    layer_scale_block_sizes[full_p] = qmod3d.scale_block_size
+                    if qmod3d.scale_block_size != scale_block_size:
+                        fallback_layers += 1
+
+            # 2. Traverse child modules for 2D `nn.Linear` projections and deeper MoE submodules
             for name, child in list(parent.named_children()):
+                if isinstance(child, (FrozenInt4Linear, FrozenInt4Expert3D, CpuOffloadEmbedding)):
+                    continue
                 full = f"{prefix}.{name}" if prefix else name
                 if full == "lm_head" or full.endswith(".lm_head") or is_excluded_multimodal_key(full):
+                    continue
+                if is_moe_router_key(full):
+                    if isinstance(child, nn.Linear):
+                        excluded_router_layers.append(full)
+                    else:
+                        sub_linears = [
+                            f"{full}.{sub_n}" if sub_n else full
+                            for sub_n, sub_m in child.named_modules()
+                            if isinstance(sub_m, nn.Linear)
+                        ]
+                        excluded_router_layers.extend(sub_linears or [full])
                     continue
                 if isinstance(child, nn.Linear):
                     if child.in_features % group_size != 0:
@@ -1882,13 +2490,18 @@ def _build_torch_primitives():
                     _replace(child, full)
 
         _replace(model)
-        if replaced == 0:
+        if replaced == 0 and replaced_3d == 0:
             raise RuntimeError(
-                f"No linear layers were quantized (group_size={group_size}, skipped={skipped_layers})"
+                f"No linear or 3D MoE expert layers were quantized "
+                f"(group_size={group_size}, skipped_2d={skipped_layers}, skipped_3d={skipped_3d})"
             )
         return {
             "linear_layers_quantized": replaced,
+            "expert_3d_tensors_quantized": replaced_3d,
+            "expert_3d_matrices_quantized": total_expert_matrices,
+            "excluded_router_layers": sorted(set(excluded_router_layers)),
             "skipped_linear_layers": skipped_layers,
+            "skipped_expert_3d_tensors": skipped_3d,
             "quantized_weight_params": total_weights,
             "frozen_int4_code_bytes": total_packed_bytes,
             "frozen_base_scale_bytes": total_base_scale_bytes,
@@ -1901,14 +2514,14 @@ def _build_torch_primitives():
     def hash_model_int4_bitstream(model: "nn.Module") -> str:
         packed: Dict[str, np.ndarray] = {}
         for name, mod in model.named_modules():
-            if isinstance(mod, FrozenInt4Linear):
+            if isinstance(mod, (FrozenInt4Linear, FrozenInt4Expert3D)):
                 packed[name] = mod.q_packed.detach().cpu().numpy()
         return compute_int4_bitstream_sha256(packed)
 
     def hash_model_base_scales(model: "nn.Module") -> str:
         scales: Dict[str, np.ndarray] = {}
         for name, mod in model.named_modules():
-            if isinstance(mod, FrozenInt4Linear):
+            if isinstance(mod, (FrozenInt4Linear, FrozenInt4Expert3D)):
                 scales[name] = mod.base_scale_f16.detach().cpu().numpy()
         return compute_base_scale_sha256(scales)
 
@@ -1916,7 +2529,7 @@ def _build_torch_primitives():
         """Collect all trainable RMSNorm/LayerNorm weight and `layer_scalar` parameter names."""
         norm_module_prefixes: set[str] = set()
         for mod_name, mod in model.named_modules():
-            if is_excluded_multimodal_key(mod_name):
+            if is_excluded_multimodal_key(mod_name) or is_moe_router_key(mod_name):
                 continue
             cls_name = mod.__class__.__name__.lower()
             if "rmsnorm" in cls_name or "layernorm" in cls_name:
@@ -1924,7 +2537,7 @@ def _build_torch_primitives():
 
         names: List[str] = []
         for pname, _p in model.named_parameters():
-            if is_scale_mult_key(pname) or is_excluded_multimodal_key(pname):
+            if is_scale_mult_key(pname) or is_excluded_multimodal_key(pname) or is_moe_router_key(pname):
                 continue
             if is_layer_scalar_key(pname):
                 names.append(pname)
@@ -2124,18 +2737,9 @@ def _build_torch_primitives():
         train_scales = mode == "scale_plus_rmsnorm"
         effective_lr_norms = lr_norms if lr_norms is not None else (lr if not train_scales else min(lr, 5e-4))
 
-        # Offload Bolt/Gemma4 5.64 GB PLE table onto CPU RAM on CUDA (CpuOffloadEmbedding._apply
-        # blocks parent model.to(cuda) so PLE never transiently allocates GPU VRAM).
-        backbone = getattr(model, "model", None)
-        if backbone is not None and hasattr(backbone, "language_model"):
-            backbone = backbone.language_model
-        if (
-            device.startswith("cuda")
-            and backbone is not None
-            and hasattr(backbone, "embed_tokens_per_layer")
-            and not isinstance(backbone.embed_tokens_per_layer, CpuOffloadEmbedding)
-        ):
-            backbone.embed_tokens_per_layer = CpuOffloadEmbedding(backbone.embed_tokens_per_layer)
+        # Offload large per-layer embedding tables (Bolt-E4B / Gemma4 / Qwen4 PLE) onto CPU RAM on CUDA
+        # (CpuOffloadEmbedding._apply blocks parent model.to(cuda) so PLE never transiently allocates VRAM).
+        _offload_large_ple_embeddings(model, device)
 
         # 1. Pre-compute exact teacher hidden states BEFORE quantizing linear layers
         model.to(device=device, dtype=compute_dtype)
@@ -2197,7 +2801,7 @@ def _build_torch_primitives():
         try:
             # Verify frozen buffers have requires_grad == False and record pre-polish SHA-256 digests
             for _mname, mod in model.named_modules():
-                if isinstance(mod, FrozenInt4Linear):
+                if isinstance(mod, (FrozenInt4Linear, FrozenInt4Expert3D)):
                     if mod.q_packed.requires_grad or mod.base_scale_f16.requires_grad:
                         raise RuntimeError("Frozen int4 buffers must never require gradients")
             bitstream_sha_before = hash_model_int4_bitstream(model)
@@ -2429,27 +3033,40 @@ def _build_torch_primitives():
         return report
 
     def load_hf_model_and_tokenizer(
-        model_id_or_path: str, dtype_name: str, *, local_files_only: bool = False
+        model_id_or_path: str,
+        dtype_name: str,
+        *,
+        local_files_only: bool = False,
+        trust_remote_code: bool = False,
     ):
         transformers = _require_transformers()
         compute_dtype = resolve_torch_dtype(dtype_name)
         tokenizer = transformers.AutoTokenizer.from_pretrained(
-            model_id_or_path, local_files_only=local_files_only
+            model_id_or_path,
+            local_files_only=local_files_only,
+            trust_remote_code=trust_remote_code,
         )
         model = transformers.AutoModelForCausalLM.from_pretrained(
             model_id_or_path,
             dtype=compute_dtype,
             low_cpu_mem_usage=True,
             local_files_only=local_files_only,
+            trust_remote_code=trust_remote_code,
         )
         return model, tokenizer
 
     return {
         "resolve_torch_dtype": resolve_torch_dtype,
         "pack_weight_int4_g32_torch": pack_weight_int4_g32_torch,
+        "pack_weight_int4_g32_3d_torch": pack_weight_int4_g32_3d_torch,
+        "unpack_weight_base_nd_torch": unpack_weight_base_nd_torch,
         "unpack_weight_base_torch": unpack_weight_base_torch,
+        "_FrozenInt4DequantFn": _FrozenInt4DequantFn,
         "FrozenInt4Linear": FrozenInt4Linear,
+        "FrozenInt4Expert3D": FrozenInt4Expert3D,
         "CpuOffloadEmbedding": CpuOffloadEmbedding,
+        "_offload_large_ple_embeddings": _offload_large_ple_embeddings,
+        "_wrap_fp32_norm_modules": _wrap_fp32_norm_modules,
         "quantize_model_linears_in_place": quantize_model_linears_in_place,
         "hash_model_int4_bitstream": hash_model_int4_bitstream,
         "hash_model_base_scales": hash_model_base_scales,
@@ -2660,7 +3277,10 @@ def _run_live_verify(args: argparse.Namespace, offline_res: Dict[str, Any]) -> D
     compute_dtype = tp["resolve_torch_dtype"](args.dtype)
 
     model, tokenizer = tp["load_hf_model_and_tokenizer"](
-        args.model, args.dtype, local_files_only=args.local_files_only
+        args.model,
+        args.dtype,
+        local_files_only=args.local_files_only,
+        trust_remote_code=args.trust_remote_code,
     )
     eval_files, eval_docs = collect_source_documents(
         jsonl_paths=args.eval_jsonl,
@@ -2672,15 +3292,7 @@ def _run_live_verify(args: argparse.Namespace, offline_res: Dict[str, Any]) -> D
         eval_docs, tokenizer, seq_len=args.seq_len, target_n=args.n_eval
     )
 
-    backbone = getattr(model, "model", None)
-    if backbone is not None and hasattr(backbone, "language_model"):
-        backbone = backbone.language_model
-    if (
-        device.startswith("cuda")
-        and backbone is not None
-        and hasattr(backbone, "embed_tokens_per_layer")
-    ):
-        backbone.embed_tokens_per_layer = tp["CpuOffloadEmbedding"](backbone.embed_tokens_per_layer)
+    tp["_offload_large_ple_embeddings"](model, device)
 
     model.to(device=device, dtype=compute_dtype)
 
@@ -2713,9 +3325,13 @@ def _run_live_verify(args: argparse.Namespace, offline_res: Dict[str, Any]) -> D
     overlay_path = Path(offline_res["overlay"])
     arrays, _, _ = load_overlay_as_numpy(overlay_path)
     loaded = 0
+    loaded_norm_names: set[str] = set()
     with torch.no_grad():
         for pname, p in model.named_parameters():
             if pname in arrays:
+                if not is_scale_mult_key(pname):
+                    p.data = p.data.float()
+                    loaded_norm_names.add(pname)
                 t = torch.from_numpy(arrays[pname]).to(device=p.device, dtype=p.dtype)
                 if tuple(t.shape) != tuple(p.shape):
                     raise ValueError(f"Live parameter shape mismatch for {pname!r}: {tuple(t.shape)} vs {tuple(p.shape)}")
@@ -2729,9 +3345,18 @@ def _run_live_verify(args: argparse.Namespace, offline_res: Dict[str, Any]) -> D
     live_bs_after = tp["hash_model_base_scales"](model)
     assert_base_scale_immutable(live_bs_before, live_bs_after)
 
-    after_ev = tp["evaluate_student_against_teacher"](
-        model, eval_seqs, h_teacher_eval, device=device, compute_dtype=compute_dtype, chunk_tokens=args.chunk_tokens
+    patched_norms = (
+        tp["_wrap_fp32_norm_modules"](model, loaded_norm_names)
+        if (compute_dtype != torch.float32 and loaded_norm_names)
+        else []
     )
+    try:
+        after_ev = tp["evaluate_student_against_teacher"](
+            model, eval_seqs, h_teacher_eval, device=device, compute_dtype=compute_dtype, chunk_tokens=args.chunk_tokens
+        )
+    finally:
+        for mod, orig_fwd in patched_norms:
+            mod.forward = orig_fwd
     kl_red = (
         100.0 * (before_ev["full_vocab_kl"] - after_ev["full_vocab_kl"]) / before_ev["full_vocab_kl"]
         if before_ev["full_vocab_kl"] > 1e-12
@@ -2805,6 +3430,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pp.add_argument("--save-format", choices=VALID_SAVE_FORMATS, default="safetensors", help="Overlay file format (default: safetensors)")
     pp.add_argument("--gradient-checkpointing", action="store_true", help="Enable model gradient checkpointing")
     pp.add_argument("--local-files-only", action="store_true", help="Disallow Hugging Face network fetches (strictly local checkpoint files)")
+    pp.add_argument("--trust-remote-code", action="store_true", help="Allow custom HuggingFace model code when loading checkpoints (default: False)")
 
     # ---- apply-rmsnorm ----
     pa = sub.add_parser(
@@ -2820,6 +3446,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pa.add_argument("--format", choices=VALID_APPLY_FORMATS, default="auto", help="Target checkpoint format (default: auto)")
     pa.add_argument("--name-map", type=Path, default=None, help="Optional JSON mapping {overlay_key: target_tensor_name}")
     pa.add_argument("--norm-weight-offset", type=float, default=0.0, help="Optional additive offset on raw multiplicative norm weights (default: 0.0; Gemma4/Llama/Qwen use 0.0)")
+    pa.add_argument("--norm-weight-offsets", type=Path, default=None, help="Optional JSON mapping {overlay_or_target_key: float_offset} overriding --norm-weight-offset for specific norms")
     pa.add_argument("--ignore-scale-mult", action="store_true", help="Ignore *.scale_mult entries and apply only the RMSNorm subset")
     pa.add_argument("--allow-partial", action="store_true", help="Allow overlay RMSNorm keys missing from target checkpoint")
     pa.add_argument("--report-out", type=Path, default=None, help="Optional path to write JSON patch verification summary (must not collide with src/dst/overlay/name-map)")
@@ -2842,6 +3469,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pv.add_argument("--dtype", choices=VALID_DTYPES, default="bf16", help="Compute dtype for live verification")
     pv.add_argument("--device", default="auto", help="Device for live verification (default: auto)")
     pv.add_argument("--local-files-only", action="store_true", help="Disallow Hugging Face network fetches during live verification")
+    pv.add_argument("--trust-remote-code", action="store_true", help="Allow custom HuggingFace model code during live verification (default: False)")
 
     return parser
 
@@ -2889,7 +3517,10 @@ def _run_polish_cli(args: argparse.Namespace) -> Dict[str, Any]:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
     model, tokenizer = tp["load_hf_model_and_tokenizer"](
-        args.model, args.dtype, local_files_only=args.local_files_only
+        args.model,
+        args.dtype,
+        local_files_only=args.local_files_only,
+        trust_remote_code=args.trust_remote_code,
     )
     calib_seqs = chunk_documents_to_sequences(
         calib_docs, tokenizer, seq_len=args.seq_len, target_n=args.n_calib
@@ -2945,6 +3576,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ]
                 if args.name_map is not None:
                     protected.append(("--name-map", args.name_map))
+                if args.norm_weight_offsets is not None:
+                    protected.append(("--norm-weight-offsets", args.norm_weight_offsets))
                 for label, ppath in protected:
                     if _paths_collide(args.report_out, ppath):
                         raise ValueError(
@@ -2958,6 +3591,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 fmt=args.format,
                 name_map_path=args.name_map,
                 norm_weight_offset=args.norm_weight_offset,
+                norm_weight_offsets_path=args.norm_weight_offsets,
                 ignore_scale_mult=args.ignore_scale_mult,
                 allow_partial=args.allow_partial,
                 in_place=args.in_place,

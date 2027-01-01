@@ -367,6 +367,108 @@ class TestInt4BitstreamAndFloatCodec(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overflowed FP16"):
             pq.pack_weight_int4_g32_numpy(huge_mat, group_size=32)
 
+    def test_pack_unpack_int4_g32_3d_parity_and_bitstream_sha256(self) -> None:
+        rng = np.random.default_rng(777)
+        w3d = rng.normal(0.0, 0.3, size=(4, 8, 64)).astype(np.float32)
+        w3d[2, :, :] = 0.0  # all-zero expert slice
+
+        qp3, sc3 = pq.pack_weight_int4_g32_3d_numpy(w3d, group_size=32)
+        self.assertEqual(qp3.dtype, np.uint8)
+        self.assertEqual(qp3.shape, (4, 8, 32))
+        self.assertEqual(sc3.dtype, np.float16)
+        self.assertEqual(sc3.shape, (4, 8, 2))
+
+        # Bit-exact parity against stacking per-expert 2D int4_g32 packs
+        q_stack = []
+        s_stack = []
+        for e in range(4):
+            qe, se = pq.pack_weight_int4_g32_numpy(w3d[e], group_size=32)
+            q_stack.append(qe)
+            s_stack.append(se)
+        np.testing.assert_array_equal(qp3, np.stack(q_stack, axis=0))
+        np.testing.assert_array_equal(sc3, np.stack(s_stack, axis=0))
+
+        w3_hat = pq.unpack_weight_int4_g32_3d_numpy(qp3, sc3, group_size=32)
+        self.assertEqual(w3_hat.shape, w3d.shape)
+        self.assertTrue(np.allclose(w3_hat[2], 0.0))
+        for e in range(4):
+            w2_hat = pq.unpack_weight_int4_g32_numpy(q_stack[e], s_stack[e], group_size=32)
+            np.testing.assert_array_equal(w3_hat[e], w2_hat)
+
+        # Bitstream and base-scale SHA-256 cover 3D expert tensors and catch 1-bit flips
+        sha_a = pq.compute_int4_bitstream_sha256({"model.layers.0.experts.gate_up_proj": qp3})
+        qp3_mut = qp3.copy()
+        qp3_mut[3, 7, 31] ^= np.uint8(0x80)
+        sha_mut = pq.compute_int4_bitstream_sha256({"model.layers.0.experts.gate_up_proj": qp3_mut})
+        self.assertNotEqual(sha_a, sha_mut)
+        with self.assertRaisesRegex(RuntimeError, "bitstream mutated"):
+            pq.assert_bitstream_immutable(sha_a, sha_mut)
+
+        bs_a = pq.compute_base_scale_sha256({"model.layers.0.experts.gate_up_proj": sc3})
+        sc3_mut = sc3.copy()
+        sc3_mut.view(np.uint16)[1, 0, 0] ^= np.uint16(1)
+        bs_mut = pq.compute_base_scale_sha256({"model.layers.0.experts.gate_up_proj": sc3_mut})
+        self.assertNotEqual(bs_a, bs_mut)
+
+        # Fail-closed validation on bad shapes / non-finite values / FP16 overflow
+        with self.assertRaisesRegex(ValueError, "Expected 3D"):
+            pq.pack_weight_int4_g32_3d_numpy(np.zeros((8, 64), dtype=np.float32), group_size=32)
+        with self.assertRaisesRegex(ValueError, "positive dimensions"):
+            pq.pack_weight_int4_g32_3d_numpy(np.zeros((0, 8, 64), dtype=np.float32), group_size=32)
+        with self.assertRaisesRegex(ValueError, "not divisible"):
+            pq.pack_weight_int4_g32_3d_numpy(np.zeros((2, 8, 48), dtype=np.float32), group_size=32)
+        w_nan = w3d.copy()
+        w_nan[0, 0, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            pq.pack_weight_int4_g32_3d_numpy(w_nan, group_size=32)
+
+    def test_moe_router_and_3d_expert_key_classifiers(self) -> None:
+        # Routers must ALWAYS be excluded from quantization
+        for router_key in (
+            "model.layers.0.router",
+            "model.layers.0.router.proj",
+            "model.layers.0.router.proj.weight",
+            "model.layers.0.mlp.gate",
+            "model.layers.0.mlp.gate.weight",
+            "model.layers.0.mlp.shared_expert_gate",
+            "model.layers.0.mlp.shared_expert_gate.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate_inp_shexp.weight",
+        ):
+            self.assertTrue(pq.is_moe_router_key(router_key), msg=f"Expected router: {router_key}")
+            self.assertFalse(pq.is_moe_expert_3d_param_key(router_key))
+            self.assertFalse(pq.is_rmsnorm_or_scalar_key(router_key))
+
+        # SwiGLU/GeGLU gate projections and stacked expert tensors must NOT be classified as routers
+        for non_router in (
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.0.mlp.shared_expert.gate_proj",
+            "model.layers.0.mlp.experts.gate_up_proj",
+            "model.layers.0.mlp.experts.down_proj",
+            "model.layers.0.self_attn.q_proj",
+        ):
+            self.assertFalse(pq.is_moe_router_key(non_router), msg=f"Unexpected router: {non_router}")
+
+        # 3D expert tensor classifier accepts stacked expert projections and rejects conv/HC/multimodal
+        for exp_key in (
+            "model.layers.0.experts.gate_up_proj",
+            "model.layers.0.experts.down_proj",
+            "model.layers.0.mlp.experts.gate_up_proj",
+            "model.layers.0.mlp.experts.w1",
+            "model.language_model.layers.5.experts.down_proj",
+        ):
+            self.assertTrue(pq.is_moe_expert_3d_param_key(exp_key), msg=f"Expected 3D expert: {exp_key}")
+
+        for non_exp_key in (
+            "model.layers.0.router.per_expert_scale",
+            "model.layers.0.linear_attn.conv1d.weight",
+            "model.layers.0.attn_hyper_connection.hc_res",
+            "model.vision_tower.experts.gate_up_proj",
+            "lm_head.weight",
+            "model.layers.0.mlp.experts.bias",
+        ):
+            self.assertFalse(pq.is_moe_expert_3d_param_key(non_exp_key), msg=f"Unexpected 3D expert: {non_exp_key}")
+
     def test_bf16_round_to_nearest_even_and_non_finite_rejection(self) -> None:
         # Exact tie-to-even check: 1.0 + 2^-8 (midpoint between 1.0 [even LSB 0] and 1.0 + 2^-7) -> rounds to 1.0
         # 1.0 + 3*2^-8 (midpoint between 1.0 + 2^-7 [odd LSB 1] and 1.0 + 2^-6) -> rounds up to 1.0 + 2^-6
@@ -803,6 +905,195 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             oob.write_bytes(bytes(hdr2) + b"\x00" * 32)
             with self.assertRaisesRegex(ValueError, "exceeds file size"):
                 pq.parse_gguf_tensors(oob)
+
+    def test_qwen4_gdn_qsa_hc_indexer_gguf_rmsnorm_patch_and_per_key_offsets(self) -> None:
+        script = str(TRAIN_DIR / "polish_quantized_kl.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "qwen4_35b_synth_q4.gguf"
+            dst = root / "qwen4_35b_synth_q4_polished.gguf"
+            ov = root / "qwen4_rmsnorm_ov.safetensors"
+            offsets_json = root / "qwen4_offsets.json"
+
+            q4_exps = hashlib.sha512(b"qwen4_moe_exps_3d_q4k").digest() * 4
+            q4_ssm = hashlib.sha512(b"qwen4_gdn_ssm_in_q4k").digest() * 2
+            router_f32 = pq.encode_float_bytes(np.linspace(-0.2, 0.2, 32, dtype=np.float32), "F32")
+
+            _build_synthetic_gguf(
+                src,
+                [
+                    ("blk.0.ffn_gate_up_exps.weight", [64, 64, 4], 12, q4_exps),
+                    ("blk.0.ffn_gate_inp.weight", [8, 4], pq.GGML_TYPE_F32, router_f32),
+                    ("blk.0.ssm_in.weight", [64, 32], 12, q4_ssm),
+                    ("blk.0.hc_attn_norm.weight", [16], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(16), "F32")),
+                    ("blk.0.hc_ffn_norm.weight", [16], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(16), "F32")),
+                    ("blk.0.ssm_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("blk.1.attn_q_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("blk.1.attn_k_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("blk.1.indexer.q_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("blk.1.indexer.k_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("output_hc_norm.weight", [16], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(16), "F32")),
+                    ("ple.norm_key.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("ple.norm_query.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("ple.norm_conv.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("nextn_hc_head.hc_norm.weight", [16], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(16), "F32")),
+                ],
+                kv_entries=[("general.architecture", pq.GGUF_TYPE_STRING, "qwen4")],
+            )
+
+            # HF Qwen4 overlay: 2D [4, 4] hyper-connection norms + 1D GDN/QSA/Indexer/PLE norms
+            hc_attn_new = np.linspace(0.5, 1.25, 16, dtype=np.float32).reshape(4, 4)
+            hc_ffn_new = np.linspace(0.4, 1.15, 16, dtype=np.float32).reshape(4, 4)
+            out_hc_new = np.linspace(2.0, 4.0, 16, dtype=np.float32).reshape(4, 4)
+            nextn_hc_new = np.linspace(0.8, 1.4, 16, dtype=np.float32).reshape(4, 4)
+            ssm_new = np.linspace(0.85, 1.15, 8, dtype=np.float32)
+            q_new = np.linspace(1.0, 1.5, 8, dtype=np.float32)
+            k_new = np.linspace(0.9, 1.4, 8, dtype=np.float32)
+            idx_q_new = np.linspace(0.7, 1.2, 8, dtype=np.float32)
+            idx_k_new = np.linspace(0.6, 1.1, 8, dtype=np.float32)
+            ple_k_new = np.linspace(0.95, 1.05, 8, dtype=np.float32)
+            ple_q_new = np.linspace(1.05, 1.15, 8, dtype=np.float32)
+            ple_c_new = np.linspace(0.9, 1.0, 8, dtype=np.float32)
+
+            pq.save_safetensors_float_dict(
+                ov,
+                {
+                    "model.layers.0.attn_hyper_connection.hc_norm.weight": hc_attn_new,
+                    "model.layers.0.mlp_hyper_connection.hc_norm.weight": hc_ffn_new,
+                    "model.layers.0.linear_attn.norm.weight": ssm_new,
+                    "model.layers.1.self_attn.q_norm.weight": q_new,
+                    "model.layers.1.self_attn.k_norm.weight": k_new,
+                    "model.layers.1.self_attn.indexer.q_layernorm.weight": idx_q_new,
+                    "model.layers.1.self_attn.indexer.k_layernorm.weight": idx_k_new,
+                    "model.hyper_connection_mixer.hc_norm.weight": out_hc_new,
+                    "model.per_layer_embedding.norm_key.weight": ple_k_new,
+                    "model.per_layer_embedding.norm_query.weight": ple_q_new,
+                    "model.per_layer_embedding.norm_conv.weight": ple_c_new,
+                    "nextn_hc_head.hc_norm.weight": nextn_hc_new,
+                },
+                dtype_name="F32",
+            )
+
+            # Per-key offset overrides: apply +1.0 to blk.0.hc_attn_norm and output_hc_norm, keep ssm_norm at 0.0
+            offsets_json.write_text(
+                json.dumps(
+                    {
+                        "model.layers.0.attn_hyper_connection.hc_norm.weight": 1.0,
+                        "output_hc_norm.weight": 1.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # --report-out collision with --norm-weight-offsets must fail closed
+            col = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "apply-rmsnorm",
+                    "--overlay",
+                    str(ov),
+                    "--src",
+                    str(src),
+                    "--dst",
+                    str(dst),
+                    "--norm-weight-offsets",
+                    str(offsets_json),
+                    "--report-out",
+                    str(offsets_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(col.returncode, 1)
+            self.assertIn("collides", col.stderr)
+            self.assertFalse(dst.exists())
+
+            res = pq.apply_rmsnorm_overlay(
+                ov, src, dst, norm_weight_offsets_path=offsets_json
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["patched_count"], 12)
+            self.assertEqual(res["unchanged_tensors_verified"], 3)
+            self.assertTrue(res["non_rmsnorm_bit_identical"])
+            self.assertTrue(res["patched_payloads_verified"])
+
+            parsed_before = pq.parse_gguf_tensors(src)
+            parsed_after = pq.parse_gguf_tensors(dst)
+            with open(src, "rb") as f_src, open(dst, "rb") as f_dst:
+                # Quantized MoE 3D experts, MoE router, and GDN SSM weights MUST be 100% bit-identical
+                for untouched in (
+                    "blk.0.ffn_gate_up_exps.weight",
+                    "blk.0.ffn_gate_inp.weight",
+                    "blk.0.ssm_in.weight",
+                ):
+                    tb = parsed_before["tensors"][untouched]
+                    ta = parsed_after["tensors"][untouched]
+                    self.assertEqual(
+                        pq._hash_file_slice(f_src, tb["abs_start"], tb["slot_bytes"]),
+                        pq._hash_file_slice(f_dst, ta["abs_start"], ta["slot_bytes"]),
+                    )
+
+                # Verify exact patched payloads (including +1.0 per-key offsets and 0.0 ssm_norm)
+                t_hc = parsed_after["tensors"]["blk.0.hc_attn_norm.weight"]
+                f_dst.seek(t_hc["abs_start"])
+                np.testing.assert_allclose(
+                    pq.decode_float_bytes(f_dst.read(16 * 4), "F32", [16]),
+                    hc_attn_new.reshape(-1) + 1.0,
+                )
+                t_ohc = parsed_after["tensors"]["output_hc_norm.weight"]
+                f_dst.seek(t_ohc["abs_start"])
+                np.testing.assert_allclose(
+                    pq.decode_float_bytes(f_dst.read(16 * 4), "F32", [16]),
+                    out_hc_new.reshape(-1) + 1.0,
+                )
+                t_ssm = parsed_after["tensors"]["blk.0.ssm_norm.weight"]
+                f_dst.seek(t_ssm["abs_start"])
+                np.testing.assert_allclose(
+                    pq.decode_float_bytes(f_dst.read(8 * 4), "F32", [8]),
+                    ssm_new,
+                )
+
+            # Fail closed: 2D non-HC norm is still rejected
+            ov_bad2d = root / "bad2d.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_bad2d, {"model.layers.0.linear_attn.norm.weight": np.ones((2, 4), dtype=np.float32)}, dtype_name="F32"
+            )
+            with self.assertRaisesRegex(ValueError, "must be <= 1D"):
+                pq.apply_rmsnorm_overlay(ov_bad2d, src, root / "bad2d_out.gguf")
+
+            # Fail closed: targeting 2D F32 MoE router via custom --name-map is rejected
+            ov_r = root / "ov_r.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_r, {"model.layers.0.linear_attn.norm.weight": np.ones(32, dtype=np.float32)}, dtype_name="F32"
+            )
+            nmap_r = root / "nmap_r.json"
+            nmap_r.write_text(
+                json.dumps({"model.layers.0.linear_attn.norm.weight": "blk.0.ffn_gate_inp.weight"}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "exceeding max ndim 1"):
+                pq.apply_rmsnorm_overlay(ov_r, src, root / "bad_r.gguf", name_map_path=nmap_r)
+
+            # Fail closed: unknown typo key or conflicting overlay/target keys in --norm-weight-offsets
+            bad_off_typo = root / "bad_off_typo.json"
+            bad_off_typo.write_text(json.dumps({"blk.0.hc_atn_norm.weight": 1.0}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "did not match any patched tensor"):
+                pq.apply_rmsnorm_overlay(ov, src, root / "bad_typo.gguf", norm_weight_offsets_path=bad_off_typo)
+
+            bad_off_conflict = root / "bad_off_conflict.json"
+            bad_off_conflict.write_text(
+                json.dumps(
+                    {
+                        "model.layers.0.attn_hyper_connection.hc_norm.weight": 1.0,
+                        "blk.0.hc_attn_norm.weight": 0.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Conflicting --norm-weight-offsets"):
+                pq.apply_rmsnorm_overlay(ov, src, root / "bad_conf.gguf", norm_weight_offsets_path=bad_off_conflict)
 
 
 class TestVerifyArtifactsRoundTrip(unittest.TestCase):
@@ -1327,6 +1618,356 @@ class TestLivePyTorchKlPolish(unittest.TestCase):
             self.assertEqual(patch_res["status"], "ok")
             self.assertEqual(patch_res["patched_count"], 7)
             self.assertTrue(patch_res["non_rmsnorm_bit_identical"])
+
+    def test_frozen_int4_expert_3d_parity_indexing_gradcheck_and_torch_function(self) -> None:
+        import torch
+        import torch.nn.functional as F
+
+        tp = pq._build_torch_primitives()
+        torch.manual_seed(31)
+        w3d = torch.randn(4, 12, 64, dtype=torch.float32)
+        w3d[1].zero_()
+
+        # Torch vs NumPy 3D packing parity
+        qp_t, sc_t = tp["pack_weight_int4_g32_3d_torch"](w3d, group_size=32, expert_chunk=2)
+        qp_n, sc_n = pq.pack_weight_int4_g32_3d_numpy(w3d.numpy(), group_size=32)
+        np.testing.assert_array_equal(qp_t.numpy(), qp_n)
+        np.testing.assert_array_equal(sc_t.numpy(), sc_n)
+
+        # Exact torch.autograd.gradcheck in float64 on _FrozenInt4DequantFn (2D single expert & 3D batch)
+        sm64 = torch.ones(4, 12, 2, dtype=torch.float64, requires_grad=True)
+        self.assertTrue(
+            torch.autograd.gradcheck(
+                lambda s: tp["_FrozenInt4DequantFn"].apply(s, qp_t, sc_t, 32, 32, torch.float64),
+                (sm64,),
+                eps=1e-6,
+                atol=1e-5,
+            )
+        )
+        sm64_single = torch.ones(12, 2, dtype=torch.float64, requires_grad=True)
+        self.assertTrue(
+            torch.autograd.gradcheck(
+                lambda s: tp["_FrozenInt4DequantFn"].apply(s, qp_t[2], sc_t[2], 32, 32, torch.float64),
+                (sm64_single,),
+                eps=1e-6,
+                atol=1e-5,
+            )
+        )
+
+        # FrozenInt4Expert3D metadata, lazy indexing forms, __torch_function__, and gradient parity
+        for compute_dt, tol_y, tol_g in ((torch.float32, 1e-5, 1e-4), (torch.bfloat16, 2e-2, 5e-2)):
+            mod = tp["FrozenInt4Expert3D"](
+                w3d.to(compute_dt), group_size=32, scale_block_size=32, train_scales=True, compute_dtype=compute_dt
+            )
+            self.assertEqual(tuple(mod.shape), (4, 12, 64))
+            self.assertEqual(mod.ndim, 3)
+            self.assertEqual(mod.dim(), 3)
+            self.assertEqual(mod.size(1), 12)
+            self.assertEqual(len(mod), 4)
+            self.assertEqual(mod.numel(), 4 * 12 * 64)
+            self.assertEqual(mod.dtype, compute_dt)
+            self.assertFalse(mod.q_packed.requires_grad)
+            self.assertFalse(mod.base_scale_f16.requires_grad)
+
+            # Reference full dequantized weights with separate scale_mult parameter
+            sm_ref = mod.scale_mult.detach().clone().requires_grad_(True)
+            w0_ref = tp["unpack_weight_base_nd_torch"](mod.q_packed, mod.base_scale_f16, 32, compute_dt)
+            w_ref = (w0_ref.view(4, 12, 2, 32) * sm_ref.to(compute_dt).unsqueeze(-1)).view(4, 12, 64)
+
+            # 1. Single expert int index + F.linear (Gemma-4 / Qwen4 hot path)
+            x = torch.randn(3, 64, dtype=compute_dt)
+            y_mod = F.linear(x, mod[2]) + F.linear(x, mod[-1])
+            y_ref = F.linear(x, w_ref[2]) + F.linear(x, w_ref[-1])
+            self.assertLess((y_mod.float() - y_ref.float()).abs().max().item(), tol_y)
+
+            # 2. Duplicate 1D index tensor + slice + tuple slice + bool mask + paired advanced indexing
+            dup_ids = torch.tensor([2, 0, 2], dtype=torch.long)
+            y_dup = mod[dup_ids].mean() + mod[0:2, :6].mean() + mod[torch.tensor([True, False, True, False])].mean()
+            y_dup_ref = w_ref[dup_ids].mean() + w_ref[0:2, :6].mean() + w_ref[torch.tensor([True, False, True, False])].mean()
+            self.assertLess((y_dup.float() - y_dup_ref.float()).abs().max().item(), tol_y * 5)
+
+            e_ids = torch.tensor([0, 2, 3])
+            r_ids = torch.tensor([1, 4, 7])
+            self.assertEqual(tuple(mod[e_ids, r_ids].shape), (3, 64))
+            self.assertLess((mod[e_ids, r_ids].float() - w_ref[e_ids, r_ids].float()).abs().max().item(), tol_y)
+
+            # 3. Direct __torch_function__ (torch.bmm)
+            xb = torch.randn(4, 2, 64, dtype=compute_dt)
+            yb_mod = torch.bmm(xb, mod.transpose(1, 2))
+            yb_ref = torch.bmm(xb, w_ref.transpose(1, 2))
+            self.assertLess((yb_mod.float() - yb_ref.float()).abs().max().item(), tol_y * 10)
+
+            # 4. Exact gradient parity through duplicate indices + F.linear + bmm
+            (y_mod.float().pow(2).mean() + y_dup.float() + yb_mod.float().mean()).backward()
+            (y_ref.float().pow(2).mean() + y_dup_ref.float() + yb_ref.float().mean()).backward()
+            if compute_dt == torch.float32:
+                self.assertLess((mod.scale_mult.grad.float() - sm_ref.grad.float()).abs().max().item(), tol_g)
+            else:
+                torch.testing.assert_close(
+                    mod.scale_mult.grad.float(), sm_ref.grad.float(), rtol=3e-2, atol=2e-2
+                )
+
+            # Ensure nn.Module.to(device) works cleanly without breaking module contract
+            mod.to(device="cpu")
+            self.assertEqual(mod.device.type, "cpu")
+
+    def test_synthetic_3d_moe_transformer_polish_excludes_routers_and_preserves_bitstream(self) -> None:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        tp = pq._build_torch_primitives()
+
+        class TinyRMSNorm(nn.Module):
+            def __init__(self, dim: int, eps: float = 1e-6):
+                super().__init__()
+                self.eps = eps
+                self.weight = nn.Parameter(torch.ones(dim))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                var = x.float().pow(2).mean(dim=-1, keepdim=True)
+                return (x.float() * torch.rsqrt(var + self.eps) * self.weight.float()).to(x.dtype)
+
+        class TinyRMSNormGated(nn.Module):
+            """2-arg gated RMSNorm matching Qwen4 GDN `linear_attn.norm(x, gate)`."""
+
+            def __init__(self, dim: int, eps: float = 1e-6):
+                super().__init__()
+                self.eps = eps
+                self.weight = nn.Parameter(torch.ones(dim))
+
+            def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+                var = x.float().pow(2).mean(dim=-1, keepdim=True)
+                normed = x.float() * torch.rsqrt(var + self.eps) * self.weight.float()
+                return (normed * F.silu(gate.float())).to(x.dtype)
+
+        class Tiny3DMoEExperts(nn.Module):
+            def __init__(self, n_experts: int, dim: int, inter: int):
+                super().__init__()
+                self.gate_up_proj = nn.Parameter(torch.randn(n_experts, 2 * inter, dim) * 0.25)
+                self.down_proj = nn.Parameter(torch.randn(n_experts, dim, inter) * 0.25)
+
+            def forward(self, x: torch.Tensor, top_k_idx: torch.Tensor, top_k_w: torch.Tensor) -> torch.Tensor:
+                # x: [B, T, D], top_k_idx: [B, T, K], top_k_w: [B, T, K]
+                flat_x = x.reshape(-1, x.shape[-1])
+                flat_idx = top_k_idx.reshape(-1, top_k_idx.shape[-1])
+                flat_w = top_k_w.reshape(-1, top_k_w.shape[-1])
+                out = torch.zeros_like(flat_x)
+                for e in range(len(self.gate_up_proj)):
+                    mask = flat_idx == e
+                    if not mask.any():
+                        continue
+                    tok_pos, k_pos = torch.where(mask)
+                    gu = F.linear(flat_x[tok_pos], self.gate_up_proj[e])
+                    g, u = gu.chunk(2, dim=-1)
+                    e_out = F.linear(F.silu(g) * u, self.down_proj[e])
+                    out.index_add_(0, tok_pos, (e_out * flat_w[tok_pos, k_pos].unsqueeze(-1)).to(out.dtype))
+                return out.view_as(x)
+
+        class Tiny3DMoEBlock(nn.Module):
+            def __init__(self, dim: int = 64, inter: int = 64, n_experts: int = 4):
+                super().__init__()
+                self.input_layernorm = TinyRMSNorm(dim)
+                self.linear_attn = nn.Module()
+                self.linear_attn.in_proj = nn.Linear(dim, dim * 2, bias=False)
+                self.linear_attn.norm = TinyRMSNormGated(dim)
+                self.linear_attn.out_proj = nn.Linear(dim, dim, bias=False)
+                self.post_attention_layernorm = TinyRMSNorm(dim)
+                # Explicit MoE routers (both `router.proj` and `mlp.gate` / `shared_expert_gate` styles)
+                self.router = nn.Module()
+                self.router.proj = nn.Linear(dim, n_experts, bias=False)
+                self.mlp = nn.Module()
+                self.mlp.gate = nn.Linear(dim, n_experts, bias=False)
+                self.mlp.shared_expert_gate = nn.Linear(dim, 1, bias=False)
+                self.mlp.shared_expert = nn.Module()
+                self.mlp.shared_expert.gate_proj = nn.Linear(dim, inter, bias=False)
+                self.mlp.shared_expert.down_proj = nn.Linear(inter, dim, bias=False)
+                self.mlp.experts = Tiny3DMoEExperts(n_experts, dim, inter)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = self.input_layernorm(x)
+                v, g = self.linear_attn.in_proj(h).chunk(2, dim=-1)
+                x = x + self.linear_attn.out_proj(self.linear_attn.norm(v, g))
+                h2 = self.post_attention_layernorm(x)
+                router_logits = 0.5 * (self.router.proj(h2) + self.mlp.gate(h2))
+                probs = F.softmax(router_logits.float(), dim=-1)
+                top_w, top_idx = torch.topk(probs, k=2, dim=-1)
+                top_w = top_w / top_w.sum(dim=-1, keepdim=True)
+                moe_out = self.mlp.experts(h2, top_idx, top_w.to(h2.dtype))
+                sh_gate = torch.sigmoid(self.mlp.shared_expert_gate(h2))
+                sh_out = self.mlp.shared_expert.down_proj(F.silu(self.mlp.shared_expert.gate_proj(h2))) * sh_gate
+                return x + moe_out + sh_out
+
+        class Tiny3DMoECausalLM(nn.Module):
+            def __init__(self, vocab: int = 64, dim: int = 64, inter: int = 64, n_layers: int = 2):
+                super().__init__()
+                self.config = type("Cfg", (), {})()
+                self.model = nn.Module()
+                self.model.embed_tokens = nn.Embedding(vocab, dim)
+                self.model.layers = nn.ModuleList([Tiny3DMoEBlock(dim, inter, n_experts=4) for _ in range(n_layers)])
+                self.model.norm = TinyRMSNorm(dim)
+                self.lm_head = nn.Linear(dim, vocab, bias=False)
+                self.lm_head.weight = self.model.embed_tokens.weight
+
+            def forward_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
+                h = self.model.embed_tokens(input_ids)
+                for layer in self.model.layers:
+                    h = layer(h)
+                return self.model.norm(h)
+
+        def _make_moe(seed: int = 99) -> nn.Module:
+            torch.manual_seed(seed)
+            m = Tiny3DMoECausalLM()
+            with torch.no_grad():
+                for name, p in m.named_parameters():
+                    if "embed_tokens" in name or pq.is_moe_router_key(name):
+                        continue
+                    if p.ndim >= 2:
+                        p.mul_(2.5)
+                        p[..., 0].mul_(4.0)
+            return m
+
+        rng = np.random.default_rng(4242)
+        seen: set[Tuple[int, ...]] = set()
+        seqs: List[List[int]] = []
+        while len(seqs) < 56:
+            tok = int(rng.integers(0, 16))
+            s = [tok]
+            for _ in range(23):
+                tok = int((tok * 5 + 3 + int(rng.integers(0, 3))) % 64)
+                s.append(tok)
+            k = tuple(s)
+            if k not in seen:
+                seen.add(k)
+                seqs.append(s)
+        calib_seqs, eval_seqs = seqs[:40], seqs[40:]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_moe = root / "moe_scale_plus_rmsnorm"
+            m_moe = _make_moe(seed=99)
+            rep = tp["polish_quantized_model"](
+                m_moe,
+                calib_seqs,
+                eval_seqs,
+                mode="scale_plus_rmsnorm",
+                group_size=32,
+                scale_block_size=64,
+                steps=25,
+                grad_accum=4,
+                lr=5e-3,
+                lr_norms=3e-3,
+                dtype="bf16",
+                overlay_dtype="fp16",
+                device="cpu",
+                seed=13,
+                chunk_tokens=16,
+                eval_every=25,
+                output_dir=out_moe,
+                save_format="safetensors",
+                model_label="tiny-3d-moe-test",
+            )
+
+            # 1. Verify 3D MoE experts quantized & routers strictly excluded
+            qmeta = rep["quant_meta"]
+            self.assertEqual(qmeta["expert_3d_tensors_quantized"], 4)
+            self.assertEqual(qmeta["expert_3d_matrices_quantized"], 16)
+            for bid in (0, 1):
+                self.assertIn(f"model.layers.{bid}.router.proj", qmeta["excluded_router_layers"])
+                self.assertIn(f"model.layers.{bid}.mlp.gate", qmeta["excluded_router_layers"])
+                self.assertIn(f"model.layers.{bid}.mlp.shared_expert_gate", qmeta["excluded_router_layers"])
+                self.assertIsInstance(m_moe.model.layers[bid].router.proj, nn.Linear)
+                self.assertIsInstance(m_moe.model.layers[bid].mlp.gate, nn.Linear)
+                self.assertIsInstance(m_moe.model.layers[bid].mlp.shared_expert_gate, nn.Linear)
+                self.assertIsInstance(m_moe.model.layers[bid].mlp.shared_expert.gate_proj, tp["FrozenInt4Linear"])
+                self.assertIsInstance(m_moe.model.layers[bid].mlp.experts.gate_up_proj, tp["FrozenInt4Expert3D"])
+                self.assertIsInstance(m_moe.model.layers[bid].mlp.experts.down_proj, tp["FrozenInt4Expert3D"])
+
+            # 2. Verify overlay contains 3D expert scale_mult + gated norm weights, zero router weights
+            self.assertIn("model.layers.0.mlp.experts.gate_up_proj.scale_mult", rep["tensor_specs"])
+            self.assertIn("model.layers.0.mlp.experts.down_proj.scale_mult", rep["tensor_specs"])
+            self.assertIn("model.layers.0.linear_attn.norm.weight", rep["tensor_specs"])
+            self.assertFalse(any(pq.is_moe_router_key(k) for k in rep["tensor_specs"]))
+
+            # 3. Verify frozen bitstream & base-scale immutability + KL recovery + offline verify
+            self.assertTrue(rep["bitstream_immutable"])
+            self.assertTrue(rep["base_scale_immutable"])
+            self.assertLess(rep["kl_after"], rep["kl_before"])
+            self.assertGreater(rep["kl_reduction_pct"], 5.0)
+
+            ver = pq.verify_polish_artifacts(
+                out_moe / "polish_report.json",
+                expected_bitstream_sha256=rep["bitstream_sha256"],
+            )
+            self.assertEqual(ver["status"], "ok")
+
+            # 4. Reload serialized FP16 overlay onto a freshly quantized 3D MoE model & confirm parity!
+            m_fresh = _make_moe(seed=99)
+            m_fresh.to(device="cpu", dtype=torch.bfloat16)
+            h_teacher_eval, _, _ = tp["precompute_teacher_hiddens"](
+                m_fresh, eval_seqs, device="cpu", cache_dtype=torch.bfloat16, compute_nll=False, chunk_tokens=16
+            )
+            tp["quantize_model_linears_in_place"](
+                m_fresh, group_size=32, scale_block_size=64, train_scales=True, compute_dtype=torch.bfloat16
+            )
+            self.assertEqual(tp["hash_model_int4_bitstream"](m_fresh), rep["bitstream_sha256"])
+            self.assertEqual(tp["hash_model_base_scales"](m_fresh), rep["base_scale_sha256"])
+            ov_arrays, _, _ = pq.load_overlay_as_numpy(out_moe / "overlay.safetensors")
+            loaded = 0
+            loaded_norms: set[str] = set()
+            with torch.no_grad():
+                for pname, p in m_fresh.named_parameters():
+                    if pname in ov_arrays:
+                        if not pq.is_scale_mult_key(pname):
+                            p.data = p.data.float()
+                            loaded_norms.add(pname)
+                        p.copy_(torch.from_numpy(ov_arrays[pname]).to(device=p.device, dtype=p.dtype))
+                        loaded += 1
+            self.assertEqual(loaded, len(ov_arrays))
+            patched_norms = tp["_wrap_fp32_norm_modules"](m_fresh, loaded_norms)
+            try:
+                ev_reload = tp["evaluate_student_against_teacher"](
+                    m_fresh, eval_seqs, h_teacher_eval, device="cpu", compute_dtype=torch.bfloat16, chunk_tokens=16
+                )
+            finally:
+                for mod, orig_fwd in patched_norms:
+                    mod.forward = orig_fwd
+            self.assertLess(abs(ev_reload["full_vocab_kl"] - rep["kl_after"]), 0.05)
+
+            # 5. Also verify rmsnorm_only mode on the same 3D-MoE model (scale_param_count == 0, immutable bitstream)
+            out_moe_norm = root / "moe_rmsnorm_only"
+            m_moe_norm = _make_moe(seed=99)
+            rep_norm = tp["polish_quantized_model"](
+                m_moe_norm,
+                calib_seqs,
+                eval_seqs,
+                mode="rmsnorm_only",
+                group_size=32,
+                scale_block_size=64,
+                steps=20,
+                grad_accum=4,
+                lr=3e-3,
+                dtype="bf16",
+                overlay_dtype="fp16",
+                device="cpu",
+                seed=13,
+                chunk_tokens=16,
+                eval_every=20,
+                output_dir=out_moe_norm,
+                save_format="safetensors",
+                model_label="tiny-3d-moe-rmsnorm-only",
+            )
+            self.assertEqual(rep_norm["scale_param_count"], 0)
+            self.assertEqual(rep_norm["bitstream_sha256"], rep["bitstream_sha256"])
+            self.assertTrue(rep_norm["bitstream_immutable"])
+            self.assertLess(rep_norm["kl_after"], rep_norm["kl_before"])
+            self.assertEqual(
+                pq.verify_polish_artifacts(
+                    out_moe_norm / "polish_report.json",
+                    expected_bitstream_sha256=rep["bitstream_sha256"],
+                )["status"],
+                "ok",
+            )
 
 
 if __name__ == "__main__":
