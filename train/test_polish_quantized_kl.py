@@ -428,6 +428,10 @@ class TestInt4BitstreamAndFloatCodec(unittest.TestCase):
             "model.layers.0.router",
             "model.layers.0.router.proj",
             "model.layers.0.router.proj.weight",
+            "model.layers.0.mlp.router_proj",
+            "model.layers.0.mlp.router_gate",
+            "model.layers.0.mlp.router_linear",
+            "model.layers.0.moe_router",
             "model.layers.0.mlp.gate",
             "model.layers.0.mlp.gate.weight",
             "model.layers.0.mlp.shared_expert_gate",
@@ -445,6 +449,8 @@ class TestInt4BitstreamAndFloatCodec(unittest.TestCase):
             "model.layers.0.mlp.shared_expert.gate_proj",
             "model.layers.0.mlp.experts.gate_up_proj",
             "model.layers.0.mlp.experts.down_proj",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_gate_up_exps.weight",
             "model.layers.0.self_attn.q_proj",
         ):
             self.assertFalse(pq.is_moe_router_key(non_router), msg=f"Unexpected router: {non_router}")
@@ -617,8 +623,8 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             dst = root / "bolt_q4_polished.gguf"
             ov_path = root / "rmsnorm_overlay.safetensors"
 
-            q4k_payload = hashlib.sha512(b"q4k_block_payload").digest() * 4  # 256 B quantized weight
-            iq4xs_payload = hashlib.sha512(b"iq4xs_block_payload").digest() * 3  # 192 B quantized weight
+            q4k_payload = (hashlib.sha512(b"q4k_block_payload").digest() * 5)[:288]  # 2 x 144 B Q4_K blocks ([256, 2])
+            iq4xs_payload = (hashlib.sha512(b"iq4xs_block_payload").digest() * 5)[:272]  # 2 x 136 B IQ4_XS blocks ([256, 2])
             old_attn_norm = pq.encode_float_bytes(np.ones(8, dtype=np.float32), "F32")
             old_post_attn = pq.encode_float_bytes(np.ones(8, dtype=np.float32), "F16")
             old_ffn_norm = pq.encode_float_bytes(np.ones(8, dtype=np.float32), "BF16")
@@ -628,11 +634,11 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             _build_synthetic_gguf(
                 src,
                 [
-                    ("blk.0.attn_q.weight", [64, 64], 12, q4k_payload),  # GGML_TYPE_Q4_K = 12
+                    ("blk.0.attn_q.weight", [256, 2], 12, q4k_payload),  # GGML_TYPE_Q4_K = 12 (288 B)
                     ("blk.0.attn_norm.weight", [8], pq.GGML_TYPE_F32, old_attn_norm),
                     ("blk.0.post_attention_norm.weight", [8], pq.GGML_TYPE_F16, old_post_attn),
                     ("blk.0.ffn_norm.weight", [8], pq.GGML_TYPE_BF16, old_ffn_norm),
-                    ("blk.0.ffn_gate.weight", [64, 64], 23, iq4xs_payload),  # GGML_TYPE_IQ4_XS = 23
+                    ("blk.0.ffn_gate.weight", [256, 2], 23, iq4xs_payload),  # GGML_TYPE_IQ4_XS = 23 (272 B)
                     ("blk.0.layer_output_scale", [1], pq.GGML_TYPE_F32, old_layer_scale),
                     ("output_norm.weight", [8], pq.GGML_TYPE_F32, old_out_norm),
                 ],
@@ -727,7 +733,7 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             _build_synthetic_gguf(
                 src,
                 [
-                    ("blk.0.attn_q.weight", [32, 32], 12, b"\x55" * 128),
+                    ("blk.0.attn_q.weight", [256, 1], 12, b"\x55" * 144),
                     ("blk.0.attn_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                     ("blk.0.ffn_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                 ],
@@ -779,7 +785,7 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             _build_synthetic_gguf(
                 gguf_src,
                 [
-                    ("blk.0.attn_q.weight", [32, 32], 12, b"\xaa" * 64),
+                    ("blk.0.attn_q.weight", [256, 1], 12, b"\xaa" * 144),
                     ("blk.0.attn_norm.weight", [4], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(4), "F32")),
                     ("blk.0.layer_output_scale.weight", [1], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(1), "F32")),
                 ],
@@ -915,37 +921,38 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             ov = root / "qwen4_rmsnorm_ov.safetensors"
             offsets_json = root / "qwen4_offsets.json"
 
-            q4_exps = hashlib.sha512(b"qwen4_moe_exps_3d_q4k").digest() * 4
-            q4_ssm = hashlib.sha512(b"qwen4_gdn_ssm_in_q4k").digest() * 2
+            q4_exps = (hashlib.sha512(b"qwen4_moe_exps_3d_q4k").digest() * 5)[:288]  # Q4_K [256, 1, 2] = 288 B
+            q4_ssm = (hashlib.sha512(b"qwen4_gdn_ssm_in_q4k").digest() * 3)[:144]   # Q4_K [256, 1] = 144 B
             router_f32 = pq.encode_float_bytes(np.linspace(-0.2, 0.2, 32, dtype=np.float32), "F32")
 
             _build_synthetic_gguf(
                 src,
                 [
-                    ("blk.0.ffn_gate_up_exps.weight", [64, 64, 4], 12, q4_exps),
+                    ("blk.0.ffn_gate_up_exps.weight", [256, 1, 2], 12, q4_exps),
                     ("blk.0.ffn_gate_inp.weight", [8, 4], pq.GGML_TYPE_F32, router_f32),
-                    ("blk.0.ssm_in.weight", [64, 32], 12, q4_ssm),
-                    ("blk.0.hc_attn_norm.weight", [16], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(16), "F32")),
-                    ("blk.0.hc_ffn_norm.weight", [16], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(16), "F32")),
+                    ("blk.0.ssm_in.weight", [256, 1], 12, q4_ssm),
+                    ("blk.0.hc_attn_norm.weight", [12], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(12), "F32")),
+                    ("blk.0.hc_ffn_norm.weight", [6, 2], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(12), "F32")),
                     ("blk.0.ssm_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                     ("blk.1.attn_q_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                     ("blk.1.attn_k_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                     ("blk.1.indexer.q_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                     ("blk.1.indexer.k_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
-                    ("output_hc_norm.weight", [16], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(16), "F32")),
+                    ("output_hc_norm.weight", [12], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(12), "F32")),
                     ("ple.norm_key.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                     ("ple.norm_query.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                     ("ple.norm_conv.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
-                    ("nextn_hc_head.hc_norm.weight", [16], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(16), "F32")),
+                    ("nextn_hc_head.hc_norm.weight", [6, 2], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(12), "F32")),
                 ],
                 kv_entries=[("general.architecture", pq.GGUF_TYPE_STRING, "qwen4")],
             )
 
-            # HF Qwen4 overlay: 2D [4, 4] hyper-connection norms + 1D GDN/QSA/Indexer/PLE norms
-            hc_attn_new = np.linspace(0.5, 1.25, 16, dtype=np.float32).reshape(4, 4)
-            hc_ffn_new = np.linspace(0.4, 1.15, 16, dtype=np.float32).reshape(4, 4)
-            out_hc_new = np.linspace(2.0, 4.0, 16, dtype=np.float32).reshape(4, 4)
-            nextn_hc_new = np.linspace(0.8, 1.4, 16, dtype=np.float32).reshape(4, 4)
+            # HF Qwen4 overlay: non-square 2D [2, 6] HC norms (testing both 1D [12] and GGML 2D [6, 2]!)
+            # plus 1D GDN/QSA/Indexer and per-layer `model.layers.1.ple.norm_*` keys!
+            hc_attn_new = np.linspace(0.5, 1.25, 12, dtype=np.float32).reshape(2, 6)
+            hc_ffn_new = np.linspace(0.4, 1.15, 12, dtype=np.float32).reshape(2, 6)
+            out_hc_new = np.linspace(2.0, 4.0, 12, dtype=np.float32).reshape(2, 6)
+            nextn_hc_new = np.linspace(0.8, 1.4, 12, dtype=np.float32).reshape(2, 6)
             ssm_new = np.linspace(0.85, 1.15, 8, dtype=np.float32)
             q_new = np.linspace(1.0, 1.5, 8, dtype=np.float32)
             k_new = np.linspace(0.9, 1.4, 8, dtype=np.float32)
@@ -966,9 +973,9 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
                     "model.layers.1.self_attn.indexer.q_layernorm.weight": idx_q_new,
                     "model.layers.1.self_attn.indexer.k_layernorm.weight": idx_k_new,
                     "model.hyper_connection_mixer.hc_norm.weight": out_hc_new,
-                    "model.per_layer_embedding.norm_key.weight": ple_k_new,
-                    "model.per_layer_embedding.norm_query.weight": ple_q_new,
-                    "model.per_layer_embedding.norm_conv.weight": ple_c_new,
+                    "model.layers.1.ple.norm_key.weight": ple_k_new,
+                    "model.layers.1.ple.norm_query.weight": ple_q_new,
+                    "model.layers.1.ple.norm_conv.weight": ple_c_new,
                     "nextn_hc_head.hc_norm.weight": nextn_hc_new,
                 },
                 dtype_name="F32",
@@ -1018,6 +1025,10 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             self.assertEqual(res["unchanged_tensors_verified"], 3)
             self.assertTrue(res["non_rmsnorm_bit_identical"])
             self.assertTrue(res["patched_payloads_verified"])
+            self.assertEqual(
+                res["norm_weight_offsets_applied"],
+                {"blk.0.hc_attn_norm.weight": 1.0, "output_hc_norm.weight": 1.0},
+            )
 
             parsed_before = pq.parse_gguf_tensors(src)
             parsed_after = pq.parse_gguf_tensors(dst)
@@ -1039,13 +1050,13 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
                 t_hc = parsed_after["tensors"]["blk.0.hc_attn_norm.weight"]
                 f_dst.seek(t_hc["abs_start"])
                 np.testing.assert_allclose(
-                    pq.decode_float_bytes(f_dst.read(16 * 4), "F32", [16]),
+                    pq.decode_float_bytes(f_dst.read(12 * 4), "F32", [12]),
                     hc_attn_new.reshape(-1) + 1.0,
                 )
                 t_ohc = parsed_after["tensors"]["output_hc_norm.weight"]
                 f_dst.seek(t_ohc["abs_start"])
                 np.testing.assert_allclose(
-                    pq.decode_float_bytes(f_dst.read(16 * 4), "F32", [16]),
+                    pq.decode_float_bytes(f_dst.read(12 * 4), "F32", [12]),
                     out_hc_new.reshape(-1) + 1.0,
                 )
                 t_ssm = parsed_after["tensors"]["blk.0.ssm_norm.weight"]
@@ -1055,6 +1066,99 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
                     ssm_new,
                 )
 
+            # P0-01 regression: mapping 2D [4, 8] HC overlay onto F32 router [8, 4] via --name-map MUST fail closed!
+            ov_hc_router = root / "ov_hc_router.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_hc_router,
+                {"model.layers.0.attn_hyper_connection.hc_norm.weight": np.ones((4, 8), dtype=np.float32)},
+                dtype_name="F32",
+            )
+            nmap_hc_router = root / "nmap_hc_router.json"
+            nmap_hc_router.write_text(
+                json.dumps({"model.layers.0.attn_hyper_connection.hc_norm.weight": "blk.0.ffn_gate_inp.weight"}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "MoE router tensor"):
+                pq.apply_rmsnorm_overlay(ov_hc_router, src, root / "bad_hc_r.gguf", name_map_path=nmap_hc_router)
+
+            # Also verify P0-01 on safetensors (router & multimodal target rejected even under --name-map)
+            st_r = root / "st_router.safetensors"
+            pq.save_safetensors_raw(
+                st_r,
+                {
+                    "model.layers.0.mlp.gate.weight": ("F32", [4, 8], pq.encode_float_bytes(np.ones((4, 8)), "F32")),
+                    "vision_tower.norm.weight": ("F32", [8], pq.encode_float_bytes(np.ones(8), "F32")),
+                    "model.layers.0.attn_hyper_connection.hc_norm.weight": ("F32", [2, 6], pq.encode_float_bytes(np.ones((2, 6)), "F32")),
+                },
+            )
+            nmap_st_r = root / "nmap_st_r.json"
+            nmap_st_r.write_text(
+                json.dumps({"model.layers.0.attn_hyper_connection.hc_norm.weight": "model.layers.0.mlp.gate.weight"}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "MoE router tensor"):
+                pq.apply_rmsnorm_overlay(ov_hc_router, st_r, root / "bad_st_r.safetensors", name_map_path=nmap_st_r)
+
+            ov_mm = root / "ov_mm.safetensors"
+            pq.save_safetensors_float_dict(ov_mm, {"model.norm.weight": np.ones(8, dtype=np.float32)}, dtype_name="F32")
+            nmap_mm = root / "nmap_mm.json"
+            nmap_mm.write_text(json.dumps({"model.norm.weight": "vision_tower.norm.weight"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "multimodal tensor"):
+                pq.apply_rmsnorm_overlay(ov_mm, st_r, root / "bad_mm.safetensors", name_map_path=nmap_mm)
+
+            # P0-02 regression: non-square 2D HC norm orientation validation (safetensors & GGUF)
+            ov_hc26 = root / "ov_hc26.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_hc26,
+                {"model.layers.0.attn_hyper_connection.hc_norm.weight": hc_attn_new},
+                dtype_name="F32",
+            )
+            # Safetensors exact [2, 6] succeeds and records applied offsets
+            ok_st26 = pq.apply_rmsnorm_overlay(ov_hc26, st_r, root / "ok_st26.safetensors", norm_weight_offset=0.5)
+            self.assertEqual(ok_st26["patched_count"], 1)
+            self.assertEqual(
+                ok_st26["norm_weight_offsets_applied"],
+                {"model.layers.0.attn_hyper_connection.hc_norm.weight": 0.5},
+            )
+            # Safetensors wrong 2D shapes ([6, 2] transposed, [3, 4] reshaped) fail closed
+            for bad_shape in ([6, 2], [3, 4]):
+                st_bad = root / f"st_bad_{bad_shape[0]}x{bad_shape[1]}.safetensors"
+                pq.save_safetensors_raw(
+                    st_bad,
+                    {
+                        "model.layers.0.attn_hyper_connection.hc_norm.weight": (
+                            "F32", bad_shape, pq.encode_float_bytes(np.ones(bad_shape), "F32")
+                        )
+                    },
+                )
+                with self.assertRaisesRegex(ValueError, "2D hyper-connection norm shape mismatch"):
+                    pq.apply_rmsnorm_overlay(ov_hc26, st_bad, root / "out_bad_st.safetensors")
+
+            # GGUF wrong 2D shapes ([2, 6] unreversed, [4, 3] reshaped) fail closed
+            for bad_dims in ([2, 6], [4, 3]):
+                gg_bad = root / f"gg_bad_{bad_dims[0]}x{bad_dims[1]}.gguf"
+                _build_synthetic_gguf(
+                    gg_bad,
+                    [("blk.0.hc_attn_norm.weight", bad_dims, pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(12), "F32"))],
+                )
+                with self.assertRaisesRegex(ValueError, "2D hyper-connection norm shape mismatch"):
+                    pq.apply_rmsnorm_overlay(ov_hc26, gg_bad, root / "out_bad_gg.gguf")
+
+            # P0-04 regression: GGUF with Q4_K [256] (144 B at offset 0) overlapping norm at offset 128 MUST fail closed!
+            gg_ovl = root / "overlap_q4k.gguf"
+            hdr_ov = bytearray(pq.GGUF_MAGIC + struct.pack("<IQQ", 3, 2, 1))
+            k_al = b"general.alignment"
+            hdr_ov.extend(struct.pack("<Q", len(k_al)) + k_al + struct.pack("<II", pq.GGUF_TYPE_UINT32, 32))
+            t1_n = b"blk.0.attn_q.weight"
+            hdr_ov.extend(struct.pack("<Q", len(t1_n)) + t1_n + struct.pack("<IQIQ", 1, 256, 12, 0))
+            t2_n = b"output_norm.weight"
+            hdr_ov.extend(struct.pack("<Q", len(t2_n)) + t2_n + struct.pack("<IQIQ", 1, 8, pq.GGML_TYPE_F32, 128))
+            while len(hdr_ov) % 32 != 0:
+                hdr_ov.append(0)
+            gg_ovl.write_bytes(bytes(hdr_ov) + b"\x00" * 256)
+            with self.assertRaisesRegex(ValueError, "exceeds available slot"):
+                pq.parse_gguf_tensors(gg_ovl)
+
             # Fail closed: 2D non-HC norm is still rejected
             ov_bad2d = root / "bad2d.safetensors"
             pq.save_safetensors_float_dict(
@@ -1063,18 +1167,21 @@ class TestSafetensorsAndGgufPatching(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must be <= 1D"):
                 pq.apply_rmsnorm_overlay(ov_bad2d, src, root / "bad2d_out.gguf")
 
-            # Fail closed: targeting 2D F32 MoE router via custom --name-map is rejected
-            ov_r = root / "ov_r.safetensors"
-            pq.save_safetensors_float_dict(
-                ov_r, {"model.layers.0.linear_attn.norm.weight": np.ones(32, dtype=np.float32)}, dtype_name="F32"
-            )
-            nmap_r = root / "nmap_r.json"
-            nmap_r.write_text(
-                json.dumps({"model.layers.0.linear_attn.norm.weight": "blk.0.ffn_gate_inp.weight"}),
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(ValueError, "exceeding max ndim 1"):
-                pq.apply_rmsnorm_overlay(ov_r, src, root / "bad_r.gguf", name_map_path=nmap_r)
+            # P1-08 regression: duplicate JSON keys & JSON `null` fail closed for --norm-weight-offsets & --name-map
+            dup_off = root / "dup_off.json"
+            dup_off.write_text('{"output_hc_norm.weight": 1.0, "output_hc_norm.weight": 0.0}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+                pq.apply_rmsnorm_overlay(ov, src, root / "bad_dup_off.gguf", norm_weight_offsets_path=dup_off)
+
+            null_off = root / "null_off.json"
+            null_off.write_text("null", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must be an object"):
+                pq.apply_rmsnorm_overlay(ov, src, root / "bad_null_off.gguf", norm_weight_offsets_path=null_off)
+
+            dup_nm = root / "dup_nm.json"
+            dup_nm.write_text('{"a": "b", "a": "c"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+                pq.apply_rmsnorm_overlay(ov, src, root / "bad_dup_nm.gguf", name_map_path=dup_nm)
 
             # Fail closed: unknown typo key or conflicting overlay/target keys in --norm-weight-offsets
             bad_off_typo = root / "bad_off_typo.json"
@@ -1231,7 +1338,7 @@ class TestVerifyArtifactsRoundTrip(unittest.TestCase):
             _build_synthetic_gguf(
                 gguf,
                 [
-                    ("blk.0.attn_q.weight", [32, 32], 12, b"\x33" * 128),
+                    ("blk.0.attn_q.weight", [256, 1], 12, b"\x33" * 144),
                     ("output_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
                 ],
             )
@@ -1604,7 +1711,7 @@ class TestLivePyTorchKlPolish(unittest.TestCase):
             _build_synthetic_gguf(
                 gguf_src,
                 [
-                    ("blk.0.attn_q.weight", [64, 64], 12, b"\xab" * 256),
+                    ("blk.0.attn_q.weight", [256, 2], 12, b"\xab" * 288),
                     ("blk.0.attn_norm.weight", [64], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(64), "F32")),
                     ("blk.0.ffn_norm.weight", [64], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(64), "F32")),
                     ("blk.0.layer_output_scale", [1], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(1), "F32")),
@@ -1666,13 +1773,33 @@ class TestLivePyTorchKlPolish(unittest.TestCase):
             self.assertEqual(len(mod), 4)
             self.assertEqual(mod.numel(), 4 * 12 * 64)
             self.assertEqual(mod.dtype, compute_dt)
+            self.assertTrue(mod.requires_grad)
             self.assertFalse(mod.q_packed.requires_grad)
             self.assertFalse(mod.base_scale_f16.requires_grad)
+            self.assertEqual(tuple(mod.detach().shape), (4, 12, 64))
+            self.assertEqual(tuple(mod.contiguous().shape), (4, 12, 64))
+            self.assertEqual(tuple(mod.mT.shape), (4, 64, 12))
+
+            # P1-09 regression: unpack_weight_base_nd_torch rejects broadcastable/malformed base_scale_f16 & bad dtype
+            with self.assertRaisesRegex(ValueError, "shape mismatch"):
+                tp["unpack_weight_base_nd_torch"](mod.q_packed, mod.base_scale_f16[:1], 32, compute_dt)
+            with self.assertRaisesRegex(ValueError, "uint8"):
+                tp["unpack_weight_base_nd_torch"](mod.q_packed.to(torch.int16), mod.base_scale_f16, 32, compute_dt)
 
             # Reference full dequantized weights with separate scale_mult parameter
             sm_ref = mod.scale_mult.detach().clone().requires_grad_(True)
             w0_ref = tp["unpack_weight_base_nd_torch"](mod.q_packed, mod.base_scale_f16, 32, compute_dt)
             w_ref = (w0_ref.view(4, 12, 2, 32) * sm_ref.to(compute_dt).unsqueeze(-1)).view(4, 12, 64)
+
+            # P1-04 regression: assert lazy indexing & torch.index_select NEVER call dequantize_full()!
+            orig_deq_full = mod.dequantize_full
+            full_calls = [0]
+
+            def _counting_full():
+                full_calls[0] += 1
+                return orig_deq_full()
+
+            mod.dequantize_full = _counting_full
 
             # 1. Single expert int index + F.linear (Gemma-4 / Qwen4 hot path)
             x = torch.randn(3, 64, dtype=compute_dt)
@@ -1680,26 +1807,44 @@ class TestLivePyTorchKlPolish(unittest.TestCase):
             y_ref = F.linear(x, w_ref[2]) + F.linear(x, w_ref[-1])
             self.assertLess((y_mod.float() - y_ref.float()).abs().max().item(), tol_y)
 
-            # 2. Duplicate 1D index tensor + slice + tuple slice + bool mask + paired advanced indexing
+            # 2. Duplicate 1D index tensor + slice + tuple slice + bool mask + advanced tuple + torch.index_select
             dup_ids = torch.tensor([2, 0, 2], dtype=torch.long)
-            y_dup = mod[dup_ids].mean() + mod[0:2, :6].mean() + mod[torch.tensor([True, False, True, False])].mean()
-            y_dup_ref = w_ref[dup_ids].mean() + w_ref[0:2, :6].mean() + w_ref[torch.tensor([True, False, True, False])].mean()
-            self.assertLess((y_dup.float() - y_dup_ref.float()).abs().max().item(), tol_y * 5)
+            y_dup = (
+                mod[dup_ids].mean()
+                + mod[dup_ids, :6].mean()
+                + mod[0:2, :6].mean()
+                + mod[torch.tensor([True, False, True, False])].mean()
+                + torch.index_select(mod, 0, dup_ids).mean()
+            )
+            y_dup_ref = (
+                w_ref[dup_ids].mean()
+                + w_ref[dup_ids, :6].mean()
+                + w_ref[0:2, :6].mean()
+                + w_ref[torch.tensor([True, False, True, False])].mean()
+                + torch.index_select(w_ref, 0, dup_ids).mean()
+            )
+            self.assertLess((y_dup.float() - y_dup_ref.float()).abs().max().item(), tol_y * 8)
 
-            e_ids = torch.tensor([0, 2, 3])
+            e_ids = torch.tensor([0, 2, 2])
             r_ids = torch.tensor([1, 4, 7])
             self.assertEqual(tuple(mod[e_ids, r_ids].shape), (3, 64))
             self.assertLess((mod[e_ids, r_ids].float() - w_ref[e_ids, r_ids].float()).abs().max().item(), tol_y)
+            self.assertEqual(full_calls[0], 0, "Lazy indexing & index_select must never materialize all experts!")
 
-            # 3. Direct __torch_function__ (torch.bmm)
+            # 3. Direct __torch_function__ dispatch (P2-01): torch.transpose(mod, ...) & torch.bmm(xb, mod)
+            mod.dequantize_full = orig_deq_full
             xb = torch.randn(4, 2, 64, dtype=compute_dt)
-            yb_mod = torch.bmm(xb, mod.transpose(1, 2))
-            yb_ref = torch.bmm(xb, w_ref.transpose(1, 2))
+            yb_mod = torch.bmm(xb, torch.transpose(mod, 1, 2))
+            yb_ref = torch.bmm(xb, torch.transpose(w_ref, 1, 2))
             self.assertLess((yb_mod.float() - yb_ref.float()).abs().max().item(), tol_y * 10)
+            xc = torch.randn(4, 2, 12, dtype=compute_dt)
+            yc_mod = torch.bmm(xc, mod)
+            yc_ref = torch.bmm(xc, w_ref)
+            self.assertLess((yc_mod.float() - yc_ref.float()).abs().max().item(), tol_y * 10)
 
-            # 4. Exact gradient parity through duplicate indices + F.linear + bmm
-            (y_mod.float().pow(2).mean() + y_dup.float() + yb_mod.float().mean()).backward()
-            (y_ref.float().pow(2).mean() + y_dup_ref.float() + yb_ref.float().mean()).backward()
+            # 4. Exact gradient parity through duplicate indices + F.linear + index_select + bmm
+            (y_mod.float().pow(2).mean() + y_dup.float() + yb_mod.float().mean() + yc_mod.float().mean()).backward()
+            (y_ref.float().pow(2).mean() + y_dup_ref.float() + yb_ref.float().mean() + yc_ref.float().mean()).backward()
             if compute_dt == torch.float32:
                 self.assertLess((mod.scale_mult.grad.float() - sm_ref.grad.float()).abs().max().item(), tol_g)
             else:
@@ -1707,9 +1852,56 @@ class TestLivePyTorchKlPolish(unittest.TestCase):
                     mod.scale_mult.grad.float(), sm_ref.grad.float(), rtol=3e-2, atol=2e-2
                 )
 
-            # Ensure nn.Module.to(device) works cleanly without breaking module contract
-            mod.to(device="cpu")
-            self.assertEqual(mod.device.type, "cpu")
+            # P1-02 regression: `.to(dtype=...)` / `.bfloat16()` / `.float()` updates compute_dtype WITHOUT
+            # mutating `q_packed` (uint8), `base_scale_f16` (fp16), or `scale_mult` (fp32)!
+            bs_before = mod.base_scale_f16.clone()
+            mod.to(dtype=torch.bfloat16)
+            self.assertEqual(mod.dtype, torch.bfloat16)
+            self.assertEqual(mod.q_packed.dtype, torch.uint8)
+            self.assertEqual(mod.base_scale_f16.dtype, torch.float16)
+            self.assertEqual(mod.scale_mult.dtype, torch.float32)
+            self.assertTrue(torch.equal(mod.base_scale_f16, bs_before))
+            mod.to(device="cpu", dtype=torch.float32)
+            self.assertEqual(mod.dtype, torch.float32)
+            self.assertEqual(mod.base_scale_f16.dtype, torch.float16)
+
+        # P1-05 & P1-06 regressions: shared PLE embedding NOT offloaded, unshared offloaded with `.weight`,
+        # and `_wrap_fp32_norm_modules` respects signature parameter order even with reordered kwargs!
+        import torch.nn as nn
+
+        class _SharedPleModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.embed_tokens_per_layer = nn.Embedding(16, 8)
+                self.embed_tokens_per_layer.weight = self.embed_tokens.weight  # tied!
+                self.layers = nn.ModuleList([nn.Module()])
+                self.layers[0].ple = nn.Module()
+                self.layers[0].ple.ple_embedding = nn.Embedding(16, 8)  # unshared!
+
+        sp = _SharedPleModel()
+        off = tp["_offload_large_ple_embeddings"](sp, "cuda")
+        self.assertNotIn("embed_tokens_per_layer", off)
+        self.assertIn("layers.0.ple.ple_embedding", off)
+        self.assertIsNotNone(sp.layers[0].ple.ple_embedding.weight)
+
+        class _GatedNormOrder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(8, dtype=torch.float32))
+
+            def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+                return x * self.weight * gate
+
+        gmod = nn.Module()
+        gmod.norm = _GatedNormOrder()
+        patched = tp["_wrap_fp32_norm_modules"](gmod, {"norm.weight"})
+        try:
+            out_kw = gmod.norm(gate=torch.ones(2, 8, dtype=torch.float32), x=torch.ones(2, 8, dtype=torch.bfloat16))
+            self.assertEqual(out_kw.dtype, torch.bfloat16)
+        finally:
+            for m, fn in patched:
+                m.forward = fn
 
     def test_synthetic_3d_moe_transformer_polish_excludes_routers_and_preserves_bitstream(self) -> None:
         import torch
