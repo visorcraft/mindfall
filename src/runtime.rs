@@ -3862,6 +3862,7 @@ pub struct MindfallRuntime<B: LlamaBackend> {
     kv_expected_adapter_fp: Option<String>,
     kv_literal_hints: Vec<String>,
     turn_seq: std::sync::atomic::AtomicU64,
+    turn_ids: Option<Arc<crate::service::TurnIdAllocator>>,
     config: RuntimeConfig,
 }
 
@@ -3887,8 +3888,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             kv_expected_adapter_fp: None,
             kv_literal_hints: Vec::new(),
             turn_seq: std::sync::atomic::AtomicU64::new(0),
+            turn_ids: None,
             config,
         }
+    }
+
+    /// Attach a shared service-wide [`TurnIdAllocator`] so pooled runtimes never
+    /// emit colliding ledger turn IDs or transaction generations.
+    pub fn with_turn_id_allocator(
+        mut self,
+        turn_ids: Option<Arc<crate::service::TurnIdAllocator>>,
+    ) -> Self {
+        self.turn_ids = turn_ids;
+        self
     }
 
     pub fn with_reranker(mut self, reranker: Option<Arc<dyn Reranker>>) -> Self {
@@ -5331,8 +5343,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let prompt_tokens = self.backend.tokenize(prompt, true)?;
         let mut kv_tokens_ingested = prompt_tokens.len();
         self.backend.ingest_tokens(&prompt_tokens)?;
-        let turn_seq = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let turn_id = format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts);
+        let turn_id = if let Some(ref alloc) = self.turn_ids {
+            alloc.next_turn_id("rt")?
+        } else {
+            let turn_seq = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            format!("rt-{}-{}-{}", std::process::id(), turn_seq, frozen_read_ts)
+        };
         let turn_op_ordinal = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut evidence_map = TurnEvidenceMap::new();
         // Register all verified latent MongrelKV records so citation/attribution/verification
@@ -9216,7 +9232,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             lineage_id: first.lineage_id,
             principal_scope: (self.config.tenant_id, first.repo_id),
             policy_generation: self.config.min_policy_generation.max(1),
-            transaction_generation: self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            transaction_generation: if let Some(ref alloc) = self.turn_ids {
+                alloc.next_seq()?
+            } else {
+                self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1
+            },
             valid_from_ts: first.valid_from_ts,
             valid_to_ts: first.valid_to_ts,
             content_hash: crate::memory_page::sha256_bytes_hex(&raw),

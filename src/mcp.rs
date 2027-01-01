@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mongreldb_core::EmbeddingProvider;
+use mongreldb_core::{EmbeddingProvider, Snapshot};
 use serde_json::{json, Value};
 
 use crate::embedder::EmbedCacheStats;
@@ -15,10 +15,11 @@ use crate::protocol::{
     LoadMode, MemLoadOp, MemQueryOp, MemSupersedeOp, MemWriteOp, MemoryControlOp, ProtocolContext,
     ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
+use crate::service::{ConcurrencySemaphore, TurnIdAllocator};
 use crate::store::MindfallStore;
 use crate::temporal::parse_temporal_expr;
 
-const MAX_MCP_LINE_BYTES: usize = 1_048_576;
+pub const MAX_MCP_LINE_BYTES: usize = 1_048_576;
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["2024-11-05", "2025-03-26"];
 
 /// Configuration for the thin stdio JSON-RPC 2.0 MCP server.
@@ -54,6 +55,12 @@ pub struct McpServerContext<'a> {
     pub config: McpServerConfig,
 }
 
+struct ScopedReposSnapshot {
+    allowed: HashSet<i64>,
+    slugs: BTreeMap<String, i64>,
+    repos: Vec<crate::store::RepoRecord>,
+}
+
 impl McpServerContext<'_> {
     fn current_now_ns(&self) -> i64 {
         self.config.now_ns.unwrap_or_else(|| {
@@ -64,45 +71,56 @@ impl McpServerContext<'_> {
         })
     }
 
-    fn allowed_repos_and_slugs(&self) -> Result<(HashSet<i64>, BTreeMap<String, i64>)> {
+    fn allowed_repos_and_slugs_at(
+        &self,
+        snapshot: Option<Snapshot>,
+    ) -> Result<ScopedReposSnapshot> {
         let mut allowed = HashSet::new();
         allowed.insert(self.config.default_repo_id);
         let mut slugs = BTreeMap::new();
-        for repo in self.store.list_repos(self.config.tenant_id)? {
+        let repos = self.store.list_repos_at(self.config.tenant_id, snapshot)?;
+        for repo in &repos {
             allowed.insert(repo.repo_id);
-            slugs.insert(repo.slug, repo.repo_id);
+            slugs.insert(repo.slug.clone(), repo.repo_id);
         }
-        Ok((allowed, slugs))
+        Ok(ScopedReposSnapshot {
+            allowed,
+            slugs,
+            repos,
+        })
     }
 
     fn resolve_optional_repo(
         &self,
         raw: Option<&str>,
         allowed: &HashSet<i64>,
+        slugs: &BTreeMap<String, i64>,
     ) -> std::result::Result<Option<i64>, String> {
         let Some(r) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        match self.store.resolve_repo_slug(self.config.tenant_id, r) {
-            Ok(Some(rec)) if allowed.contains(&rec.repo_id) => Ok(Some(rec.repo_id)),
-            Ok(Some(rec)) => Err(format!(
-                "repository '{}' (id={}) is not authorized",
-                r, rec.repo_id
-            )),
-            Ok(None) => {
-                if let Ok(parsed) = r.parse::<i64>() {
-                    if allowed.contains(&parsed) {
-                        return Ok(Some(parsed));
-                    }
-                }
-                Err(format!("unknown repository '{r}'"))
+        if let Some(&repo_id) = slugs.get(r) {
+            if allowed.contains(&repo_id) {
+                return Ok(Some(repo_id));
             }
-            Err(e) => Err(format!("failed to resolve repository '{r}': {e}")),
+            return Err(format!(
+                "repository '{}' (id={}) is not authorized",
+                r, repo_id
+            ));
         }
+        if let Ok(parsed) = r.parse::<i64>() {
+            if allowed.contains(&parsed) {
+                return Ok(Some(parsed));
+            }
+        }
+        Err(format!("unknown repository '{r}'"))
     }
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<(Vec<u8>, bool)> {
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut truncated = false;
     loop {
@@ -133,7 +151,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<(Ve
     Ok((buf, truncated))
 }
 
-fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<()> {
+pub(crate) fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<()> {
     let encoded = serde_json::to_vec(value)?;
     writer
         .write_all(&encoded)
@@ -155,7 +173,7 @@ fn jsonrpc_result(id: Value, result: Value) -> Value {
     })
 }
 
-fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+pub(crate) fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -344,26 +362,24 @@ fn parse_optional_bool_arg(args: &Value, key: &str) -> std::result::Result<Optio
 }
 
 fn handle_tool_call(
-    ctx: &mut McpServerContext<'_>,
+    ctx: &McpServerContext<'_>,
     name: &str,
     args: &Value,
-    turn_counter: &mut u64,
+    turn_ids: &TurnIdAllocator,
 ) -> Value {
     let now_ns = ctx.current_now_ns();
-    let (allowed_repos, slug_map) = match ctx.allowed_repos_and_slugs() {
-        Ok(v) => v,
-        Err(e) => return tool_text_error(format!("failed to load repo registry: {e}")),
-    };
 
     match name {
         "mindfall_list_repos" => {
-            let repos = match ctx.store.list_repos(ctx.config.tenant_id) {
-                Ok(r) => r,
+            let turn_snapshot = ctx.store.begin_turn_snapshot();
+            let snap = Some(turn_snapshot.snapshot());
+            let ScopedReposSnapshot { repos, .. } = match ctx.allowed_repos_and_slugs_at(snap) {
+                Ok(v) => v,
                 Err(e) => return tool_text_error(format!("list_repos failed: {e}")),
             };
             let counts = ctx
                 .store
-                .count_active_memories_by_repo(ctx.config.tenant_id, None)
+                .count_active_memories_by_repo(ctx.config.tenant_id, snap)
                 .unwrap_or_default();
             let items: Vec<Value> = repos
                 .iter()
@@ -412,14 +428,25 @@ fn handle_tool_call(
             let Some(query) = args.get("query").and_then(Value::as_str) else {
                 return tool_text_error("missing required string argument 'query'");
             };
+            let turn_snapshot = ctx.store.begin_turn_snapshot();
+            let snap = Some(turn_snapshot.snapshot());
+            let ScopedReposSnapshot {
+                allowed: allowed_repos,
+                slugs: slug_map,
+                ..
+            } = match ctx.allowed_repos_and_slugs_at(snap) {
+                Ok(v) => v,
+                Err(e) => return tool_text_error(format!("failed to load repo registry: {e}")),
+            };
             let repo_arg = match parse_optional_string_arg(args, "repo") {
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
             };
-            let repo_id = match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos) {
-                Ok(r) => r,
-                Err(msg) => return tool_text_error(msg),
-            };
+            let repo_id =
+                match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos, &slug_map) {
+                    Ok(r) => r,
+                    Err(msg) => return tool_text_error(msg),
+                };
             let prefix = match parse_optional_string_arg(args, "prefix") {
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
@@ -456,7 +483,7 @@ fn handle_tool_call(
                 limit,
                 max_call_depth,
                 max_blast_radius,
-                read_snapshot: None,
+                read_snapshot: snap,
                 use_bm25: false,
             };
             match explore_codebase(ctx.store, Some(ctx.embedder.clone()), &req) {
@@ -481,15 +508,25 @@ fn handle_tool_call(
                     ));
                 }
             };
+            let turn_snapshot = ctx.store.begin_turn_snapshot();
+            let snap = Some(turn_snapshot.snapshot());
+            let ScopedReposSnapshot {
+                allowed: allowed_repos,
+                slugs: slug_map,
+                ..
+            } = match ctx.allowed_repos_and_slugs_at(snap) {
+                Ok(v) => v,
+                Err(e) => return tool_text_error(format!("failed to load repo registry: {e}")),
+            };
             let repo_arg = match parse_optional_string_arg(args, "repo") {
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
             };
-            let resolved_repo = match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos)
-            {
-                Ok(r) => r,
-                Err(msg) => return tool_text_error(msg),
-            };
+            let resolved_repo =
+                match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos, &slug_map) {
+                    Ok(r) => r,
+                    Err(msg) => return tool_text_error(msg),
+                };
             let prefix = match parse_optional_string_arg(args, "prefix") {
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
@@ -513,7 +550,6 @@ fn handle_tool_call(
                 Ok(v) => v.unwrap_or(true),
                 Err(msg) => return tool_text_error(msg),
             };
-            let turn_snapshot = ctx.store.begin_turn_snapshot();
             let pctx = ProtocolContext {
                 tenant_id: ctx.config.tenant_id,
                 default_repo_id: resolved_repo.unwrap_or(ctx.config.default_repo_id),
@@ -524,7 +560,7 @@ fn handle_tool_call(
                 touch_stats_on_query: false,
                 allow_mutations: false,
                 allow_retire: false,
-                read_snapshot: Some(turn_snapshot.snapshot()),
+                read_snapshot: snap,
                 ..Default::default()
             };
             let symbols = match parse_string_array_strict(args, "symbols") {
@@ -618,15 +654,25 @@ fn handle_tool_call(
                 },
                 Err(msg) => return tool_text_error(msg),
             };
+            let turn_snapshot = ctx.store.begin_turn_snapshot();
+            let snap = Some(turn_snapshot.snapshot());
+            let ScopedReposSnapshot {
+                allowed: allowed_repos,
+                slugs: slug_map,
+                ..
+            } = match ctx.allowed_repos_and_slugs_at(snap) {
+                Ok(v) => v,
+                Err(e) => return tool_text_error(format!("failed to load repo registry: {e}")),
+            };
             let repo_arg = match parse_optional_string_arg(args, "repo") {
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
             };
-            let resolved_repo = match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos)
-            {
-                Ok(r) => r,
-                Err(msg) => return tool_text_error(msg),
-            };
+            let resolved_repo =
+                match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos, &slug_map) {
+                    Ok(r) => r,
+                    Err(msg) => return tool_text_error(msg),
+                };
             let as_of = match parse_optional_as_of(args, now_ns) {
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
@@ -634,7 +680,6 @@ fn handle_tool_call(
             if mode == LoadMode::ActiveHead && as_of.is_some() {
                 return tool_text_error("'as_of' cannot be combined with mode='active_head'");
             }
-            let turn_snapshot = ctx.store.begin_turn_snapshot();
             let pctx = ProtocolContext {
                 tenant_id: ctx.config.tenant_id,
                 default_repo_id: resolved_repo.unwrap_or(ctx.config.default_repo_id),
@@ -644,7 +689,7 @@ fn handle_tool_call(
                 touch_stats_on_query: false,
                 allow_mutations: false,
                 allow_retire: false,
-                read_snapshot: Some(turn_snapshot.snapshot()),
+                read_snapshot: snap,
                 ..Default::default()
             };
             let op = MemoryControlOp::Load(MemLoadOp {
@@ -710,15 +755,23 @@ fn handle_tool_call(
             let Some(content) = args.get("content").and_then(Value::as_str) else {
                 return tool_text_error("missing required string argument 'content'");
             };
+            let ScopedReposSnapshot {
+                allowed: allowed_repos,
+                slugs: slug_map,
+                ..
+            } = match ctx.allowed_repos_and_slugs_at(None) {
+                Ok(v) => v,
+                Err(e) => return tool_text_error(format!("failed to load repo registry: {e}")),
+            };
             let repo_arg = match parse_optional_string_arg(args, "repo") {
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
             };
-            let resolved_repo = match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos)
-            {
-                Ok(r) => r,
-                Err(msg) => return tool_text_error(msg),
-            };
+            let resolved_repo =
+                match ctx.resolve_optional_repo(repo_arg.as_deref(), &allowed_repos, &slug_map) {
+                    Ok(r) => r,
+                    Err(msg) => return tool_text_error(msg),
+                };
             let supersede_id = match parse_optional_i64_arg(args, "supersede_id") {
                 Ok(v) => v,
                 Err(msg) => return tool_text_error(msg),
@@ -754,7 +807,10 @@ fn handle_tool_call(
                 allow_retire: ctx.config.allow_retire,
                 ..Default::default()
             };
-            *turn_counter += 1;
+            let turn_id = match turn_ids.next_turn_id("mcp") {
+                Ok(id) => id,
+                Err(e) => return tool_text_error(format!("failed to allocate turn id: {e}")),
+            };
             let op = if let Some(sid) = supersede_id {
                 MemoryControlOp::Supersede(MemSupersedeOp {
                     target_id: sid,
@@ -774,7 +830,7 @@ fn handle_tool_call(
             let exec = ProtocolExecutor::new(ctx.store, Some(ctx.embedder.clone()), pctx)
                 .with_turn_ledger(
                     ctx.turn_ledger.clone(),
-                    format!("mcp-{}-{}", std::process::id(), turn_counter),
+                    turn_id,
                     Arc::new(AtomicU32::new(0)),
                 );
             match exec.execute(&op) {
@@ -788,16 +844,111 @@ fn handle_tool_call(
     }
 }
 
-/// Serve Mindfall over newline-delimited JSON-RPC 2.0 MCP on `reader`/`writer`.
+/// Dispatch a single UTF-8 JSON-RPC 2.0 MCP line against `ctx`.
 ///
-/// Writes strictly JSON-RPC frames to `writer` (never banners or logs).
-pub fn serve_mcp_stdio<R: BufRead, W: Write>(
+/// Returns `None` for empty lines and JSON-RPC notifications (no reply frame).
+/// When `tool_gate` is provided, only `tools/call` acquires an inflight permit;
+/// `initialize`, `ping`, and `tools/list` execute immediately.
+pub fn dispatch_mcp_json_line(
+    line: &str,
+    ctx: &McpServerContext<'_>,
+    turn_ids: &TurnIdAllocator,
+    tool_gate: Option<&ConcurrencySemaphore>,
+) -> Option<Value> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let req: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32700,
+                format!("parse error: {e}"),
+            ));
+        }
+    };
+
+    let id_opt = req.get("id").cloned();
+    let method = match req.get("method").and_then(Value::as_str) {
+        Some(m) => m,
+        None => {
+            let id = id_opt.unwrap_or(Value::Null);
+            return Some(jsonrpc_error(id, -32600, "missing string 'method'"));
+        }
+    };
+
+    // Notifications have no `id` (or are `notifications/*` with null id) — emit no reply.
+    let id = id_opt?;
+    if id.is_null() && method.starts_with("notifications/") {
+        return None;
+    }
+
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let response = match method {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2024-11-05");
+            let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                "2024-11-05"
+            };
+            jsonrpc_result(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "mindfall",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+        }
+        "ping" => jsonrpc_result(id, json!({})),
+        "tools/list" => jsonrpc_result(id, tools_list_payload()),
+        "tools/call" => match params.get("name").and_then(Value::as_str) {
+            Some(tool_name) => {
+                let args = params.get("arguments").unwrap_or(&Value::Null);
+                let _permit = match tool_gate {
+                    Some(sem) => match sem.acquire() {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            return Some(jsonrpc_error(
+                                id,
+                                -32000,
+                                format!("tool concurrency limiter failed: {e}"),
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+                let result = handle_tool_call(ctx, tool_name, args, turn_ids);
+                jsonrpc_result(id, result)
+            }
+            None => jsonrpc_error(id, -32602, "tools/call requires string 'name'"),
+        },
+        other => jsonrpc_error(id, -32601, format!("method not found: {other}")),
+    };
+    Some(response)
+}
+
+/// Serve Mindfall over newline-delimited JSON-RPC 2.0 MCP on `reader`/`writer`
+/// using a shared service-wide [`TurnIdAllocator`] and optional inflight tool gate.
+pub fn serve_mcp_stdio_with_turn_ids<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
-    ctx: &mut McpServerContext<'_>,
+    ctx: &McpServerContext<'_>,
+    turn_ids: &TurnIdAllocator,
+    tool_gate: Option<&ConcurrencySemaphore>,
 ) -> Result<()> {
-    let mut turn_counter: u64 = 0;
-
     loop {
         let (line_bytes, truncated) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)?;
         if line_bytes.is_empty() && !truncated {
@@ -817,84 +968,22 @@ pub fn serve_mcp_stdio<R: BufRead, W: Write>(
             )?;
             continue;
         };
-        let trimmed = line_str.trim();
-        if trimmed.is_empty() {
-            continue;
+        if let Some(response) = dispatch_mcp_json_line(line_str, ctx, turn_ids, tool_gate) {
+            write_json_line(&mut writer, &response)?;
         }
-
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                write_json_line(
-                    &mut writer,
-                    &jsonrpc_error(Value::Null, -32700, format!("parse error: {e}")),
-                )?;
-                continue;
-            }
-        };
-
-        let id_opt = req.get("id").cloned();
-        let method = match req.get("method").and_then(Value::as_str) {
-            Some(m) => m,
-            None => {
-                let id = id_opt.unwrap_or(Value::Null);
-                write_json_line(
-                    &mut writer,
-                    &jsonrpc_error(id, -32600, "missing string 'method'"),
-                )?;
-                continue;
-            }
-        };
-
-        // Notifications have no `id` (or are `notifications/*` with null id) — emit no reply.
-        let Some(id) = id_opt else {
-            continue;
-        };
-        if id.is_null() && method.starts_with("notifications/") {
-            continue;
-        }
-
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-        let response = match method {
-            "initialize" => {
-                let requested = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or("2024-11-05");
-                let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
-                    requested
-                } else {
-                    "2024-11-05"
-                };
-                jsonrpc_result(
-                    id,
-                    json!({
-                        "protocolVersion": negotiated,
-                        "capabilities": {
-                            "tools": { "listChanged": false }
-                        },
-                        "serverInfo": {
-                            "name": "mindfall",
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
-                    }),
-                )
-            }
-            "ping" => jsonrpc_result(id, json!({})),
-            "tools/list" => jsonrpc_result(id, tools_list_payload()),
-            "tools/call" => match params.get("name").and_then(Value::as_str) {
-                Some(tool_name) => {
-                    let args = params.get("arguments").unwrap_or(&Value::Null);
-                    let result = handle_tool_call(ctx, tool_name, args, &mut turn_counter);
-                    jsonrpc_result(id, result)
-                }
-                None => jsonrpc_error(id, -32602, "tools/call requires string 'name'"),
-            },
-            other => jsonrpc_error(id, -32601, format!("method not found: {other}")),
-        };
-
-        write_json_line(&mut writer, &response)?;
     }
 
     Ok(())
+}
+
+/// Serve Mindfall over newline-delimited JSON-RPC 2.0 MCP on `reader`/`writer`.
+///
+/// Writes strictly JSON-RPC frames to `writer` (never banners or logs).
+pub fn serve_mcp_stdio<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    ctx: &mut McpServerContext<'_>,
+) -> Result<()> {
+    let turn_ids = TurnIdAllocator::new();
+    serve_mcp_stdio_with_turn_ids(reader, writer, ctx, &turn_ids, None)
 }

@@ -22,6 +22,7 @@ pub mod ledger;
 pub mod literal_handoff;
 pub mod literal_vm;
 pub mod mcp;
+pub mod mcp_transport;
 pub mod memo_retrieval;
 pub mod memory_os;
 pub mod memory_page;
@@ -39,6 +40,7 @@ pub mod runtime;
 pub mod schema;
 pub mod scip;
 pub mod segmented_kv;
+pub mod service;
 pub mod session;
 pub mod sovereign;
 pub mod store;
@@ -133,7 +135,15 @@ pub use literal_vm::{
     execute_literal_vm, extract_write_side_literals, AuthorizedLiteralSource, ExtractedLiteral,
     LiteralSlotKind, LiteralVmOp, LiteralVmOutput,
 };
-pub use mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
+pub use mcp::{
+    dispatch_mcp_json_line, serve_mcp_stdio, serve_mcp_stdio_with_turn_ids, McpServerConfig,
+    McpServerContext, MAX_MCP_LINE_BYTES,
+};
+pub use mcp_transport::{
+    connect_mcp_unix_bridge, run_mcp_connect_stdio, serve_mcp_unix_socket,
+    spawn_mcp_unix_socket_server, McpSocketConfig, McpSocketServerHandle, DEFAULT_MAX_MCP_CLIENTS,
+    DEFAULT_MAX_MCP_INFLIGHT,
+};
 pub use memo_retrieval::{
     should_admit_speculative_branch, BranchAdmissionParams, CanonicalRetrievalKey,
     MemoizedRetrievalResult, RetrievalMemoCache,
@@ -207,6 +217,11 @@ pub use scip::{
 pub use segmented_kv::{
     build_segmented_attention_mask, build_segmented_attention_masks_by_layer, can_attend,
     validate_segmented_layout, KvSegmentKind, KvSegmentSpan,
+};
+pub use service::{
+    open_or_recover_turn_ledger, ConcurrencySemaphore, ConversationGate, ConversationGuard,
+    PoolAcquireError, RuntimeLease, RuntimePool, ScopedSessionKey, SemaphorePermit,
+    ServiceResources, TurnIdAllocator,
 };
 pub use session::{PrefixCheckpoint, ReuseDecision, SessionEntry, SessionKey, SessionStore};
 pub use sovereign::{

@@ -2,10 +2,10 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mindfall::adaptation_gate::{evaluate_a2_qualification, A2QualificationInput};
 use mindfall::canary::{
@@ -28,7 +28,11 @@ use mindfall::hybrid_state_page::{
 use mindfall::ingest::{sync_repo_structural_with_edges, sync_repo_with_progress, IngestProgress};
 use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope, PartialRopeDeltaTable};
 use mindfall::ledger::TurnLedger;
-use mindfall::mcp::{serve_mcp_stdio, McpServerConfig, McpServerContext};
+use mindfall::mcp::{serve_mcp_stdio_with_turn_ids, McpServerConfig, McpServerContext};
+use mindfall::mcp_transport::{
+    run_mcp_connect_stdio, serve_mcp_unix_socket, spawn_mcp_unix_socket_server, McpSocketConfig,
+    McpSocketServerHandle, DEFAULT_MAX_MCP_CLIENTS, DEFAULT_MAX_MCP_INFLIGHT,
+};
 use mindfall::memory_os::{
     plan_sleep_maintenance, ArtifactTier, ResidencyEntry, ResidencyWeights, SleepBudget,
 };
@@ -57,6 +61,10 @@ use mindfall::runtime::{
     ScriptedLlamaBackend, TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
 };
 use mindfall::scip::import_scip_file;
+use mindfall::service::{
+    open_or_recover_turn_ledger, ConversationGate, PoolAcquireError, RuntimePool, ScopedSessionKey,
+    ServiceResources, TurnIdAllocator,
+};
 use mindfall::session::{ReuseDecision, SessionKey, SessionStore};
 use mindfall::store::{MemoryInput, MindfallStore, RepoRegistration};
 use mindfall::verifier::CitationAllowlistTrie;
@@ -341,6 +349,18 @@ fn print_usage() {
     println!("  --json                Emit JSON output (for --explore)");
     println!("  --mcp                 Run thin stdio JSON-RPC 2.0 MCP server");
     println!(
+        "  --mcp-socket <PATH>   Run multi-client Unix domain socket MCP daemon (standalone or alongside --serve)"
+    );
+    println!(
+        "  --mcp-connect <PATH>  Thin stdio JSON-RPC 2.0 bridge connecting to a running --mcp-socket daemon"
+    );
+    println!(
+        "  --max-mcp-clients <N> Max simultaneous --mcp-socket client connections (default: {DEFAULT_MAX_MCP_CLIENTS}, 1..=128)"
+    );
+    println!(
+        "  --max-mcp-inflight <N> Max simultaneous MCP tools/call executions on --mcp-socket (default: {DEFAULT_MAX_MCP_INFLIGHT}, 1..=64)"
+    );
+    println!(
         "  --now-ns <TS>         Logical clock timestamp in nanoseconds (default: wall clock)"
     );
     println!("  --ingest-repo <PATH>  Bulk ingest a git repo or directory into MindfallStore");
@@ -396,6 +416,15 @@ fn print_usage() {
     println!("  --repl                Run interactive multi-turn REPL over stdin/stdout");
     println!(
         "  --serve <HOST:PORT>   Run OpenAI-compatible HTTP/1.1 /v1/chat/completions proxy server"
+    );
+    println!(
+        "  --max-concurrent-turns <N>  Max parallel LLM generation turns in --serve on qualified HTTP backends (default: 1, 1..=32)"
+    );
+    println!(
+        "  --max-queued-turns <N>      Max queued --serve generation requests when all slots are busy (default: 16, 1..=256)"
+    );
+    println!(
+        "  --queue-timeout-ms <MS>     Max wait in ms for a --serve generation slot or conversation lock (default: 30000, 100..=600000)"
     );
     println!(
         "  --api-key <SECRET>    Bearer API key for --serve (or MINDFALL_API_KEY; required on non-loopback binds)"
@@ -460,6 +489,7 @@ fn default_now_ns() -> i64 {
         .unwrap_or(1_000)
 }
 
+#[derive(Clone)]
 struct CliArgs {
     db: Option<PathBuf>,
     embedder_dir: Option<PathBuf>,
@@ -544,6 +574,10 @@ struct CliArgs {
     graph_depth: usize,
     json_output: bool,
     mcp: bool,
+    mcp_socket: Option<PathBuf>,
+    mcp_connect: Option<PathBuf>,
+    max_mcp_clients: usize,
+    max_mcp_inflight: usize,
     now_ns: i64,
     use_wall_clock: bool,
     ingest_repo: Option<PathBuf>,
@@ -570,6 +604,9 @@ struct CliArgs {
     prompt_explicit: bool,
     repl: bool,
     serve: Option<String>,
+    max_concurrent_turns: usize,
+    max_queued_turns: usize,
+    queue_timeout_ms: u64,
     api_key: Option<String>,
     allow_writes: bool,
     allow_retire: bool,
@@ -701,6 +738,10 @@ where
         graph_depth: 2,
         json_output: false,
         mcp: false,
+        mcp_socket: None,
+        mcp_connect: None,
+        max_mcp_clients: DEFAULT_MAX_MCP_CLIENTS,
+        max_mcp_inflight: DEFAULT_MAX_MCP_INFLIGHT,
         now_ns: default_now_ns(),
         use_wall_clock: true,
         ingest_repo: None,
@@ -727,6 +768,9 @@ where
         prompt_explicit: false,
         repl: false,
         serve: None,
+        max_concurrent_turns: 1,
+        max_queued_turns: 16,
+        queue_timeout_ms: 30_000,
         api_key: std::env::var("MINDFALL_API_KEY")
             .ok()
             .filter(|v| !v.is_empty()),
@@ -1441,6 +1485,48 @@ where
             "--mcp" => {
                 cli.mcp = true;
             }
+            "--mcp-socket" => {
+                let v = args
+                    .next()
+                    .ok_or("--mcp-socket requires a Unix socket file path")?;
+                if v.trim().is_empty() {
+                    return Err("--mcp-socket path cannot be empty".into());
+                }
+                cli.mcp_socket = Some(PathBuf::from(v));
+            }
+            "--mcp-connect" => {
+                let v = args
+                    .next()
+                    .ok_or("--mcp-connect requires a Unix socket file path")?;
+                if v.trim().is_empty() {
+                    return Err("--mcp-connect path cannot be empty".into());
+                }
+                cli.mcp_connect = Some(PathBuf::from(v));
+            }
+            "--max-mcp-clients" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-mcp-clients requires an integer in 1..=128")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-mcp-clients '{v}'"))?;
+                if !(1..=128).contains(&n) {
+                    return Err("--max-mcp-clients must be in 1..=128".into());
+                }
+                cli.max_mcp_clients = n;
+            }
+            "--max-mcp-inflight" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-mcp-inflight requires an integer in 1..=64")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-mcp-inflight '{v}'"))?;
+                if !(1..=64).contains(&n) {
+                    return Err("--max-mcp-inflight must be in 1..=64".into());
+                }
+                cli.max_mcp_inflight = n;
+            }
             "--now-ns" => {
                 let v = args.next().ok_or("--now-ns requires an integer")?;
                 cli.now_ns = v.parse().map_err(|_| format!("invalid --now-ns '{v}'"))?;
@@ -1552,6 +1638,42 @@ where
             }
             "--serve" => {
                 cli.serve = Some(args.next().ok_or("--serve requires HOST:PORT")?);
+            }
+            "--max-concurrent-turns" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-concurrent-turns requires an integer in 1..=32")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-concurrent-turns '{v}'"))?;
+                if !(1..=32).contains(&n) {
+                    return Err("--max-concurrent-turns must be in 1..=32".into());
+                }
+                cli.max_concurrent_turns = n;
+            }
+            "--max-queued-turns" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-queued-turns requires an integer in 1..=256")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-queued-turns '{v}'"))?;
+                if !(1..=256).contains(&n) {
+                    return Err("--max-queued-turns must be in 1..=256".into());
+                }
+                cli.max_queued_turns = n;
+            }
+            "--queue-timeout-ms" => {
+                let v = args
+                    .next()
+                    .ok_or("--queue-timeout-ms requires an integer in 100..=600000")?;
+                let ms: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --queue-timeout-ms '{v}'"))?;
+                if !(100..=600_000).contains(&ms) {
+                    return Err("--queue-timeout-ms must be in 100..=600000".into());
+                }
+                cli.queue_timeout_ms = ms;
             }
             "--api-key" => {
                 let v = args.next().ok_or("--api-key requires a secret value")?;
@@ -3647,13 +3769,22 @@ fn run_repl_loop<B: LlamaBackend>(
     Ok(())
 }
 
-fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+fn write_http_json_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_headers: &str,
+    body: &str,
+) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
+    write_http_json_with_headers(stream, status, "", body);
 }
 
 struct HttpRequest {
@@ -3747,20 +3878,27 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn extract_canonical_bearer_token(auth_header: Option<&str>) -> Option<&str> {
+    let hdr = auth_header?;
+    let (scheme, token) = hdr.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed)
+}
+
 fn is_authorized_request(expected_key: Option<&str>, auth_header: Option<&str>) -> bool {
     let Some(expected) = expected_key else {
         return true;
     };
-    let Some(hdr) = auth_header else {
+    let Some(token) = extract_canonical_bearer_token(auth_header) else {
         return false;
     };
-    let Some((scheme, token)) = hdr.split_once(' ') else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    constant_time_eq(expected.as_bytes(), token.trim().as_bytes())
+    constant_time_eq(expected.as_bytes(), token.as_bytes())
 }
 
 fn build_proxy_chat_messages(msgs: &[serde_json::Value]) -> (Vec<(String, String)>, String) {
@@ -3797,17 +3935,78 @@ const MAX_CONCURRENT_PROXY_CONNS: usize = 32;
 const PROXY_MAX_SESSIONS: usize = 64;
 const PROXY_SESSION_TTL_NS: i64 = 30 * 60 * 1_000_000_000;
 
-struct ProxyState<B: LlamaBackend> {
-    rt: MindfallRuntime<B>,
+#[derive(Debug, Clone)]
+struct ProxyServeConfig {
+    show_trace: bool,
+    api_key: Option<String>,
+    tenant_id: i64,
+    repo_scope: String,
+    model_fingerprint: String,
+    policy_generation: u64,
+    allow_single_slot_warm_reuse: bool,
+    queue_timeout: Duration,
+}
+
+impl Default for ProxyServeConfig {
+    fn default() -> Self {
+        Self {
+            show_trace: false,
+            api_key: None,
+            tenant_id: 1,
+            repo_scope: "1".to_string(),
+            model_fingerprint: "mindfall-proxy".to_string(),
+            policy_generation: 1,
+            allow_single_slot_warm_reuse: true,
+            queue_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+struct SessionRegistryState {
     sessions: SessionStore,
     last_active_session: Option<SessionKey>,
+}
+
+fn format_repo_scope(cfg: &RuntimeConfig) -> String {
+    if let Some(ref allowed) = cfg.allowed_repos {
+        let mut ids: Vec<i64> = allowed.iter().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if !ids.is_empty() {
+            return ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+    }
+    cfg.default_repo_id.to_string()
+}
+
+fn proxy_model_fingerprint(cli: &CliArgs, backend_tag: &str) -> String {
+    if let Some(ref p) = cli.model {
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            if !name.is_empty() {
+                return format!("{backend_tag}:{name}");
+            }
+        }
+    }
+    if let Some(ref prof) = cli.profile {
+        if !prof.is_empty() {
+            return format!("{backend_tag}:{prof}");
+        }
+    }
+    backend_tag.to_string()
 }
 
 fn principal_id_from_auth(auth_header: Option<&str>) -> String {
     let Some(hdr) = auth_header else {
         return "loopback".to_string();
     };
-    let digest = Sha256::digest(hdr.as_bytes());
+    // Canonicalize Bearer headers identically to `is_authorized_request` so equivalent
+    // casing/whitespace ("Bearer tok" vs "bearer  tok ") map to the same ConversationGate!
+    let normalized = extract_canonical_bearer_token(Some(hdr)).unwrap_or_else(|| hdr.trim());
+    let digest = Sha256::digest(normalized.as_bytes());
     let mut out = String::with_capacity(16);
     for b in &digest[..8] {
         out.push_str(&format!("{b:02x}"));
@@ -3863,53 +4062,83 @@ fn parse_request_max_tokens(parsed: &serde_json::Value) -> Result<Option<usize>,
     Ok(Some(n as usize))
 }
 
-fn run_http_proxy<B: LlamaBackend + 'static>(
+fn run_http_proxy_with_pool<B: LlamaBackend + 'static>(
     bind_addr: &str,
-    rt: MindfallRuntime<B>,
-    show_trace: bool,
-    api_key: Option<String>,
+    pool: Arc<RuntimePool<B>>,
+    cfg: ProxyServeConfig,
 ) -> mindfall::Result<()> {
-    if api_key.is_none() && !is_loopback_bind_addr(bind_addr) {
+    if cfg.api_key.is_none() && !is_loopback_bind_addr(bind_addr) {
         return Err(mindfall::MindfallError::Authorization(format!(
             "refusing to bind --serve on non-loopback address '{bind_addr}' without --api-key or MINDFALL_API_KEY"
         )));
     }
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| mindfall::MindfallError::Runtime(format!("bind {bind_addr} failed: {e}")))?;
+    serve_http_proxy_listener(listener, pool, cfg, None)
+}
+
+fn serve_http_proxy_listener<B: LlamaBackend + 'static>(
+    listener: TcpListener,
+    pool: Arc<RuntimePool<B>>,
+    cfg: ProxyServeConfig,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> mindfall::Result<()> {
+    let local_label = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     eprintln!(
-        "[mindfall_runtime] OpenAI-compatible Mindfall proxy listening on http://{bind_addr} (auth={})",
-        if api_key.is_some() {
+        "[mindfall_runtime] OpenAI-compatible Mindfall proxy listening on http://{local_label} (auth={}, slots={}, max_queued={})",
+        if cfg.api_key.is_some() {
             "bearer"
         } else {
             "loopback-only"
-        }
+        },
+        pool.capacity(),
+        pool.max_queued(),
     );
-    let rt_shared = Arc::new(Mutex::new(ProxyState {
-        rt,
+    let session_registry = Arc::new(Mutex::new(SessionRegistryState {
         sessions: SessionStore::new(PROXY_MAX_SESSIONS, PROXY_SESSION_TTL_NS),
         last_active_session: None,
     }));
+    let conv_gate = Arc::new(ConversationGate::new());
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let expected_key = Arc::new(api_key);
+    let max_conns = MAX_CONCURRENT_PROXY_CONNS
+        .max(
+            pool.capacity()
+                .saturating_add(pool.max_queued())
+                .saturating_add(4),
+        )
+        .min(128);
+    let cfg = Arc::new(cfg);
 
     for stream in listener.incoming() {
+        if shutdown.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+            break;
+        }
         let Ok(mut stream) = stream else {
             continue;
         };
+        if shutdown.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+            break;
+        }
         let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_CONCURRENT_PROXY_CONNS {
+        if prev >= max_conns {
             active_conns.fetch_sub(1, Ordering::AcqRel);
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            write_http_json(
+            write_http_json_with_headers(
                 &mut stream,
                 "503 Service Unavailable",
+                "Retry-After: 1\r\n",
                 r#"{"error":"proxy connection limit reached"}"#,
             );
             continue;
         }
         let conn_guard = ActiveConnGuard(Arc::clone(&active_conns));
-        let rt_clone = Arc::clone(&rt_shared);
-        let key_clone = Arc::clone(&expected_key);
+        let pool_clone = Arc::clone(&pool);
+        let sessions_clone = Arc::clone(&session_registry);
+        let conv_gate_clone = Arc::clone(&conv_gate);
+        let cfg_clone = Arc::clone(&cfg);
         let spawn_res = thread::Builder::new()
             .name("mindfall-proxy-conn".into())
             .spawn(move || {
@@ -3927,7 +4156,7 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                     );
                     return;
                 }
-                if !is_authorized_request(key_clone.as_deref(), req.auth_hdr.as_deref()) {
+                if !is_authorized_request(cfg_clone.api_key.as_deref(), req.auth_hdr.as_deref()) {
                     write_http_json(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
                     return;
                 }
@@ -3983,106 +4212,228 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                     };
 
                     let principal_id = principal_id_from_auth(req.auth_hdr.as_deref());
-                    let now_ns = default_now_ns();
-                    let turn_outcome = {
-                        let Ok(mut state) = rt_clone.lock() else {
+                    let scoped_key = conv_id.as_ref().map(|cid| ScopedSessionKey {
+                        principal: principal_id.clone(),
+                        tenant_id: cfg_clone.tenant_id,
+                        repo_scope: cfg_clone.repo_scope.clone(),
+                        conversation_id: cid.clone(),
+                    });
+                    let session_key = scoped_key.as_ref().map(ScopedSessionKey::to_session_key);
+                    let scoped_conv_id = scoped_key
+                        .as_ref()
+                        .map(ScopedSessionKey::scoped_backend_conversation_id);
+
+                    let wait_start = Instant::now();
+                    // 1. Serialize same-conversation requests BEFORE acquiring a generation slot
+                    //    so waiters on conversation A never starve independent conversation B.
+                    let _conv_guard = if let Some(ref sk) = scoped_key {
+                        match conv_gate_clone.acquire_timeout(sk.clone(), cfg_clone.queue_timeout) {
+                            Ok(Some(g)) => Some(g),
+                            Ok(None) => {
+                                write_http_json_with_headers(
+                                    &mut stream,
+                                    "503 Service Unavailable",
+                                    "Retry-After: 1\r\n",
+                                    r#"{"error":"timed out waiting for in-flight turn on the same conversation"}"#,
+                                );
+                                return;
+                            }
+                            Err(e) => {
+                                write_http_json(
+                                    &mut stream,
+                                    "500 Internal Server Error",
+                                    &serde_json::json!({"error": e.to_string()}).to_string(),
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    // 2. Acquire an exclusive pooled MindfallRuntime within remaining queue budget.
+                    let remaining_wait = cfg_clone
+                        .queue_timeout
+                        .saturating_sub(wait_start.elapsed());
+                    let mut lease = match pool_clone.acquire_timeout(remaining_wait) {
+                        Ok(l) => l,
+                        Err(PoolAcquireError::QueueFull) => {
+                            write_http_json_with_headers(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "Retry-After: 1\r\n",
+                                r#"{"error":"proxy generation queue full"}"#,
+                            );
+                            return;
+                        }
+                        Err(PoolAcquireError::Timeout) => {
+                            write_http_json_with_headers(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "Retry-After: 1\r\n",
+                                r#"{"error":"timed out waiting for a generation slot"}"#,
+                            );
+                            return;
+                        }
+                        Err(PoolAcquireError::Exhausted) => {
+                            write_http_json_with_headers(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "Retry-After: 1\r\n",
+                                r#"{"error":"all generation slots are currently unavailable"}"#,
+                            );
+                            return;
+                        }
+                        Err(PoolAcquireError::Poisoned) => {
                             write_http_json(
                                 &mut stream,
                                 "500 Internal Server Error",
-                                r#"{"error":"runtime mutex poisoned"}"#,
+                                r#"{"error":"runtime pool poisoned"}"#,
+                            );
+                            return;
+                        }
+                    };
+                    let queue_wait_ms = wait_start.elapsed().as_millis() as u64;
+
+                    // 3. Evaluate session history match under a short registry lock, then drop it.
+                    let now_ns = default_now_ns();
+                    let (is_warm, history_match, session_turn) = {
+                        let Ok(mut reg) = sessions_clone.lock() else {
+                            write_http_json(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                r#"{"error":"session registry mutex poisoned"}"#,
                             );
                             return;
                         };
-                        let session_key = conv_id.as_ref().map(|cid| SessionKey {
-                            principal: principal_id.clone(),
-                            conversation_id: cid.clone(),
-                        });
-                        let (is_warm, session_turn) = if let Some(ref sk) = session_key {
-                            let decision = state.sessions.prepare_turn(
+                        if let Some(ref sk) = session_key {
+                            let decision = reg.sessions.prepare_turn(
                                 sk,
                                 &chat_msgs,
-                                "mindfall-proxy",
-                                1,
+                                &cfg_clone.model_fingerprint,
+                                cfg_clone.policy_generation,
                                 now_ns,
                             );
                             match decision {
-                                ReuseDecision::WarmHit { turn_number, .. }
-                                    if state.last_active_session.as_ref() == Some(sk) =>
-                                {
-                                    (true, turn_number)
+                                ReuseDecision::WarmHit { turn_number, .. } => {
+                                    let warm = cfg_clone.allow_single_slot_warm_reuse
+                                        && pool_clone.capacity() == 1
+                                        && reg.last_active_session.as_ref() == Some(sk);
+                                    (warm, true, turn_number)
                                 }
-                                ReuseDecision::WarmHit { turn_number, .. } => (false, turn_number),
-                                ReuseDecision::ColdMiss { .. } => (false, 1),
+                                ReuseDecision::ColdMiss { .. } => (false, false, 1),
                             }
                         } else {
-                            (false, 1)
-                        };
-                        let reset_res = if is_warm {
-                            Ok(())
-                        } else {
-                            state.rt.reset_backend()
-                        };
-                        let scoped_conv_id = conv_id
-                            .as_deref()
-                            .map(|cid| format!("p{principal_id}:{cid}"));
-                        let res = if let Err(e) = reset_res {
-                            Err(e)
-                        } else {
-                            let cap_guard = RtCapGuard(&mut state.rt);
-                            cap_guard
-                                .0
-                                .backend_mut()
-                                .set_max_tokens_per_step(req_max_tokens);
-                            cap_guard
-                                .0
-                                .backend_mut()
-                                .set_chat_history(&chat_msgs, scoped_conv_id.as_deref());
-                            cap_guard
-                                .0
-                                .run_turn_with_hybrid_routing(&flat_prompt)
-                                .map(|out| (out, cap_guard.0.backend().last_usage()))
-                        };
-                        if let Ok((ref out, _)) = res {
-                            if let Some(sk) = session_key {
-                                let ev_revs: Vec<(i64, i64)> = out
-                                    .events
-                                    .iter()
-                                    .filter_map(|e| match &e.outcome {
-                                        Some(
-                                            mindfall::protocol::ProtocolOutcome::Query {
-                                                hits,
-                                                ..
-                                            }
-                                            | mindfall::protocol::ProtocolOutcome::Load {
-                                                hits, ..
-                                            },
-                                        ) => Some(hits.iter().map(|h| (h.id, h.valid_from_ts))),
-                                        _ => None,
-                                    })
-                                    .flatten()
-                                    .collect();
-                                state.sessions.record_turn_completion(
-                                    sk.clone(),
-                                    &chat_msgs,
-                                    ev_revs,
-                                    "mindfall-proxy".to_string(),
-                                    1,
-                                    out.kv_tokens_ingested,
-                                    now_ns,
-                                );
-                                state.last_active_session = Some(sk);
-                            } else {
-                                state.last_active_session = None;
+                            (false, false, 1)
+                        }
+                    }; // Session registry lock dropped BEFORE any backend I/O or generation!
+
+                    // 4. Execute the turn completely lock-free on the exclusively owned runtime.
+                    let gen_start = Instant::now();
+                    let reset_res = if is_warm {
+                        Ok(())
+                    } else {
+                        lease.reset_backend()
+                    };
+                    let res = if let Err(e) = reset_res {
+                        Err(e)
+                    } else {
+                        let cap_guard = RtCapGuard(&mut *lease);
+                        cap_guard
+                            .0
+                            .backend_mut()
+                            .set_max_tokens_per_step(req_max_tokens);
+                        cap_guard
+                            .0
+                            .backend_mut()
+                            .set_chat_history(&chat_msgs, scoped_conv_id.as_deref());
+                        cap_guard
+                            .0
+                            .run_turn_with_hybrid_routing(&flat_prompt)
+                            .map(|out| (out, cap_guard.0.backend().last_usage()))
+                    };
+                    let generation_ms = gen_start.elapsed().as_millis() as u64;
+
+                    // 5. Update session metadata under a short lock, or mark unhealthy on error.
+                    match &res {
+                        Ok((out, _)) => {
+                            if let Ok(mut reg) = sessions_clone.lock() {
+                                if let Some(sk) = session_key {
+                                    let ev_revs: Vec<(i64, i64)> = out
+                                        .events
+                                        .iter()
+                                        .filter_map(|e| match &e.outcome {
+                                            Some(
+                                                mindfall::protocol::ProtocolOutcome::Query {
+                                                    hits,
+                                                    ..
+                                                }
+                                                | mindfall::protocol::ProtocolOutcome::Load {
+                                                    hits,
+                                                    ..
+                                                },
+                                            ) => Some(
+                                                hits.iter().map(|h| (h.id, h.valid_from_ts)),
+                                            ),
+                                            _ => None,
+                                        })
+                                        .flatten()
+                                        .collect();
+                                    let done_ns = default_now_ns();
+                                    reg.sessions.record_turn_completion(
+                                        sk.clone(),
+                                        &chat_msgs,
+                                        ev_revs,
+                                        cfg_clone.model_fingerprint.clone(),
+                                        cfg_clone.policy_generation,
+                                        out.kv_tokens_ingested,
+                                        done_ns,
+                                    );
+                                    reg.last_active_session = Some(sk);
+                                } else {
+                                    reg.last_active_session = None;
+                                }
                             }
                         }
-                        res.map(|(out, usage)| (out, usage, is_warm, session_turn))
-                    }; // Mutex guard dropped BEFORE serializing or writing socket response!
+                        Err(_) => {
+                            lease.mark_unhealthy();
+                            if pool_clone.capacity() == 1 {
+                                if let Ok(mut reg) = sessions_clone.lock() {
+                                    reg.last_active_session = None;
+                                }
+                            }
+                        }
+                    }
+
+                    // Release runtime slot and conversation lock BEFORE writing the socket response.
+                    drop(lease);
+                    drop(_conv_guard);
+
+                    let turn_outcome = res.map(|(out, usage)| {
+                        (
+                            out,
+                            usage,
+                            is_warm,
+                            history_match,
+                            session_turn,
+                            queue_wait_ms,
+                            generation_ms,
+                        )
+                    });
 
                     match turn_outcome {
-                        Ok((out, backend_usage, is_warm, session_turn)) => {
+                        Ok((
+                            out,
+                            backend_usage,
+                            is_warm,
+                            history_match,
+                            session_turn,
+                            queue_wait_ms,
+                            generation_ms,
+                        )) => {
                             let (prompt_tokens, completion_tokens) = backend_usage
                                 .unwrap_or((out.kv_tokens_ingested, out.tokens_generated));
-                            let content = if show_trace {
+                            let content = if cfg_clone.show_trace {
                                 &out.full_transcript
                             } else {
                                 &out.final_answer
@@ -4093,7 +4444,10 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
                                 "model": "mindfall",
                                 "mindfall_memory_ops": out.events.len(),
                                 "mindfall_session_warm": is_warm,
+                                "mindfall_session_history_match": history_match,
                                 "mindfall_session_turn": session_turn,
+                                "mindfall_queue_wait_ms": queue_wait_ms,
+                                "mindfall_generation_ms": generation_ms,
                                 "choices": [{
                                     "index": 0,
                                     "message": {
@@ -4170,6 +4524,16 @@ fn run_http_proxy<B: LlamaBackend + 'static>(
         }
     }
     Ok(())
+}
+
+fn run_http_proxy<B: LlamaBackend + 'static>(
+    bind_addr: &str,
+    rt: MindfallRuntime<B>,
+    cfg: ProxyServeConfig,
+    max_queued: usize,
+) -> mindfall::Result<()> {
+    let pool = Arc::new(RuntimePool::new(vec![rt], max_queued)?);
+    run_http_proxy_with_pool(bind_addr, pool, cfg)
 }
 
 fn parse_tool_invocation_json(
@@ -4373,6 +4737,14 @@ fn build_runtime_kv_attachments(
     _now_ns: i64,
     max_decoded_cache_bytes: usize,
 ) -> mindfall::Result<RuntimeKvAttachments> {
+    if cli.max_concurrent_turns > 1 {
+        return Ok(RuntimeKvAttachments {
+            session: None,
+            page_store: None,
+            page_ref: None,
+            _temp_guard: None,
+        });
+    }
     if cli.kv_page.is_some() && cli.kv_page_dir.is_some() {
         return Err(mindfall::error::MindfallError::Validation(
             "--kv-page and --kv-page-dir cannot be combined".into(),
@@ -4596,16 +4968,35 @@ fn run_hybrid_capture<B: LlamaBackend + 'static>(
     Ok(())
 }
 
+fn build_proxy_serve_config(
+    cli: &CliArgs,
+    cfg: &RuntimeConfig,
+    backend_tag: &str,
+    allow_single_slot_warm_reuse: bool,
+) -> ProxyServeConfig {
+    ProxyServeConfig {
+        show_trace: cli.show_trace,
+        api_key: cli.api_key.clone(),
+        tenant_id: cfg.tenant_id,
+        repo_scope: format_repo_scope(cfg),
+        model_fingerprint: proxy_model_fingerprint(cli, backend_tag),
+        policy_generation: cfg.min_policy_generation.max(1),
+        allow_single_slot_warm_reuse,
+        queue_timeout: Duration::from_millis(cli.queue_timeout_ms),
+    }
+}
+
 fn dispatch_backend<B: LlamaBackend + 'static>(
     cli: &CliArgs,
     mut rt: MindfallRuntime<B>,
     kv_page_store: Option<Arc<MemoryPageStore>>,
+    proxy_cfg: ProxyServeConfig,
 ) -> mindfall::Result<()> {
     if cli.capture_hybrid_state {
         return run_hybrid_capture(cli, &mut rt, kv_page_store);
     }
     if let Some(ref bind_addr) = cli.serve {
-        return run_http_proxy(bind_addr, rt, cli.show_trace, cli.api_key.clone());
+        return run_http_proxy(bind_addr, rt, proxy_cfg, cli.max_queued_turns);
     }
     if cli.repl {
         return run_repl_loop(&mut rt, cli.show_trace);
@@ -4672,9 +5063,81 @@ fn main() {
         }
     };
 
+    // Phase 2 thin stdio bridge: dispatched BEFORE DB open, embedder load, or watcher startup.
+    if let Some(ref sock_path) = cli.mcp_connect {
+        if cli.mcp
+            || cli.mcp_socket.is_some()
+            || cli.serve.is_some()
+            || cli.repl
+            || cli.db.is_some()
+            || cli.llama_server.is_some()
+            || cli.tripi_server.is_some()
+            || cli.tripi_cli.is_some()
+            || cli.model.is_some()
+            || cli.scripted.is_some()
+            || cli.allow_writes
+            || cli.allow_retire
+            || cli.ingest_repo.is_some()
+            || cli.sync_repo.is_some()
+            || cli.watch_repo.is_some()
+            || cli.max_concurrent_turns != 1
+            || cli.max_queued_turns != 16
+            || cli.queue_timeout_ms != 30_000
+            || cli.max_mcp_clients != DEFAULT_MAX_MCP_CLIENTS
+            || cli.max_mcp_inflight != DEFAULT_MAX_MCP_INFLIGHT
+        {
+            eprintln!(
+                "error: --mcp-connect is a thin stdio bridge and cannot be combined with --db, --mcp, --mcp-socket, --serve, --allow-writes, concurrency/pool flags, repo sync, or backend flags"
+            );
+            process::exit(2);
+        }
+        if let Err(e) = run_mcp_connect_stdio(sock_path) {
+            eprintln!("mcp-connect error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if cli.mcp && cli.mcp_socket.is_some() {
+        eprintln!("error: --mcp (stdio) and --mcp-socket (Unix daemon) cannot be combined");
+        process::exit(2);
+    }
+
+    if cli.mcp_socket.is_some() && cli.allow_retire && !cli.allow_writes {
+        eprintln!("error: --allow-retire in --mcp-socket requires --allow-writes");
+        process::exit(2);
+    }
+
+    if cli.mcp_socket.is_some() && cli.serve.is_none() && cli.strict_write_intent {
+        eprintln!("error: --strict-write-intent is not applicable in standalone --mcp-socket mode");
+        process::exit(2);
+    }
+
     if cli.serve.is_some() && cli.allow_retire && !cli.allow_writes {
         eprintln!("error: --allow-retire in --serve requires --allow-writes");
         process::exit(2);
+    }
+
+    if cli.max_concurrent_turns > 1 {
+        if cli.serve.is_none() {
+            eprintln!("error: --max-concurrent-turns > 1 requires --serve");
+            process::exit(2);
+        }
+        if cli.scripted.is_some()
+            || cli.tripi_cli.is_some()
+            || (cli.llama_server.is_none() && cli.tripi_server.is_none())
+        {
+            eprintln!(
+                "error: --max-concurrent-turns > 1 is only supported with qualified multi-slot HTTP backends (--llama-server or --tripi-server); single-slot backends (--model/llama-ffi, --tripi-cli, --scripted) must stay at 1"
+            );
+            process::exit(2);
+        }
+        if cli.kv_page.is_some() || cli.kv_page_dir.is_some() || cli.family_contract.is_some() {
+            eprintln!(
+                "error: --max-concurrent-turns > 1 cannot yet be combined with --kv-page, --kv-page-dir, or --family-contract (keep KV/hybrid injection serialized at 1 until cross-runtime invalidation lands)"
+            );
+            process::exit(2);
+        }
     }
 
     if cli.llama_server.is_some() && (cli.tripi_server.is_some() || cli.tripi_cli.is_some()) {
@@ -5247,6 +5710,7 @@ fn main() {
         || cli.recall_bridge.is_some()
         || cli.archive_media.is_some()
         || cli.mcp
+        || cli.mcp_socket.is_some()
         || cli.repl
         || cli.serve.is_some();
 
@@ -5660,6 +6124,7 @@ fn main() {
         && cli.watch_repo.is_none()
         && auto_repo_root.is_none()
         && !cli.mcp
+        && cli.mcp_socket.is_none()
         && cli.serve.is_none()
         && !cli.repl
         && cli.scripted.is_none()
@@ -6022,6 +6487,7 @@ fn main() {
     let persistent_session = cli.repl
         || cli.serve.is_some()
         || cli.mcp
+        || cli.mcp_socket.is_some()
         || (cli.model.is_some()
             && cli.tripi_cli.is_none()
             && cli.scripted.is_none()
@@ -6289,6 +6755,8 @@ fn main() {
         }
     }
 
+    let service_turn_ids = Arc::new(TurnIdAllocator::new());
+
     if cli.mcp {
         let mcp_ledger = if cli.allow_writes {
             let anchor_key = match parse_ledger_hmac_key() {
@@ -6298,30 +6766,17 @@ fn main() {
                     process::exit(1);
                 }
             };
-            let pending_inputs: Vec<_> = match store.pending_outbox_receipts() {
-                Ok(v) => v.into_iter().map(|r| r.into_ledger_input()).collect(),
+            match open_or_recover_turn_ledger(&db_path, &store, anchor_key) {
+                Ok(l) => Some(l),
                 Err(e) => {
-                    eprintln!("failed to read turn ledger outbox: {e}");
-                    process::exit(1);
-                }
-            };
-            match TurnLedger::open_and_recover(&db_path, anchor_key, &pending_inputs) {
-                Ok(mut l) => {
-                    if let Err(e) = store.reconcile_turn_ledger_outbox(&mut l) {
-                        eprintln!("failed to reconcile turn ledger outbox: {e}");
-                        process::exit(1);
-                    }
-                    Some(Arc::new(Mutex::new(l)))
-                }
-                Err(e) => {
-                    eprintln!("failed to open turn ledger: {e}");
+                    eprintln!("failed to open/reconcile turn ledger: {e}");
                     process::exit(1);
                 }
             }
         } else {
             None
         };
-        let mut mcp_ctx = McpServerContext {
+        let mcp_ctx = McpServerContext {
             store: &store,
             embedder: embedder.clone(),
             embed_cache_stats: embed_cache_stats_fn.clone(),
@@ -6341,11 +6796,79 @@ fn main() {
         };
         let stdin = io::stdin();
         let stdout = io::stdout();
-        if let Err(e) = serve_mcp_stdio(stdin.lock(), stdout.lock(), &mut mcp_ctx) {
+        if let Err(e) = serve_mcp_stdio_with_turn_ids(
+            stdin.lock(),
+            stdout.lock(),
+            &mcp_ctx,
+            &service_turn_ids,
+            None,
+        ) {
             eprintln!("mcp server error: {e}");
             process::exit(1);
         }
         return;
+    }
+
+    let has_generation_backend = cli.scripted.is_some()
+        || cli.llama_server.is_some()
+        || cli.tripi_server.is_some()
+        || cli.tripi_cli.is_some()
+        || cli.model.is_some()
+        || cli.serve.is_some()
+        || cli.repl;
+
+    if let Some(ref sock_path) = cli.mcp_socket {
+        if !has_generation_backend {
+            let mcp_ledger = if cli.allow_writes {
+                let anchor_key = match parse_ledger_hmac_key() {
+                    Ok(k) => k,
+                    Err(msg) => {
+                        eprintln!("ledger key error: {msg}");
+                        process::exit(1);
+                    }
+                };
+                match open_or_recover_turn_ledger(&db_path, &store, anchor_key) {
+                    Ok(l) => Some(l),
+                    Err(e) => {
+                        eprintln!("failed to open/reconcile turn ledger: {e}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
+            let resources = ServiceResources::new(Arc::clone(&store), Arc::clone(&embedder))
+                .with_embed_cache_stats(embed_cache_stats_fn.clone())
+                .with_turn_ledger(mcp_ledger)
+                .with_turn_ids(Arc::clone(&service_turn_ids));
+            let mcp_cfg = McpServerConfig {
+                tenant_id: cli.tenant_id,
+                default_repo_id: cli.repo_id,
+                allow_writes: cli.allow_writes,
+                allow_retire: cli.allow_retire && cli.allow_writes,
+                now_ns: if cli.use_wall_clock {
+                    None
+                } else {
+                    Some(cli.now_ns)
+                },
+                guarded_supersede: cli.guarded_supersede,
+            };
+            let sock_cfg = McpSocketConfig {
+                socket_path: sock_path.clone(),
+                max_clients: cli.max_mcp_clients,
+                max_inflight_tools: cli.max_mcp_inflight,
+            };
+            if let Err(e) = serve_mcp_unix_socket(
+                resources,
+                mcp_cfg,
+                sock_cfg,
+                Arc::new(AtomicBool::new(false)),
+            ) {
+                eprintln!("mcp socket daemon error: {e}");
+                process::exit(1);
+            }
+            return;
+        }
     }
 
     if cli.consolidate {
@@ -6681,37 +7204,25 @@ fn main() {
         ..Default::default()
     };
 
-    let runtime_turn_ledger = if cfg.allow_mutations {
-        let anchor_key = match parse_ledger_hmac_key() {
-            Ok(k) => k,
-            Err(msg) => {
-                eprintln!("ledger key error: {msg}");
-                process::exit(1);
-            }
-        };
-        let pending_inputs: Vec<_> = match store.pending_outbox_receipts() {
-            Ok(v) => v.into_iter().map(|r| r.into_ledger_input()).collect(),
-            Err(e) => {
-                eprintln!("failed to read turn ledger outbox: {e}");
-                process::exit(1);
-            }
-        };
-        match TurnLedger::open_and_recover(&db_path, anchor_key, &pending_inputs) {
-            Ok(mut l) => {
-                if let Err(e) = store.reconcile_turn_ledger_outbox(&mut l) {
-                    eprintln!("failed to reconcile turn ledger outbox: {e}");
+    let runtime_turn_ledger =
+        if cfg.allow_mutations || (cli.mcp_socket.is_some() && cli.allow_writes) {
+            let anchor_key = match parse_ledger_hmac_key() {
+                Ok(k) => k,
+                Err(msg) => {
+                    eprintln!("ledger key error: {msg}");
                     process::exit(1);
                 }
-                Some(Arc::new(std::sync::Mutex::new(l)))
+            };
+            match open_or_recover_turn_ledger(&db_path, &store, anchor_key) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    eprintln!("failed to open/reconcile turn ledger: {e}");
+                    process::exit(1);
+                }
             }
-            Err(e) => {
-                eprintln!("failed to open turn ledger: {e}");
-                process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     let kv_attachments = match build_runtime_kv_attachments(
         &cli,
@@ -6733,11 +7244,62 @@ fn main() {
     let kv_page_ref = kv_attachments.page_ref;
     let _kv_temp_guard = kv_attachments._temp_guard;
 
+    let shared_resources = ServiceResources::new(Arc::clone(&store), Arc::clone(&embedder))
+        .with_embed_cache_stats(embed_cache_stats_fn.clone())
+        .with_reranker(reranker.clone())
+        .with_turn_ledger(runtime_turn_ledger.clone())
+        .with_kv_page_session(kv_session.clone())
+        .with_kv_page_store(kv_page_store.clone())
+        .with_turn_ids(Arc::clone(&service_turn_ids));
+
+    // Combined mode: when --mcp-socket is passed alongside --serve/backend, start the
+    // multi-client MCP daemon on a background thread sharing the exact same ServiceResources.
+    let _mcp_socket_guard: Option<McpSocketServerHandle> = if let Some(ref sock_path) =
+        cli.mcp_socket
+    {
+        let mcp_cfg = McpServerConfig {
+            tenant_id: cli.tenant_id,
+            default_repo_id: cli.repo_id,
+            allow_writes: cli.allow_writes,
+            allow_retire: cli.allow_retire && cli.allow_writes,
+            now_ns: if cli.use_wall_clock {
+                None
+            } else {
+                Some(cli.now_ns)
+            },
+            guarded_supersede: cli.guarded_supersede,
+        };
+        let sock_cfg = McpSocketConfig {
+            socket_path: sock_path.clone(),
+            max_clients: cli.max_mcp_clients,
+            max_inflight_tools: cli.max_mcp_inflight,
+        };
+        match spawn_mcp_unix_socket_server(shared_resources.clone(), mcp_cfg, sock_cfg) {
+            Ok(h) => {
+                eprintln!(
+                    "[mindfall_runtime] co-hosted MCP daemon listening on unix://{} (max_clients={}, max_inflight={})",
+                    sock_path.display(),
+                    cli.max_mcp_clients,
+                    cli.max_mcp_inflight,
+                );
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("mcp socket daemon startup error: {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(ref script) = cli.scripted {
+        let proxy_cfg = build_proxy_serve_config(&cli, &cfg, "scripted", true);
         let backend = ScriptedLlamaBackend::from_script(script);
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
             .with_turn_ledger(runtime_turn_ledger)
+            .with_turn_id_allocator(Some(Arc::clone(&service_turn_ids)))
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store.clone())
             .with_kv_page_ref(kv_page_ref)
@@ -6747,7 +7309,7 @@ fn main() {
                 cli.kv_expected_adapter_fp.clone(),
             )
             .with_kv_literal_hints(cli.literal_hints.clone());
-        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
+        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store, proxy_cfg) {
             eprintln!("runtime error: {e}");
             process::exit(1);
         }
@@ -6778,32 +7340,74 @@ fn main() {
         } else {
             None
         };
-        let backend = TriPiBackend::llama_server(LlamaServerConfig {
-            host: host.to_string(),
-            port,
-            model_name,
-            server_endpoint: cli.tripi_endpoint,
-            system_prompt,
-            cache_prompt: true,
-            max_tokens_per_step: cli.max_tokens_per_step,
-            repeat_penalty: cli.repeat_penalty,
-            effective_context_window: cli.context_window,
-        })
-        .with_llama_lora_gate_id(cli.lora_gate_id)
-        .with_lora_memory_scale(cli.lora_memory_scale);
-        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
-            .with_reranker(reranker)
-            .with_turn_ledger(runtime_turn_ledger)
-            .with_kv_page_session(kv_session)
-            .with_kv_page_store(kv_page_store.clone())
-            .with_kv_page_ref(kv_page_ref)
-            .with_kv_expected_fingerprints(
-                cli.kv_expected_tokenizer_fp.clone(),
-                cli.kv_expected_model_fp.clone(),
-                cli.kv_expected_adapter_fp.clone(),
+        let host_owned = host.to_string();
+        let tripi_endpoint = cli.tripi_endpoint;
+        let max_tokens_per_step = cli.max_tokens_per_step;
+        let repeat_penalty = cli.repeat_penalty;
+        let context_window = cli.context_window;
+        let lora_gate_id = cli.lora_gate_id;
+        let lora_memory_scale = cli.lora_memory_scale;
+        let kv_expected_tokenizer_fp = cli.kv_expected_tokenizer_fp.clone();
+        let kv_expected_model_fp = cli.kv_expected_model_fp.clone();
+        let kv_expected_adapter_fp = cli.kv_expected_adapter_fp.clone();
+        let literal_hints = cli.literal_hints.clone();
+        let shared_for_llama = shared_resources.clone();
+        let cfg_for_llama = cfg.clone();
+        let kv_page_ref_for_llama = kv_page_ref.clone();
+        let make_llama_rt = move || {
+            let backend = TriPiBackend::llama_server(LlamaServerConfig {
+                host: host_owned.clone(),
+                port,
+                model_name: model_name.clone(),
+                server_endpoint: tripi_endpoint,
+                system_prompt: system_prompt.clone(),
+                cache_prompt: true,
+                max_tokens_per_step,
+                repeat_penalty,
+                effective_context_window: context_window,
+            })
+            .with_llama_lora_gate_id(lora_gate_id)
+            .with_lora_memory_scale(lora_memory_scale);
+            MindfallRuntime::new(
+                Arc::clone(&shared_for_llama.store),
+                backend,
+                Some(Arc::clone(&shared_for_llama.embedder)),
+                cfg_for_llama.clone(),
             )
-            .with_kv_literal_hints(cli.literal_hints.clone());
-        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
+            .with_reranker(shared_for_llama.reranker.clone())
+            .with_turn_ledger(shared_for_llama.turn_ledger.clone())
+            .with_turn_id_allocator(Some(Arc::clone(&shared_for_llama.turn_ids)))
+            .with_kv_page_session(shared_for_llama.kv_page_session.clone())
+            .with_kv_page_store(shared_for_llama.kv_page_store.clone())
+            .with_kv_page_ref(kv_page_ref_for_llama.clone())
+            .with_kv_expected_fingerprints(
+                kv_expected_tokenizer_fp.clone(),
+                kv_expected_model_fp.clone(),
+                kv_expected_adapter_fp.clone(),
+            )
+            .with_kv_literal_hints(literal_hints.clone())
+        };
+        let proxy_cfg =
+            build_proxy_serve_config(&cli, &cfg, "llama-server", cli.max_concurrent_turns == 1);
+        if let Some(ref bind_addr) = cli.serve {
+            let runtimes: Vec<_> = (0..cli.max_concurrent_turns)
+                .map(|_| make_llama_rt())
+                .collect();
+            let pool = match RuntimePool::new(runtimes, cli.max_queued_turns) {
+                Ok(p) => Arc::new(p.with_replacement_factory(move || Ok(make_llama_rt()))),
+                Err(e) => {
+                    eprintln!("llama-server pool init error: {e}");
+                    process::exit(1);
+                }
+            };
+            if let Err(e) = run_http_proxy_with_pool(bind_addr, pool, proxy_cfg) {
+                eprintln!("llama-server runtime error: {e}");
+                process::exit(1);
+            }
+            return;
+        }
+        let rt = make_llama_rt();
+        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store, proxy_cfg) {
             eprintln!("llama-server runtime error: {e}");
             process::exit(1);
         }
@@ -6834,46 +7438,79 @@ fn main() {
         } else {
             None
         };
-        let backend = TriPiBackend::new(TriPiConfig {
-            mode: TriPiMode::Server {
-                host: host.to_string(),
-                port,
-                model_name,
-            },
-            server_endpoint: cli.tripi_endpoint,
-            system_prompt,
-            pin_prefix: true,
-            conversation_id: None,
-            drafter_path: cli.draft_model.clone(),
-            drafter_k: cli.drafter_k.or(Some(3)),
-            mmproj_path: cli.mmproj.clone(),
-            image_path: cli.image.clone(),
-            npu_cache_path: cli.npu_cache.clone(),
-            profile: cli.profile.clone(),
-            max_tokens_per_step: cli.max_tokens_per_step,
-            repeat_penalty: cli.repeat_penalty,
-            effective_context_window: cli.context_window,
-            extra_cli_args: Vec::new(),
-        })
-        .with_lora_memory_scale(cli.lora_memory_scale);
-        let backend = attach_family_contract(backend, &cli);
-        let backend = match cli.max_hybrid_page_bytes {
-            Some(cap) => backend.with_max_hybrid_page_bytes(cap),
-            None => backend,
-        };
-        let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
-            .with_reranker(reranker)
-            .with_turn_ledger(runtime_turn_ledger)
-            .with_kv_page_session(kv_session)
-            .with_kv_page_store(kv_page_store.clone())
-            .with_kv_page_ref(kv_page_ref)
-            .with_kv_expected_fingerprints(
-                cli.kv_expected_tokenizer_fp.clone(),
-                cli.kv_expected_model_fp.clone(),
-                cli.kv_expected_adapter_fp.clone(),
+        let host_owned = host.to_string();
+        let cli_for_tripi = cli.clone();
+        let shared_for_tripi = shared_resources.clone();
+        let cfg_for_tripi = cfg.clone();
+        let kv_page_ref_for_tripi = kv_page_ref.clone();
+        let make_tripi_rt = move || {
+            let backend = TriPiBackend::new(TriPiConfig {
+                mode: TriPiMode::Server {
+                    host: host_owned.clone(),
+                    port,
+                    model_name: model_name.clone(),
+                },
+                server_endpoint: cli_for_tripi.tripi_endpoint,
+                system_prompt: system_prompt.clone(),
+                pin_prefix: true,
+                conversation_id: None,
+                drafter_path: cli_for_tripi.draft_model.clone(),
+                drafter_k: cli_for_tripi.drafter_k.or(Some(3)),
+                mmproj_path: cli_for_tripi.mmproj.clone(),
+                image_path: cli_for_tripi.image.clone(),
+                npu_cache_path: cli_for_tripi.npu_cache.clone(),
+                profile: cli_for_tripi.profile.clone(),
+                max_tokens_per_step: cli_for_tripi.max_tokens_per_step,
+                repeat_penalty: cli_for_tripi.repeat_penalty,
+                effective_context_window: cli_for_tripi.context_window,
+                extra_cli_args: Vec::new(),
+            })
+            .with_lora_memory_scale(cli_for_tripi.lora_memory_scale);
+            let backend = attach_family_contract(backend, &cli_for_tripi);
+            let backend = match cli_for_tripi.max_hybrid_page_bytes {
+                Some(cap) => backend.with_max_hybrid_page_bytes(cap),
+                None => backend,
+            };
+            MindfallRuntime::new(
+                Arc::clone(&shared_for_tripi.store),
+                backend,
+                Some(Arc::clone(&shared_for_tripi.embedder)),
+                cfg_for_tripi.clone(),
             )
-            .with_kv_literal_hints(cli.literal_hints.clone());
-        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
+            .with_reranker(shared_for_tripi.reranker.clone())
+            .with_turn_ledger(shared_for_tripi.turn_ledger.clone())
+            .with_turn_id_allocator(Some(Arc::clone(&shared_for_tripi.turn_ids)))
+            .with_kv_page_session(shared_for_tripi.kv_page_session.clone())
+            .with_kv_page_store(shared_for_tripi.kv_page_store.clone())
+            .with_kv_page_ref(kv_page_ref_for_tripi.clone())
+            .with_kv_expected_fingerprints(
+                cli_for_tripi.kv_expected_tokenizer_fp.clone(),
+                cli_for_tripi.kv_expected_model_fp.clone(),
+                cli_for_tripi.kv_expected_adapter_fp.clone(),
+            )
+            .with_kv_literal_hints(cli_for_tripi.literal_hints.clone())
+        };
+        let proxy_cfg =
+            build_proxy_serve_config(&cli, &cfg, "tripi-server", cli.max_concurrent_turns == 1);
+        if let Some(ref bind_addr) = cli.serve {
+            let runtimes: Vec<_> = (0..cli.max_concurrent_turns)
+                .map(|_| make_tripi_rt())
+                .collect();
+            let pool = match RuntimePool::new(runtimes, cli.max_queued_turns) {
+                Ok(p) => Arc::new(p.with_replacement_factory(move || Ok(make_tripi_rt()))),
+                Err(e) => {
+                    eprintln!("tripi-server pool init error: {e}");
+                    process::exit(1);
+                }
+            };
+            if let Err(e) = run_http_proxy_with_pool(bind_addr, pool, proxy_cfg) {
+                eprintln!("tripi-server runtime error: {e}");
+                process::exit(1);
+            }
+            return;
+        }
+        let rt = make_tripi_rt();
+        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store, proxy_cfg) {
             eprintln!("tripi-server runtime error: {e}");
             process::exit(1);
         }
@@ -6888,6 +7525,7 @@ fn main() {
         let drafter_k = cli
             .drafter_k
             .or_else(|| cli.draft_model.as_ref().map(|_| 3));
+        let proxy_cfg = build_proxy_serve_config(&cli, &cfg, "tripi-cli", true);
         let backend = TriPiBackend::new(TriPiConfig {
             mode: TriPiMode::Cli {
                 binary: tripi_bin.clone(),
@@ -6911,6 +7549,7 @@ fn main() {
         let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
             .with_reranker(reranker)
             .with_turn_ledger(runtime_turn_ledger)
+            .with_turn_id_allocator(Some(Arc::clone(&service_turn_ids)))
             .with_kv_page_session(kv_session)
             .with_kv_page_store(kv_page_store.clone())
             .with_kv_page_ref(kv_page_ref)
@@ -6920,7 +7559,7 @@ fn main() {
                 cli.kv_expected_adapter_fp.clone(),
             )
             .with_kv_literal_hints(cli.literal_hints.clone());
-        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
+        if let Err(e) = dispatch_backend(&cli, rt, kv_page_store, proxy_cfg) {
             eprintln!("tripi-cli runtime error: {e}");
             process::exit(1);
         }
@@ -6945,9 +7584,12 @@ fn main() {
                     process::exit(1);
                 }
             };
+            // Codex §3: LlamaCppBackend::set_chat_history is a no-op, so never skip reset_backend on warm hits.
+            let proxy_cfg = build_proxy_serve_config(&cli, &cfg, "llama-ffi", false);
             let rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
                 .with_reranker(reranker)
                 .with_turn_ledger(runtime_turn_ledger)
+                .with_turn_id_allocator(Some(Arc::clone(&service_turn_ids)))
                 .with_kv_page_session(kv_session)
                 .with_kv_page_store(kv_page_store.clone())
                 .with_kv_page_ref(kv_page_ref)
@@ -6957,7 +7599,7 @@ fn main() {
                     cli.kv_expected_adapter_fp.clone(),
                 )
                 .with_kv_literal_hints(cli.literal_hints.clone());
-            if let Err(e) = dispatch_backend(&cli, rt, kv_page_store) {
+            if let Err(e) = dispatch_backend(&cli, rt, kv_page_store, proxy_cfg) {
                 eprintln!("llama-ffi runtime error: {e}");
                 process::exit(1);
             }
@@ -7040,9 +7682,11 @@ fn main() {
                 .with_llama_lora_gate_id(cli.lora_gate_id)
                 .with_lora_memory_scale(cli.lora_memory_scale),
             };
+            let proxy_cfg = build_proxy_serve_config(&cli, &cfg, "managed-server", true);
             let mut rt = MindfallRuntime::new(store, backend, Some(embedder), cfg)
                 .with_reranker(reranker)
                 .with_turn_ledger(runtime_turn_ledger)
+                .with_turn_id_allocator(Some(Arc::clone(&service_turn_ids)))
                 .with_kv_page_session(kv_session)
                 .with_kv_page_store(kv_page_store.clone())
                 .with_kv_page_ref(kv_page_ref)
@@ -7055,7 +7699,7 @@ fn main() {
             let res = if default_repl {
                 run_repl_loop(&mut rt, cli.show_trace)
             } else {
-                dispatch_backend(&cli, rt, kv_page_store)
+                dispatch_backend(&cli, rt, kv_page_store, proxy_cfg)
             };
             if let Err(e) = res {
                 eprintln!("managed server runtime error: {e}");
@@ -7158,6 +7802,7 @@ fn is_interactive_session_mode(cli: &CliArgs) -> bool {
     cli.repl
         || cli.serve.is_some()
         || cli.mcp
+        || cli.mcp_socket.is_some()
         || (cli.model.is_some()
             && cli.tripi_cli.is_none()
             && cli.scripted.is_none()
@@ -9200,5 +9845,497 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
+    }
+
+    struct BarrierEchoBackend {
+        active: Arc<AtomicUsize>,
+        peak_active: Arc<AtomicUsize>,
+        enter_barrier: Option<Arc<std::sync::Barrier>>,
+        hold_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+        entered_notify: Option<Arc<(Mutex<usize>, std::sync::Condvar)>>,
+        last_user: String,
+        last_conv: String,
+        max_tokens: Option<usize>,
+        output: Vec<u8>,
+        cursor: usize,
+        kv_pos: usize,
+        active_held: bool,
+    }
+
+    impl BarrierEchoBackend {
+        fn new(
+            active: Arc<AtomicUsize>,
+            peak_active: Arc<AtomicUsize>,
+            enter_barrier: Option<Arc<std::sync::Barrier>>,
+        ) -> Self {
+            Self {
+                active,
+                peak_active,
+                enter_barrier,
+                hold_gate: None,
+                entered_notify: None,
+                last_user: String::new(),
+                last_conv: String::new(),
+                max_tokens: None,
+                output: Vec::new(),
+                cursor: 0,
+                kv_pos: 0,
+                active_held: false,
+            }
+        }
+    }
+
+    impl mindfall::runtime::LlamaBackend for BarrierEchoBackend {
+        fn tokenize(
+            &self,
+            text: &str,
+            _add_special: bool,
+        ) -> mindfall::Result<Vec<mindfall::LlamaToken>> {
+            Ok(text.as_bytes().iter().map(|&b| b as i32).collect())
+        }
+
+        fn detokenize(&self, token: mindfall::LlamaToken) -> mindfall::Result<String> {
+            Ok(String::from_utf8_lossy(&[token as u8]).into_owned())
+        }
+
+        fn set_chat_history(
+            &mut self,
+            messages: &[(String, String)],
+            conversation_id: Option<&str>,
+        ) {
+            self.last_user = messages
+                .iter()
+                .rev()
+                .find(|(r, _)| r == "user")
+                .map(|(_, c)| c.clone())
+                .unwrap_or_default();
+            self.last_conv = conversation_id.unwrap_or("none").to_string();
+        }
+
+        fn set_max_tokens_per_step(&mut self, max_tokens: Option<usize>) {
+            self.max_tokens = max_tokens;
+        }
+
+        fn ingest_tokens(&mut self, tokens: &[mindfall::LlamaToken]) -> mindfall::Result<()> {
+            self.kv_pos += tokens.len();
+            if !self.active_held {
+                let now = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak_active.fetch_max(now, Ordering::AcqRel);
+                self.active_held = true;
+                if let Some(ref notify) = self.entered_notify {
+                    let (lock, cv) = &**notify;
+                    let mut cnt = lock.lock().unwrap();
+                    *cnt += 1;
+                    cv.notify_all();
+                }
+                if let Some(ref barrier) = self.enter_barrier {
+                    barrier.wait();
+                }
+                if let Some(ref hold) = self.hold_gate {
+                    let (lock, cv) = &**hold;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+            }
+            let reply = format!(
+                "conv={} user={} max={}",
+                self.last_conv,
+                self.last_user,
+                self.max_tokens
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "default".into())
+            );
+            self.output = reply.into_bytes();
+            self.cursor = 0;
+            Ok(())
+        }
+
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<mindfall::LlamaToken>> {
+            if self.cursor < self.output.len() {
+                let b = self.output[self.cursor];
+                self.cursor += 1;
+                self.kv_pos += 1;
+                Ok(Some(b as i32))
+            } else {
+                if self.active_held {
+                    self.active.fetch_sub(1, Ordering::AcqRel);
+                    self.active_held = false;
+                }
+                Ok(None)
+            }
+        }
+
+        fn kv_position(&self) -> usize {
+            self.kv_pos
+        }
+
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            if self.active_held {
+                self.active.fetch_sub(1, Ordering::AcqRel);
+                self.active_held = false;
+            }
+            self.kv_pos = 0;
+            self.output.clear();
+            self.cursor = 0;
+            Ok(())
+        }
+    }
+
+    fn send_http_raw(addr: std::net::SocketAddr, req: &str) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect proxy");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let (hdrs, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status_code: u16 = hdrs
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status_code, hdrs.to_string(), body.to_string())
+    }
+
+    #[test]
+    fn proxy_pool_executes_independent_conversations_in_parallel_with_barrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+        let embedder: Arc<dyn EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(16));
+        let turn_ids = Arc::new(TurnIdAllocator::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        // Barrier of 2 proves BOTH requests are inside backend generation simultaneously!
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let make_rt = || {
+            let backend = BarrierEchoBackend::new(
+                Arc::clone(&active),
+                Arc::clone(&peak),
+                Some(Arc::clone(&barrier)),
+            );
+            MindfallRuntime::new(
+                Arc::clone(&store),
+                backend,
+                Some(Arc::clone(&embedder)),
+                RuntimeConfig::default(),
+            )
+            .with_turn_id_allocator(Some(Arc::clone(&turn_ids)))
+        };
+        let pool = Arc::new(RuntimePool::new(vec![make_rt(), make_rt()], 8).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sd_clone = Arc::clone(&shutdown);
+        let cfg = ProxyServeConfig {
+            model_fingerprint: "test-parallel-model".into(),
+            allow_single_slot_warm_reuse: false,
+            queue_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let srv = thread::spawn(move || {
+            serve_http_proxy_listener(listener, pool, cfg, Some(sd_clone)).unwrap();
+        });
+
+        let post_req = |conv: &str, msg: &str, max_tok: usize| {
+            let body = serde_json::json!({
+                "conversation_id": conv,
+                "max_tokens": max_tok,
+                "messages": [{"role": "user", "content": msg}]
+            })
+            .to_string();
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+
+        let r1 = post_req("conv-alpha", "hello-alpha", 64);
+        let r2 = post_req("conv-beta", "hello-beta", 256);
+        let t1 = thread::spawn(move || send_http_raw(addr, &r1));
+        let t2 = thread::spawn(move || send_http_raw(addr, &r2));
+
+        let (c1, _, b1) = t1.join().unwrap();
+        let (c2, _, b2) = t2.join().unwrap();
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        srv.join().unwrap();
+
+        assert_eq!(c1, 200, "body1={b1}");
+        assert_eq!(c2, 200, "body2={b2}");
+        assert_eq!(
+            peak.load(Ordering::Acquire),
+            2,
+            "two independent conversations must overlap inside the 2-slot pool"
+        );
+        let j1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+        let j2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+        let txt1 = j1["choices"][0]["message"]["content"].as_str().unwrap();
+        let txt2 = j2["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(
+            txt1.contains("conv-alpha") && txt1.contains("hello-alpha") && txt1.contains("max=64"),
+            "txt1={txt1}"
+        );
+        assert!(
+            txt2.contains("conv-beta") && txt2.contains("hello-beta") && txt2.contains("max=256"),
+            "txt2={txt2}"
+        );
+        assert!(j1["mindfall_queue_wait_ms"].is_u64());
+        assert!(j1["mindfall_generation_ms"].is_u64());
+        assert_eq!(j1["mindfall_session_warm"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn proxy_pool_serializes_same_conversation_without_starving_independent_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+        let embedder: Arc<dyn EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(16));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hold_slot0 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered_slot0 = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+
+        let mut b0 = BarrierEchoBackend::new(Arc::clone(&active), Arc::clone(&peak), None);
+        b0.hold_gate = Some(Arc::clone(&hold_slot0));
+        b0.entered_notify = Some(Arc::clone(&entered_slot0));
+        let b1 = BarrierEchoBackend::new(Arc::clone(&active), Arc::clone(&peak), None);
+
+        let rt0 = MindfallRuntime::new(
+            Arc::clone(&store),
+            b0,
+            Some(Arc::clone(&embedder)),
+            RuntimeConfig::default(),
+        );
+        let rt1 = MindfallRuntime::new(
+            Arc::clone(&store),
+            b1,
+            Some(Arc::clone(&embedder)),
+            RuntimeConfig::default(),
+        );
+        // Push rt1 first, rt0 second so pop() hands out rt0 (the held slot) to Request A1 first!
+        let pool = Arc::new(RuntimePool::new(vec![rt1, rt0], 8).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sd_clone = Arc::clone(&shutdown);
+        let cfg = ProxyServeConfig {
+            allow_single_slot_warm_reuse: false,
+            queue_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let srv = thread::spawn(move || {
+            serve_http_proxy_listener(listener, pool, cfg, Some(sd_clone)).unwrap();
+        });
+
+        let post_req = |conv: &str, msg: &str| {
+            let body = serde_json::json!({
+                "conversation_id": conv,
+                "messages": [{"role": "user", "content": msg}]
+            })
+            .to_string();
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+
+        // 1. Launch A1 on conv-A; wait until A1 is actively held inside slot 0.
+        let req_a1 = post_req("conv-A", "turn-1");
+        let t_a1 = thread::spawn(move || send_http_raw(addr, &req_a1));
+        {
+            let (lock, cv) = &*entered_slot0;
+            let mut cnt = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while *cnt < 1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for A1 to enter slot 0");
+                let (g, _) = cv.wait_timeout(cnt, rem).unwrap();
+                cnt = g;
+            }
+        }
+
+        // 2. Launch A2 on SAME conv-A: must block on ConversationGate WITHOUT taking slot 1!
+        let req_a2 = post_req("conv-A", "turn-2");
+        let t_a2 = thread::spawn(move || send_http_raw(addr, &req_a2));
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            1,
+            "same-conversation A2 must NOT enter backend while A1 is active"
+        );
+
+        // 3. Health check AND independent conv-B must both succeed immediately while A1 is held!
+        let (hc, _, _) = send_http_raw(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(hc, 200);
+        let (cb, _, bb) = send_http_raw(addr, &post_req("conv-B", "independent-turn"));
+        assert_eq!(
+            cb, 200,
+            "conv-B must not be starved by A2 waiting on conv-A: {bb}"
+        );
+        assert!(bb.contains("independent-turn"));
+
+        // 4. Release A1 -> both A1 and A2 complete cleanly in sequence.
+        {
+            let (lock, cv) = &*hold_slot0;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let (ca1, _, ba1) = t_a1.join().unwrap();
+        let (ca2, _, ba2) = t_a2.join().unwrap();
+        assert_eq!(ca1, 200, "ba1={ba1}");
+        assert_eq!(ca2, 200, "ba2={ba2}");
+        assert!(ba1.contains("turn-1"));
+        assert!(ba2.contains("turn-2"));
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_pool_returns_503_retry_after_when_queue_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+        let embedder: Arc<dyn EmbeddingProvider> = Arc::new(HashEmbeddingProvider::new(16));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hold = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+
+        let mut b0 = BarrierEchoBackend::new(Arc::clone(&active), Arc::clone(&peak), None);
+        b0.hold_gate = Some(Arc::clone(&hold));
+        b0.entered_notify = Some(Arc::clone(&entered));
+        let rt0 = MindfallRuntime::new(
+            Arc::clone(&store),
+            b0,
+            Some(Arc::clone(&embedder)),
+            RuntimeConfig::default(),
+        );
+        // Capacity 1, max_queued 0 => second concurrent request gets immediate 503 + Retry-After!
+        let pool = Arc::new(RuntimePool::new(vec![rt0], 0).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sd_clone = Arc::clone(&shutdown);
+        let cfg = ProxyServeConfig {
+            queue_timeout: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let srv = thread::spawn(move || {
+            serve_http_proxy_listener(listener, pool, cfg, Some(sd_clone)).unwrap();
+        });
+
+        let mk_req = |msg: &str| {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": msg}]
+            })
+            .to_string();
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+
+        let r1 = mk_req("first");
+        let t1 = thread::spawn(move || send_http_raw(addr, &r1));
+        {
+            let (lock, cv) = &*entered;
+            let mut cnt = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while *cnt < 1 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for first request to enter backend"
+                );
+                let (g, _) = cv.wait_timeout(cnt, rem).unwrap();
+                cnt = g;
+            }
+        }
+
+        let (c2, h2, b2) = send_http_raw(addr, &mk_req("overflow"));
+        assert_eq!(
+            c2, 503,
+            "expected 503 on queue overflow: hdr={h2} body={b2}"
+        );
+        assert!(
+            h2.contains("Retry-After: 1"),
+            "missing Retry-After header: {h2}"
+        );
+
+        {
+            let (lock, cv) = &*hold;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let (c1, _, _) = t1.join().unwrap();
+        assert_eq!(c1, 200);
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn principal_id_canonicalizes_equivalent_bearer_headers_and_multi_slot_skips_auto_kv_and_mcp_socket_auto_discovers_repo(
+    ) {
+        // 1. Equivalent Bearer headers must map to identical principal IDs for ConversationGate.
+        let p1 = principal_id_from_auth(Some("Bearer secret-tok"));
+        let p2 = principal_id_from_auth(Some("bearer   secret-tok  "));
+        let p3 = principal_id_from_auth(Some("BEARER secret-tok"));
+        let p_other = principal_id_from_auth(Some("Bearer other-tok"));
+        assert_eq!(p1, p2);
+        assert_eq!(p1, p3);
+        assert_ne!(p1, p_other);
+
+        // 2. Standalone --mcp-socket participates in interactive repo auto-discovery just like --mcp.
+        let cli_sock = parse_args_from(
+            ["--mcp-socket", "/tmp/mindfall_test.sock"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert!(is_interactive_session_mode(&cli_sock));
+        assert!(should_auto_discover_repo(&cli_sock));
+
+        // 3. Multi-slot serving skips auto-discovered `<db>/memory_pages` KV attachment.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MindfallStore::create(dir.path(), 16).unwrap());
+        std::fs::create_dir_all(dir.path().join("memory_pages")).unwrap();
+        let cli_multi = parse_args_from(
+            [
+                "--serve",
+                "127.0.0.1:0",
+                "--tripi-server",
+                "127.0.0.1:8000",
+                "--max-concurrent-turns",
+                "2",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .unwrap();
+        let att = build_runtime_kv_attachments(
+            &cli_multi,
+            dir.path(),
+            &store,
+            1,
+            1,
+            1_000,
+            DEFAULT_DECODED_CACHE_BYTES,
+        )
+        .unwrap();
+        assert!(att.session.is_none());
+        assert!(att.page_store.is_none());
+        assert!(att.page_ref.is_none());
     }
 }
