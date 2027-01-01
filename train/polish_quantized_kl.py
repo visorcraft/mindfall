@@ -2658,7 +2658,7 @@ def _build_torch_primitives():
                 if isinstance(first, torch.Tensor) and first.ndim == 0 and first.dtype not in (torch.bool, torch.uint8):
                     if first.dtype not in self._VALID_INT_INDEX_DTYPES:
                         raise IndexError(
-                            f"tensors used as indices must be long, int, byte or bool tensors, got {first.dtype}"
+                            f"tensors used as indices must be int32 or int64 tensors, got {first.dtype}"
                         )
                     return self._dequant_dim0_direct(first.long())[rest]
                 if isinstance(first, slice):
