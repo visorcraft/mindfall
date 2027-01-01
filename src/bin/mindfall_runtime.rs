@@ -1157,8 +1157,10 @@ where
                 let n: usize = v
                     .parse()
                     .map_err(|_| format!("invalid --hybrid-prefix-max-bytes '{v}'"))?;
-                if n == 0 {
-                    return Err("--hybrid-prefix-max-bytes must be > 0".into());
+                if n == 0 || n > MAX_HYBRID_PAGE_BYTES {
+                    return Err(format!(
+                        "--hybrid-prefix-max-bytes must be in 1..={MAX_HYBRID_PAGE_BYTES}"
+                    ));
                 }
                 cli.hybrid_prefix_max_bytes = Some(n);
             }

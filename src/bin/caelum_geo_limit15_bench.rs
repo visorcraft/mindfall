@@ -1116,7 +1116,11 @@ fn estimate_chsp_page_sizes(
     )
 }
 
-fn make_compact_mhsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, String) {
+fn make_compact_mhsp_bytes(
+    n_pos: u32,
+    tmax: u32,
+    evidence_bytes: &[u8],
+) -> (Vec<u8>, HybridEnvelope, String) {
     let header = Qwen4Header {
         hidden: 4,
         n_layers: 2,
@@ -1161,7 +1165,16 @@ fn make_compact_mhsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, S
         reserved: 0,
     };
     let kv_len = header.kv_tensor_bytes(n_pos).unwrap();
-    let tok_hist: Vec<i32> = (0..n_pos as i32).map(|i| (i % 97) + 1).collect();
+    // Derive tok_hist deterministically from SHA-256(evidence_bytes) so distinct evidence
+    // produces distinct prefix_token_sha256, distinct .lat bytes, and distinct page_refs.
+    let ev_digest: [u8; 32] = Sha256::digest(evidence_bytes).into();
+    let tok_hist: Vec<i32> = (0..n_pos as usize)
+        .map(|i| {
+            let b0 = ev_digest[i % 32] as i32;
+            let b1 = ev_digest[(i * 7 + 3) % 32] as i32;
+            ((b0 * 13 + b1 + (i as i32)) % 97).abs() + 1
+        })
+        .collect();
     let prefix_sha = compute_mhsp_prefix_token_sha256(&tok_hist);
     let env = HybridEnvelope::new_with_quant(
         HybridFamily::Qwen4,
@@ -1209,7 +1222,11 @@ fn make_compact_mhsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, S
     (bytes, env, psha_hex)
 }
 
-fn make_compact_chsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, String) {
+fn make_compact_chsp_bytes(
+    n_pos: u32,
+    tmax: u32,
+    evidence_bytes: &[u8],
+) -> (Vec<u8>, HybridEnvelope, String) {
     let header = CascadeHeader {
         hidden: 4,
         n_mamba: 1,
@@ -1232,6 +1249,7 @@ fn make_compact_chsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, S
     let mut hasher = Sha256::new();
     hasher.update(b"chsp-prefix-");
     hasher.update(n_pos.to_le_bytes());
+    hasher.update(evidence_bytes);
     let prefix_sha: [u8; 32] = hasher.finalize().into();
     let env = HybridEnvelope::new_with_quant(
         HybridFamily::Cascade,
@@ -1307,7 +1325,8 @@ struct DeterministicEvidenceBackend {
     contract: Option<FamilyContract>,
     enforce_realistic_256mib: bool,
     page_raw_lookup: HashMap<String, String>,
-    restored_messages: Vec<serde_json::Value>,
+    captured_evidence_by_prefix_sha: HashMap<[u8; HYBRID_FINGERPRINT_BYTES], String>,
+    loaded_prefix_sha: Option<[u8; HYBRID_FINGERPRINT_BYTES]>,
     injected_kv_ref: Option<String>,
     hybrid_restored: bool,
     output_tokens: Vec<LlamaToken>,
@@ -1322,7 +1341,8 @@ impl DeterministicEvidenceBackend {
             contract: Some(make_family_contract(family)),
             enforce_realistic_256mib,
             page_raw_lookup: HashMap::new(),
-            restored_messages: Vec::new(),
+            captured_evidence_by_prefix_sha: HashMap::new(),
+            loaded_prefix_sha: None,
             injected_kv_ref: None,
             hybrid_restored: false,
             output_tokens: Vec::new(),
@@ -1337,7 +1357,8 @@ impl DeterministicEvidenceBackend {
             contract: None,
             enforce_realistic_256mib: false,
             page_raw_lookup,
-            restored_messages: Vec::new(),
+            captured_evidence_by_prefix_sha: HashMap::new(),
+            loaded_prefix_sha: None,
             injected_kv_ref: None,
             hybrid_restored: false,
             output_tokens: Vec::new(),
@@ -1403,7 +1424,7 @@ impl LlamaBackend for DeterministicEvidenceBackend {
         self.output_tokens.clear();
         self.injected_kv_ref = None;
         self.hybrid_restored = false;
-        self.restored_messages.clear();
+        self.loaded_prefix_sha = None;
         Ok(())
     }
 
@@ -1494,8 +1515,16 @@ impl LlamaBackend for DeterministicEvidenceBackend {
             }
         }
         let (bytes, envelope, prefix_sha) = match request.family {
-            HybridFamily::Qwen4 => make_compact_mhsp_bytes(n_pos.min(256), request.tmax),
-            HybridFamily::Cascade => make_compact_chsp_bytes(n_pos.min(256), request.tmax),
+            HybridFamily::Qwen4 => make_compact_mhsp_bytes(
+                n_pos.min(256),
+                request.tmax,
+                request.packed_evidence.as_bytes(),
+            ),
+            HybridFamily::Cascade => make_compact_chsp_bytes(
+                n_pos.min(256),
+                request.tmax,
+                request.packed_evidence.as_bytes(),
+            ),
         };
         if bytes.len() > max_page_bytes {
             return Err(mindfall::MindfallError::Validation(format!(
@@ -1503,6 +1532,10 @@ impl LlamaBackend for DeterministicEvidenceBackend {
                 bytes.len()
             )));
         }
+        self.captured_evidence_by_prefix_sha.insert(
+            envelope.prefix_token_sha256,
+            request.packed_evidence.to_string(),
+        );
         let sha256 = sha256_bytes_hex(&bytes);
         Ok(CapturedHybridPage {
             family: request.family,
@@ -1523,27 +1556,28 @@ impl LlamaBackend for DeterministicEvidenceBackend {
         _model: Option<&str>,
     ) -> mindfall::Result<HybridLoadOutcome> {
         let env = HybridEnvelope::decode(page_bytes)?;
+        self.loaded_prefix_sha = Some(env.prefix_token_sha256);
         Ok(HybridLoadOutcome::Stored { n_pos: env.n_pos })
     }
 
     fn stage_hybrid_restore(
         &mut self,
         _tenant_id: &str,
-        messages: Vec<serde_json::Value>,
+        _messages: Vec<serde_json::Value>,
     ) -> mindfall::Result<()> {
-        self.restored_messages = messages;
-        self.hybrid_restored = true;
+        self.hybrid_restored = self.loaded_prefix_sha.is_some();
         Ok(())
     }
 
     fn begin_hybrid_generation(&mut self) -> mindfall::Result<()> {
-        let joined: String = self
-            .restored_messages
-            .iter()
-            .filter_map(|m| m.get("content").and_then(|v| v.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.prepare_deterministic_answer(&joined);
+        // Answer strictly from the captured latent state keyed by loaded envelope prefix_sha,
+        // never from newly supplied restore messages.
+        let captured_text = self
+            .loaded_prefix_sha
+            .and_then(|sha| self.captured_evidence_by_prefix_sha.get(&sha))
+            .cloned()
+            .unwrap_or_default();
+        self.prepare_deterministic_answer(&captured_text);
         Ok(())
     }
 
@@ -1553,7 +1587,7 @@ impl LlamaBackend for DeterministicEvidenceBackend {
 
     fn clear_hybrid_state(&mut self) {
         self.hybrid_restored = false;
-        self.restored_messages.clear();
+        self.loaded_prefix_sha = None;
     }
 }
 
@@ -2363,7 +2397,16 @@ fn main() {
 
     if part2_only {
         let part2 = run_part2_limit15_boundary(&work_root);
-        println!("{}", serde_json::to_string_pretty(&part2).unwrap());
+        let json = serde_json::to_string_pretty(&part2).unwrap();
+        if let Some(ref out) = output_path {
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(out, &json).unwrap();
+            eprintln!("Wrote Part 2 report to {}", out.display());
+        } else {
+            println!("{json}");
+        }
         return;
     }
 

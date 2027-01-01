@@ -27,8 +27,8 @@ use crate::attribution::{
 use crate::contracts::EmbedderFingerprint;
 use crate::error::{MindfallError, Result};
 use crate::hybrid_state_page::{
-    HybridEnvelope, HybridFamily, HybridRecurrentQuant, HYBRID_FINGERPRINT_BYTES,
-    MAX_HYBRID_PAGE_BYTES,
+    HybridEnvelope, HybridFamily, HybridPageBudgetGeometry, HybridRecurrentQuant,
+    HYBRID_FINGERPRINT_BYTES, MAX_HYBRID_PAGE_BYTES,
 };
 use crate::ledger::TurnLedger;
 use crate::literal_handoff::{
@@ -291,6 +291,17 @@ pub trait LlamaBackend: Send {
     }
     /// Serving family contract loaded via `--family-contract`.
     fn hybrid_serving_contract(&self) -> Option<&crate::model_family::FamilyContract> {
+        None
+    }
+    /// Optional exact model tokenizer count for budget-accurate hybrid prefix packing.
+    /// Backends using char-stream tokenization should return `None` so callers fall back
+    /// to `protocol::estimate_model_tokens`.
+    fn exact_model_token_count(&self, _text: &str, _add_special: bool) -> Option<usize> {
+        None
+    }
+    /// Optional exact model-geometry parameters `(fixed_expanded_bytes, expanded_bytes_per_token)`
+    /// for bounding hybrid prefix packing inside `MAX_HYBRID_PAGE_BYTES`.
+    fn hybrid_page_budget_geometry(&self) -> Option<HybridPageBudgetGeometry> {
         None
     }
     /// Bind the adapter fingerprint every hybrid-state page envelope must carry.
@@ -3779,8 +3790,12 @@ pub struct RuntimeConfig {
     /// conservative budget is derived from the effective `max_hybrid_page_bytes` ceiling
     /// and target `HybridFamily` so large chunks never exceed `MAX_HYBRID_PAGE_BYTES`.
     pub hybrid_prefix_max_tokens: Option<usize>,
-    /// Optional explicit maximum UTF-8 byte budget for `PackedHybridPrefix::raw_bytes`.
+    /// Optional explicit maximum UTF-8 byte budget for `PackedHybridPrefix::raw_bytes`
+    /// (`1..=MAX_HYBRID_PAGE_BYTES`).
     pub hybrid_prefix_max_bytes: Option<usize>,
+    /// Optional exact model-geometry parameters `(fixed_expanded_bytes, expanded_bytes_per_token)`
+    /// for bounding hybrid prefix packing strictly inside `max_hybrid_page_bytes` / `256 MiB`.
+    pub hybrid_page_budget_geometry: Option<HybridPageBudgetGeometry>,
     /// Disk-only quantization applied to fixed-size FP32 recurrent state matrices when publishing
     /// captured `MHSP`/`CHSP` pages (`Fp32` v1 default; `Int8Group32` or `Bf16` v2 restores to
     /// FP32 once on load so decode never executes low-bit recurrence).
@@ -3850,6 +3865,7 @@ impl Default for RuntimeConfig {
             hybrid_prefix_limit: None,
             hybrid_prefix_max_tokens: None,
             hybrid_prefix_max_bytes: None,
+            hybrid_page_budget_geometry: None,
             hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
             hybrid_separator: None,
             page_hmac_key: None,
@@ -9000,17 +9016,33 @@ pub fn effective_hybrid_prefix_limit(config: &RuntimeConfig) -> usize {
 /// Resolve the effective prompt token budget for ordered hybrid prefix packing against
 /// `MAX_HYBRID_PAGE_BYTES` (`256 MiB`) and the target `HybridFamily`.
 ///
-/// Explicit `RuntimeConfig::hybrid_prefix_max_tokens` always takes precedence without flooring.
-/// Otherwise, derives a conservative token ceiling from the effective hybrid page byte cap and
-/// family-specific expanded-FP32 KV/recurrent geometry so large chunks never overflow 256 MiB.
+/// Uses `config.hybrid_page_budget_geometry` when supplied; otherwise falls back to conservative
+/// family defaults (`Qwen4`: 80 MiB fixed + 64 KiB/tok; `Cascade`: 32 MiB fixed + 128 KiB/tok).
+/// Callers serving wider-KV-head models (e.g. `n_kv_heads >= 4` Qwen4 or `n_kv_heads >= 16`
+/// Cascade) should supply exact geometry via `FamilyContract::{hybrid_fixed_expanded_bytes,
+/// hybrid_expanded_bytes_per_token}` or `RuntimeConfig::hybrid_page_budget_geometry`.
+/// Explicit `RuntimeConfig::hybrid_prefix_max_tokens` is always clamped against the effective
+/// byte-cap-derived ceiling so it cannot bypass the `256 MiB` limit.
 pub fn effective_hybrid_prefix_token_budget(
     config: &RuntimeConfig,
     family: Option<HybridFamily>,
     contract_max_hybrid_page_bytes: Option<u64>,
 ) -> usize {
-    if let Some(explicit_tokens) = config.hybrid_prefix_max_tokens {
-        return explicit_tokens;
-    }
+    effective_hybrid_prefix_token_budget_with_geometry(
+        config,
+        family,
+        contract_max_hybrid_page_bytes,
+        config.hybrid_page_budget_geometry,
+    )
+}
+
+/// Geometry-aware variant of [`effective_hybrid_prefix_token_budget`].
+pub fn effective_hybrid_prefix_token_budget_with_geometry(
+    config: &RuntimeConfig,
+    family: Option<HybridFamily>,
+    contract_max_hybrid_page_bytes: Option<u64>,
+    geometry: Option<HybridPageBudgetGeometry>,
+) -> usize {
     let contract_cap = contract_max_hybrid_page_bytes
         .filter(|&b| b > 0)
         .map(|b| b.min(MAX_HYBRID_PAGE_BYTES as u64) as usize);
@@ -9021,18 +9053,26 @@ pub fn effective_hybrid_prefix_token_budget(
         (None, None) => MAX_HYBRID_PAGE_BYTES,
     }
     .clamp(1, MAX_HYBRID_PAGE_BYTES);
-    let (fixed, per_tok) = match family {
-        Some(HybridFamily::Cascade) => (
-            (eff_cap / 8).min(CASCADE_DEFAULT_FIXED_EXPANDED_BYTES),
-            CASCADE_DEFAULT_EXPANDED_BYTES_PER_TOKEN,
-        ),
-        Some(HybridFamily::Qwen4) | None => (
-            (eff_cap.saturating_mul(5) / 16).min(QWEN4_DEFAULT_FIXED_EXPANDED_BYTES),
-            QWEN4_DEFAULT_EXPANDED_BYTES_PER_TOKEN,
-        ),
+    let auto_ceiling = if let Some(geom) = geometry {
+        geom.max_tokens_for_cap(eff_cap)
+    } else {
+        let (fixed, per_tok) = match family {
+            Some(HybridFamily::Cascade) => (
+                (eff_cap / 8).min(CASCADE_DEFAULT_FIXED_EXPANDED_BYTES),
+                CASCADE_DEFAULT_EXPANDED_BYTES_PER_TOKEN,
+            ),
+            Some(HybridFamily::Qwen4) | None => (
+                (eff_cap.saturating_mul(5) / 16).min(QWEN4_DEFAULT_FIXED_EXPANDED_BYTES),
+                QWEN4_DEFAULT_EXPANDED_BYTES_PER_TOKEN,
+            ),
+        };
+        let usable = eff_cap.saturating_sub(fixed);
+        (usable / per_tok).max(AUTO_HYBRID_PREFIX_TOKEN_BUDGET_FLOOR)
     };
-    let usable = eff_cap.saturating_sub(fixed);
-    (usable / per_tok).max(AUTO_HYBRID_PREFIX_TOKEN_BUDGET_FLOOR)
+    match config.hybrid_prefix_max_tokens {
+        Some(explicit_tokens) => explicit_tokens.min(auto_ceiling),
+        None => auto_ceiling,
+    }
 }
 
 /// Retrieve, authorize, and pack one ordered hybrid prefix.
@@ -9052,7 +9092,7 @@ pub fn pack_ordered_hybrid_prefix(
     snapshot: mongreldb_core::Snapshot,
     frozen_read_ts: i64,
 ) -> Result<Option<PackedHybridPrefix>> {
-    pack_ordered_hybrid_prefix_for_family(
+    pack_ordered_hybrid_prefix_with_options(
         store,
         config,
         embedder,
@@ -9062,6 +9102,8 @@ pub fn pack_ordered_hybrid_prefix(
         snapshot,
         frozen_read_ts,
         None,
+        None,
+        config.hybrid_page_budget_geometry,
         None,
     )
 }
@@ -9082,6 +9124,38 @@ pub fn pack_ordered_hybrid_prefix_for_family(
     family: Option<HybridFamily>,
     contract_max_hybrid_page_bytes: Option<u64>,
 ) -> Result<Option<PackedHybridPrefix>> {
+    pack_ordered_hybrid_prefix_with_options(
+        store,
+        config,
+        embedder,
+        question,
+        system_prompt,
+        separator,
+        snapshot,
+        frozen_read_ts,
+        family,
+        contract_max_hybrid_page_bytes,
+        config.hybrid_page_budget_geometry,
+        None,
+    )
+}
+
+/// Full geometry- and tokenizer-aware hybrid prefix packer shared by capture and runtime restore.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_ordered_hybrid_prefix_with_options(
+    store: &MindfallStore,
+    config: &RuntimeConfig,
+    embedder: Option<&Arc<dyn EmbeddingProvider>>,
+    question: &str,
+    system_prompt: Option<&str>,
+    separator: &str,
+    snapshot: mongreldb_core::Snapshot,
+    frozen_read_ts: i64,
+    family: Option<HybridFamily>,
+    contract_max_hybrid_page_bytes: Option<u64>,
+    geometry: Option<HybridPageBudgetGeometry>,
+    token_counter: Option<&dyn Fn(&str) -> usize>,
+) -> Result<Option<PackedHybridPrefix>> {
     if let Some(lim) = config.hybrid_prefix_limit {
         if lim == 0 || lim > crate::protocol::MAX_QUERY_LIMIT {
             return Err(MindfallError::Validation(format!(
@@ -9095,10 +9169,12 @@ pub fn pack_ordered_hybrid_prefix_for_family(
             "hybrid_prefix_max_tokens must be > 0".into(),
         ));
     }
-    if config.hybrid_prefix_max_bytes == Some(0) {
-        return Err(MindfallError::Validation(
-            "hybrid_prefix_max_bytes must be > 0".into(),
-        ));
+    if let Some(bcap) = config.hybrid_prefix_max_bytes {
+        if bcap == 0 || bcap > MAX_HYBRID_PAGE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "hybrid_prefix_max_bytes {bcap} out of range 1..={MAX_HYBRID_PAGE_BYTES}"
+            )));
+        }
     }
     if let Some(cap) = config.max_hybrid_page_bytes {
         if cap == 0 || cap > MAX_HYBRID_PAGE_BYTES {
@@ -9106,6 +9182,9 @@ pub fn pack_ordered_hybrid_prefix_for_family(
                 "max_hybrid_page_bytes {cap} out of range 1..={MAX_HYBRID_PAGE_BYTES}"
             )));
         }
+    }
+    if let Some(g) = geometry {
+        g.validate()?;
     }
     if question.trim().is_empty() || config.tenant_id <= 0 || config.default_repo_id <= 0 {
         return Ok(None);
@@ -9182,8 +9261,15 @@ pub fn pack_ordered_hybrid_prefix_for_family(
         return Ok(None);
     }
 
-    let max_tokens =
-        effective_hybrid_prefix_token_budget(config, family, contract_max_hybrid_page_bytes);
+    let max_tokens = effective_hybrid_prefix_token_budget_with_geometry(
+        config,
+        family,
+        contract_max_hybrid_page_bytes,
+        geometry,
+    );
+    if max_tokens == 0 {
+        return Ok(None);
+    }
     let max_bytes = config.hybrid_prefix_max_bytes;
     let sys_prefix = system_prompt.unwrap_or("");
     let footer = "</mem_result>";
@@ -9235,7 +9321,11 @@ pub fn pack_ordered_hybrid_prefix_for_family(
         token_probe.push_str(&cand_packed);
         token_probe.push_str(separator);
         token_probe.push_str(question);
-        if crate::protocol::estimate_model_tokens(&token_probe) > max_tokens {
+        let est_tokens = match token_counter {
+            Some(counter) => counter(&token_probe),
+            None => crate::protocol::estimate_model_tokens(&token_probe),
+        };
+        if est_tokens > max_tokens {
             break;
         }
 
@@ -9755,7 +9845,17 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let system_prompt = contract.system_prompt.clone();
         let frozen_read_ts = self.next_op_ts();
         let snap = self.store.begin_turn_snapshot();
-        let Some(packed) = pack_ordered_hybrid_prefix_for_family(
+        let eff_geometry = self
+            .config
+            .hybrid_page_budget_geometry
+            .or_else(|| self.backend.hybrid_page_budget_geometry())
+            .or_else(|| contract.hybrid_budget_geometry());
+        let token_counter = |text: &str| {
+            self.backend
+                .exact_model_token_count(text, contract.add_special)
+                .unwrap_or_else(|| crate::protocol::estimate_model_tokens(text))
+        };
+        let Some(packed) = pack_ordered_hybrid_prefix_with_options(
             &self.store,
             &self.config,
             self.embedder.as_ref(),
@@ -9766,8 +9866,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             frozen_read_ts,
             Some(family),
             Some(contract.max_hybrid_page_bytes),
+            eff_geometry,
+            Some(&token_counter),
         )?
         else {
+            if let Some(ref target) = self.kv_page_ref {
+                return Err(MindfallError::Validation(format!(
+                    "explicit --kv-page '{target}' cannot be restored because hybrid prefix packing produced no prefix within the configured limit/budget"
+                )));
+            }
             return self.run_turn_with_kv_page_and_hints(question, None, None, None);
         };
         let make_hybrid_miss_ctx = |packed_ref: &PackedHybridPrefix| -> HybridMissCompileContext {
@@ -9991,19 +10098,32 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .map(str::to_string)
             .or_else(|| self.config.hybrid_separator.clone())
             .unwrap_or_else(|| contract.separator.clone());
+        let eff_system_prompt = system_prompt.or(contract.system_prompt.as_deref());
         let frozen_read_ts = self.next_op_ts();
         let snap = self.store.begin_turn_snapshot();
-        let Some(packed) = pack_ordered_hybrid_prefix_for_family(
+        let eff_geometry = self
+            .config
+            .hybrid_page_budget_geometry
+            .or_else(|| self.backend.hybrid_page_budget_geometry())
+            .or_else(|| contract.hybrid_budget_geometry());
+        let token_counter = |text: &str| {
+            self.backend
+                .exact_model_token_count(text, contract.add_special)
+                .unwrap_or_else(|| crate::protocol::estimate_model_tokens(text))
+        };
+        let Some(packed) = pack_ordered_hybrid_prefix_with_options(
             &self.store,
             &self.config,
             self.embedder.as_ref(),
             question,
-            system_prompt,
+            eff_system_prompt,
             &separator,
             snap.snapshot(),
             frozen_read_ts,
             Some(family),
             Some(contract.max_hybrid_page_bytes),
+            eff_geometry,
+            Some(&token_counter),
         )?
         else {
             return Ok(HybridCaptureOutcome::NoHits);
@@ -10024,7 +10144,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             family,
             model,
             tenant_id: tenant.as_str(),
-            system_prompt,
+            system_prompt: eff_system_prompt,
             packed_evidence: packed.packed_evidence.as_str(),
             separator: packed.separator.as_str(),
             question: packed.question.as_str(),
@@ -10038,6 +10158,26 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             return Err(MindfallError::Validation(
                 "hybrid capture returned envelope with tmax == 0".into(),
             ));
+        }
+        let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
+            &self.config,
+            Some(family),
+            Some(contract.max_hybrid_page_bytes),
+            eff_geometry,
+        );
+        if let Some(explicit_tok_cap) = self.config.hybrid_prefix_max_tokens {
+            let enforced_cap = explicit_tok_cap.min(eff_tok_ceiling);
+            if (page.n_pos as usize) > enforced_cap {
+                return Err(MindfallError::Validation(format!(
+                    "hybrid capture n_pos {} exceeds effective hybrid_prefix_max_tokens ceiling {enforced_cap}",
+                    page.n_pos
+                )));
+            }
+        } else if eff_geometry.is_some() && (page.n_pos as usize) > eff_tok_ceiling {
+            return Err(MindfallError::Validation(format!(
+                "hybrid capture n_pos {} exceeds geometry-derived hybrid page token ceiling {eff_tok_ceiling}",
+                page.n_pos
+            )));
         }
         let effective_tmax = page.envelope.tmax;
 

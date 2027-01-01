@@ -4852,6 +4852,7 @@ struct PrefixIndexDiskCache {
     wal_records: usize,
     tombstone_count: usize,
     tombstones_json_bytes: u64,
+    merged_disk_entries_json_bytes: u64,
     disk_revision: u64,
     last_writer_id: u64,
     last_writer_generation: u64,
@@ -10087,21 +10088,30 @@ impl PrefixKvCacheIndex {
                                         .tombstones_json_bytes
                                         .saturating_add(tombstones_delta_upper_bytes(&new_rev_pk))
                                         .saturating_add(tombstones_delta_upper_bytes(&new_rev_mem));
+                                    let next_merged_disk_entries_json_bytes = if cached
+                                        .has_external_merged_entries
+                                    {
+                                        let mut added =
+                                            (rec.hit_updates.len() as u64).saturating_mul(40);
+                                        for e in &rec.upserts {
+                                            added = added.saturating_add(
+                                                prefix_map_entry_json_bytes(&e.prefix_key, e)
+                                                    as u64,
+                                            );
+                                        }
+                                        cached.merged_disk_entries_json_bytes.saturating_add(added)
+                                    } else {
+                                        snapshot.state.entries.json_bytes()
+                                    };
                                     let compact_byte_limit = (cur_ckpt_len as usize)
                                         .max(PREFIX_WAL_MIN_COMPACT_BYTES)
                                         .min(max_bytes);
                                     let wal_exceeds_file_cap = (next_wal_len as usize) > max_bytes;
                                     let live_ckpt_upper_bytes = PREFIX_STATE_HEADER_UPPER_BYTES
-                                        .saturating_add(snapshot.state.entries.json_bytes())
+                                        .saturating_add(next_merged_disk_entries_json_bytes)
                                         .saturating_add(next_tombstones_json_bytes);
                                     let live_state_may_exceed_cap =
-                                        if cached.has_external_merged_entries {
-                                            (cur_ckpt_len as usize)
-                                                .saturating_add(next_wal_len as usize)
-                                                > max_bytes
-                                        } else {
-                                            live_ckpt_upper_bytes > max_bytes as u64
-                                        };
+                                        live_ckpt_upper_bytes > max_bytes as u64;
                                     let should_compact = (next_wal_records
                                         >= PREFIX_WAL_MIN_COMPACT_RECORDS
                                         && (next_wal_len as usize) >= compact_byte_limit)
@@ -10136,6 +10146,8 @@ impl PrefixKvCacheIndex {
                                                 wal_records: next_wal_records,
                                                 tombstone_count: next_tomb_count,
                                                 tombstones_json_bytes: next_tombstones_json_bytes,
+                                                merged_disk_entries_json_bytes:
+                                                    next_merged_disk_entries_json_bytes,
                                                 disk_revision: new_disk_rev,
                                                 last_writer_id: snapshot.writer_id,
                                                 last_writer_generation: snapshot.generation,
@@ -10197,6 +10209,9 @@ impl PrefixKvCacheIndex {
                                                     wal_records: 0,
                                                     tombstone_count: 0,
                                                     tombstones_json_bytes: 0,
+                                                    merged_disk_entries_json_bytes: out_state
+                                                        .entries
+                                                        .json_bytes(),
                                                     disk_revision: new_disk_rev,
                                                     last_writer_id: snapshot.writer_id,
                                                     last_writer_generation: snapshot.generation,
@@ -10703,6 +10718,7 @@ impl PrefixKvCacheIndex {
                             wal_records: next_wal_records,
                             tombstone_count: total_tombstone_count,
                             tombstones_json_bytes: out_tombstones_json_bytes,
+                            merged_disk_entries_json_bytes: out_state.entries.json_bytes(),
                             disk_revision: out_state.disk_revision,
                             last_writer_id: snapshot.writer_id,
                             last_writer_generation: snapshot.generation,
@@ -10754,6 +10770,7 @@ impl PrefixKvCacheIndex {
                     wal_records: 0,
                     tombstone_count: total_tombstone_count,
                     tombstones_json_bytes: out_tombstones_json_bytes,
+                    merged_disk_entries_json_bytes: out_state.entries.json_bytes(),
                     disk_revision: out_state.disk_revision,
                     last_writer_id: snapshot.writer_id,
                     last_writer_generation: snapshot.generation,
@@ -11329,6 +11346,25 @@ impl PrefixKvCacheIndex {
             had_torn_tail = applied.had_torn_tail;
             has_superseded_records = applied.has_superseded_records;
             wal_records = applied.applied_records;
+            if wal_records > 0 {
+                // Enforce the same MAX_PREFIX_INDEX_BYTES bound on the reconstructed live
+                // checkpoint state so two <= 64 MiB files cannot reconstruct an unpersistable
+                // > 64 MiB index on load.
+                let live_upper = PREFIX_STATE_HEADER_UPPER_BYTES
+                    .saturating_add(state.entries.json_bytes())
+                    .saturating_add(tombstones_map_json_bytes(
+                        &state.revoked_prefix_keys,
+                        &state.revoked_memories,
+                    ));
+                if live_upper > MAX_PREFIX_INDEX_BYTES as u64 {
+                    let exact_len = json_serialized_len(&state);
+                    if exact_len > MAX_PREFIX_INDEX_BYTES {
+                        return Err(MindfallError::Validation(format!(
+                            "reconstructed PrefixKvCacheIndex ({exact_len} bytes) exceeds limit {MAX_PREFIX_INDEX_BYTES} bytes"
+                        )));
+                    }
+                }
+            }
         }
         Ok(LoadedPrefixDiskState {
             state,
@@ -11423,6 +11459,7 @@ impl PrefixKvCacheIndex {
                                 wal_records: loaded.wal_records,
                                 tombstone_count,
                                 tombstones_json_bytes,
+                                merged_disk_entries_json_bytes: state.entries.json_bytes(),
                                 disk_revision: state.disk_revision,
                                 last_writer_id: lw,
                                 last_writer_generation: state.last_writer_generation,
@@ -21308,5 +21345,107 @@ mod hybrid_composite_tests {
             .unwrap_or(0);
         assert!(ckpt_disk <= tight_cap);
         assert!(wal_disk <= tight_cap);
+    }
+
+    #[test]
+    fn prefix_wal_multi_writer_merged_batched_insert_enforces_max_bytes_fail_closed() {
+        // Exact repro for P1-01: Writer A persists 1 entry -> Writer B persists 1 entry
+        // (merged checkpoint on disk, `has_external_merged_entries == true`) -> Writer B
+        // inserts 9 new entries in a single batch at `max_bytes = 4096`. Because WAL upserts
+        // omit the JSON map key `"<prefix_key>":` (+67 B/entry), `cur_ckpt_len + next_wal_len`
+        // would under-bound the reconstructed checkpoint (~4,110 B > 4,096 B).
+        // `merged_disk_entries_json_bytes` must catch the map-key overhead and fail closed!
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+        let mk = |n: usize| MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(n as i64, 1, format!("h_{n:04}"))],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "mod".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Int4Group32,
+            position_contract: "zero_based_v1".into(),
+            format_version: Some(MONGREL_KV_VERSION_V2),
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+
+        let cap = 4_096usize;
+        let mut writer_a = PrefixKvCacheIndex::new();
+        writer_a.insert(&mk(1), "page_a_1", 1024, 16, None).unwrap();
+        {
+            let snap_a = writer_a.snapshot_for_persist();
+            let _lock = store.acquire_page_store_lock().unwrap();
+            PrefixKvCacheIndex::persist_snapshot_locked(
+                &snap_a,
+                &store,
+                false,
+                cap,
+                MAX_PREFIX_INDEX_TOMBSTONES,
+            )
+            .unwrap();
+        }
+
+        // Writer B starts independently, inserts its own entry, and persists -> merges A's entry,
+        // setting `has_external_merged_entries == true` in PrefixIndexDiskCache.
+        let mut writer_b = PrefixKvCacheIndex::new();
+        writer_b.insert(&mk(2), "page_b_2", 1024, 16, None).unwrap();
+        {
+            let snap_b1 = writer_b.snapshot_for_persist();
+            let _lock = store.acquire_page_store_lock().unwrap();
+            PrefixKvCacheIndex::persist_snapshot_locked(
+                &snap_b1,
+                &store,
+                false,
+                cap,
+                MAX_PREFIX_INDEX_TOMBSTONES,
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .prefix_index_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.has_external_merged_entries),
+            "expected merged checkpoint cache flag to be true after Writer B merged Writer A"
+        );
+
+        // Writer B now inserts 9 new entries in a single batch (11 total entries on disk once
+        // merged with Writer A's entry -> reconstructed JSON > 4,096 B).
+        for n in 3..=11usize {
+            writer_b
+                .insert(&mk(n), format!("page_b_{n:02}"), 1024, 16, None)
+                .unwrap();
+        }
+        let snap_b2 = writer_b.snapshot_for_persist();
+        let err = {
+            let _lock = store.acquire_page_store_lock().unwrap();
+            PrefixKvCacheIndex::persist_snapshot_locked(
+                &snap_b2,
+                &store,
+                false,
+                cap,
+                MAX_PREFIX_INDEX_TOMBSTONES,
+            )
+            .expect_err("multi-writer batched insert exceeding max_bytes must fail closed")
+        };
+        assert!(
+            err.to_string().contains("exceeds limit"),
+            "unexpected error: {err}"
+        );
+
+        // Prior 2-entry committed state remains intact and loadable (no oversized WAL written).
+        let recovered = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert!(
+            !store.root().join(PREFIX_KV_INDEX_WAL_FILENAME).exists(),
+            "rejected batch must not leave an unpersistable WAL behind"
+        );
     }
 }

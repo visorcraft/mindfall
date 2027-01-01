@@ -15,8 +15,8 @@ use mindfall::cascade_state_page::{
     CHSP_FIXED_HEADER_BYTES,
 };
 use mindfall::hybrid_state_page::{
-    HybridEnvelope, HybridFamily, HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES,
-    HYBRID_FINGERPRINT_BYTES, MAX_HYBRID_PAGE_BYTES,
+    HybridEnvelope, HybridFamily, HybridPageBudgetGeometry, HybridRecurrentQuant,
+    HYBRID_ENVELOPE_BYTES, HYBRID_FINGERPRINT_BYTES, MAX_HYBRID_PAGE_BYTES,
 };
 use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
 use mindfall::memory_page::{
@@ -29,16 +29,17 @@ use mindfall::memory_page::{
 use mindfall::model_family::FamilyContract;
 use mindfall::protocol::{estimate_model_tokens, MAX_QUERY_LIMIT};
 use mindfall::qwen4_state_page::{
-    compute_mhsp_prefix_token_sha256, estimate_mhsp_page_sizes, Qwen4GdnState, Qwen4Header,
-    Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage,
-    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
-    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+    compute_mhsp_prefix_token_sha256, estimate_mhsp_budget_geometry, estimate_mhsp_page_sizes,
+    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
+    Qwen4StatePage, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV,
+    MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
 };
 use mindfall::runtime::{
     effective_hybrid_prefix_limit, effective_hybrid_prefix_token_budget,
-    pack_ordered_hybrid_prefix, pack_ordered_hybrid_prefix_for_family, CapturedHybridPage,
-    HybridCaptureOutcome, HybridCaptureRequest, HybridLoadOutcome, LlamaBackend, LlamaToken,
-    MindfallRuntime, RuntimeConfig, DEFAULT_HYBRID_PREFIX_LIMIT,
+    effective_hybrid_prefix_token_budget_with_geometry, pack_ordered_hybrid_prefix,
+    pack_ordered_hybrid_prefix_for_family, CapturedHybridPage, HybridCaptureOutcome,
+    HybridCaptureRequest, HybridLoadOutcome, LlamaBackend, LlamaToken, MindfallRuntime,
+    RuntimeConfig, DEFAULT_HYBRID_PREFIX_LIMIT,
 };
 use mindfall::schema::VALID_OPEN_END;
 use mindfall::store::{MemoryInput, MemoryTrustRing, MindfallSearch, MindfallStore};
@@ -345,7 +346,11 @@ fn estimate_chsp_expanded_bytes(
     )
 }
 
-fn make_compact_mhsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, String) {
+fn make_compact_mhsp_bytes(
+    n_pos: u32,
+    tmax: u32,
+    evidence_bytes: &[u8],
+) -> (Vec<u8>, HybridEnvelope, String) {
     let header = Qwen4Header {
         hidden: 4,
         n_layers: 2,
@@ -374,7 +379,14 @@ fn make_compact_mhsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, S
     let n_pool = n_pos / pool_stride;
     let pooled_el = (n_pool as usize) * (header.idx_hd as usize);
     let kv_len = header.kv_tensor_bytes(n_pos).unwrap();
-    let tok_hist: Vec<i32> = (0..n_pos as i32).map(|i| (i % 97) + 1).collect();
+    let ev_digest: [u8; 32] = Sha256::digest(evidence_bytes).into();
+    let tok_hist: Vec<i32> = (0..n_pos as usize)
+        .map(|i| {
+            let b0 = ev_digest[i % 32] as i32;
+            let b1 = ev_digest[(i * 7 + 3) % 32] as i32;
+            ((b0 * 13 + b1 + (i as i32)) % 97).abs() + 1
+        })
+        .collect();
     let prefix_sha = compute_mhsp_prefix_token_sha256(&tok_hist);
     let env = HybridEnvelope::new_with_quant(
         HybridFamily::Qwen4,
@@ -436,7 +448,11 @@ fn make_compact_mhsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, S
     (bytes, env, psha_hex)
 }
 
-fn make_compact_chsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, String) {
+fn make_compact_chsp_bytes(
+    n_pos: u32,
+    tmax: u32,
+    evidence_bytes: &[u8],
+) -> (Vec<u8>, HybridEnvelope, String) {
     let header = CascadeHeader {
         hidden: 4,
         n_mamba: 1,
@@ -459,6 +475,7 @@ fn make_compact_chsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, S
     let mut hasher = Sha256::new();
     hasher.update(b"chsp-test-");
     hasher.update(n_pos.to_le_bytes());
+    hasher.update(evidence_bytes);
     let prefix_sha: [u8; 32] = hasher.finalize().into();
     let env = HybridEnvelope::new_with_quant(
         HybridFamily::Cascade,
@@ -528,8 +545,12 @@ struct DetBackend {
     family: Option<HybridFamily>,
     contract: Option<FamilyContract>,
     enforce_256mib: bool,
+    forced_capture_n_pos: Option<u32>,
+    exact_tok_multiplier: Option<usize>,
+    budget_geometry: Option<HybridPageBudgetGeometry>,
     page_raw: HashMap<String, String>,
-    restored_msgs: Vec<serde_json::Value>,
+    captured_evidence_by_prefix_sha: HashMap<[u8; HYBRID_FINGERPRINT_BYTES], String>,
+    loaded_prefix_sha: Option<[u8; HYBRID_FINGERPRINT_BYTES]>,
     injected_kv: Option<String>,
     hybrid_restored: bool,
     out_toks: Vec<LlamaToken>,
@@ -543,8 +564,12 @@ impl DetBackend {
             family: Some(family),
             contract: Some(make_contract(family)),
             enforce_256mib,
+            forced_capture_n_pos: None,
+            exact_tok_multiplier: None,
+            budget_geometry: None,
             page_raw: HashMap::new(),
-            restored_msgs: Vec::new(),
+            captured_evidence_by_prefix_sha: HashMap::new(),
+            loaded_prefix_sha: None,
             injected_kv: None,
             hybrid_restored: false,
             out_toks: Vec::new(),
@@ -558,8 +583,12 @@ impl DetBackend {
             family: None,
             contract: None,
             enforce_256mib: false,
+            forced_capture_n_pos: None,
+            exact_tok_multiplier: None,
+            budget_geometry: None,
             page_raw,
-            restored_msgs: Vec::new(),
+            captured_evidence_by_prefix_sha: HashMap::new(),
+            loaded_prefix_sha: None,
             injected_kv: None,
             hybrid_restored: false,
             out_toks: Vec::new(),
@@ -619,7 +648,7 @@ impl LlamaBackend for DetBackend {
         self.out_toks.clear();
         self.injected_kv = None;
         self.hybrid_restored = false;
-        self.restored_msgs.clear();
+        self.loaded_prefix_sha = None;
         Ok(())
     }
     fn supports_mongrel_kv_v2(&self) -> bool {
@@ -656,6 +685,13 @@ impl LlamaBackend for DetBackend {
     fn hybrid_serving_contract(&self) -> Option<&FamilyContract> {
         self.contract.as_ref()
     }
+    fn exact_model_token_count(&self, text: &str, _add_special: bool) -> Option<usize> {
+        self.exact_tok_multiplier
+            .map(|m| estimate_model_tokens(text).saturating_mul(m))
+    }
+    fn hybrid_page_budget_geometry(&self) -> Option<HybridPageBudgetGeometry> {
+        self.budget_geometry
+    }
     fn capture_hybrid_state(
         &mut self,
         request: &HybridCaptureRequest<'_>,
@@ -668,7 +704,9 @@ impl LlamaBackend for DetBackend {
             request.separator,
             request.question
         );
-        let n_pos = estimate_model_tokens(&full).clamp(4, u32::MAX as usize) as u32;
+        let n_pos = self
+            .forced_capture_n_pos
+            .unwrap_or_else(|| estimate_model_tokens(&full).clamp(4, u32::MAX as usize) as u32);
         if self.enforce_256mib {
             let cap = max_page_bytes.min(MAX_HYBRID_PAGE_BYTES) as u64;
             match request.family {
@@ -699,10 +737,23 @@ impl LlamaBackend for DetBackend {
                 }
             }
         }
+        let compact_n_pos = self.forced_capture_n_pos.unwrap_or_else(|| n_pos.min(256));
         let (bytes, envelope, psha) = match request.family {
-            HybridFamily::Qwen4 => make_compact_mhsp_bytes(n_pos.min(256), request.tmax),
-            HybridFamily::Cascade => make_compact_chsp_bytes(n_pos.min(256), request.tmax),
+            HybridFamily::Qwen4 => make_compact_mhsp_bytes(
+                compact_n_pos,
+                request.tmax,
+                request.packed_evidence.as_bytes(),
+            ),
+            HybridFamily::Cascade => make_compact_chsp_bytes(
+                compact_n_pos,
+                request.tmax,
+                request.packed_evidence.as_bytes(),
+            ),
         };
+        self.captured_evidence_by_prefix_sha.insert(
+            envelope.prefix_token_sha256,
+            request.packed_evidence.to_string(),
+        );
         Ok(CapturedHybridPage {
             family: request.family,
             model: "det".into(),
@@ -721,25 +772,24 @@ impl LlamaBackend for DetBackend {
         _model: Option<&str>,
     ) -> mindfall::Result<HybridLoadOutcome> {
         let env = HybridEnvelope::decode(page_bytes)?;
+        self.loaded_prefix_sha = Some(env.prefix_token_sha256);
         Ok(HybridLoadOutcome::Stored { n_pos: env.n_pos })
     }
     fn stage_hybrid_restore(
         &mut self,
         _tenant_id: &str,
-        messages: Vec<serde_json::Value>,
+        _messages: Vec<serde_json::Value>,
     ) -> mindfall::Result<()> {
-        self.restored_msgs = messages;
-        self.hybrid_restored = true;
+        self.hybrid_restored = self.loaded_prefix_sha.is_some();
         Ok(())
     }
     fn begin_hybrid_generation(&mut self) -> mindfall::Result<()> {
-        let joined: String = self
-            .restored_msgs
-            .iter()
-            .filter_map(|m| m.get("content").and_then(|v| v.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.set_answer_from(&joined);
+        let txt = self
+            .loaded_prefix_sha
+            .and_then(|sha| self.captured_evidence_by_prefix_sha.get(&sha))
+            .cloned()
+            .unwrap_or_default();
+        self.set_answer_from(&txt);
         Ok(())
     }
     fn confirmed_hybrid_state_restore(&self) -> Option<bool> {
@@ -747,7 +797,7 @@ impl LlamaBackend for DetBackend {
     }
     fn clear_hybrid_state(&mut self) {
         self.hybrid_restored = false;
-        self.restored_msgs.clear();
+        self.loaded_prefix_sha = None;
     }
 }
 
@@ -1130,6 +1180,17 @@ fn hybrid_prefix_defaults_preserved_and_validation_fails_closed() {
             ..def_cfg.clone()
         },
         RuntimeConfig {
+            hybrid_prefix_max_bytes: Some(MAX_HYBRID_PAGE_BYTES + 1),
+            ..def_cfg.clone()
+        },
+        RuntimeConfig {
+            hybrid_page_budget_geometry: Some(HybridPageBudgetGeometry {
+                fixed_expanded_bytes: 0,
+                expanded_bytes_per_token: 0,
+            }),
+            ..def_cfg.clone()
+        },
+        RuntimeConfig {
             max_hybrid_page_bytes: Some(0),
             ..def_cfg.clone()
         },
@@ -1299,6 +1360,25 @@ fn large_chunk_256mib_budget_packing_succeeds_for_mhsp_and_chsp_with_auth_intact
         );
         let n_pos = estimate_model_tokens(&full_prompt) as u32;
         assert!(n_pos as usize <= budget);
+        // Independently verify REAL expanded FP32 + wire byte totals against MAX_HYBRID_PAGE_BYTES.
+        match family {
+            HybridFamily::Qwen4 => {
+                let (h, rows) = qwen4_35b_geometry(Qwen4KvType::Q8_0, n_pos, 128);
+                let est =
+                    estimate_mhsp_page_sizes(&h, &rows, n_pos, HybridRecurrentQuant::Int8Group32)
+                        .unwrap();
+                assert!(est.fits_budget());
+                assert!(est.expanded_total_bytes <= MAX_HYBRID_PAGE_BYTES as u64);
+                assert!(est.wire_total_bytes <= MAX_HYBRID_PAGE_BYTES as u64);
+            }
+            HybridFamily::Cascade => {
+                let h = cascade_large_geometry(CascadeKvType::Q8_0);
+                let (wire_b, exp_b) =
+                    estimate_chsp_expanded_bytes(&h, n_pos, HybridRecurrentQuant::Int8Group32);
+                assert!(exp_b <= MAX_HYBRID_PAGE_BYTES as u64);
+                assert!(wire_b <= MAX_HYBRID_PAGE_BYTES as u64);
+            }
+        }
 
         let mut rt = MindfallRuntime::new(
             Arc::clone(&store),
@@ -1339,18 +1419,283 @@ fn large_chunk_256mib_budget_packing_succeeds_for_mhsp_and_chsp_with_auth_intact
 #[test]
 fn cli_rejects_invalid_query_and_hybrid_prefix_limits() {
     let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
-    for bad_args in [
-        vec!["--query-limit", "0"],
-        vec!["--query-limit", "51"],
-        vec!["--hybrid-prefix-limit", "0"],
-        vec!["--hybrid-prefix-limit", "51"],
-        vec!["--hybrid-prefix-max-tokens", "0"],
-        vec!["--hybrid-prefix-max-bytes", "0"],
-    ] {
-        let out = Command::new(bin).args(&bad_args).output().unwrap();
+    let over_max_bytes = (MAX_HYBRID_PAGE_BYTES + 1).to_string();
+    let cases: &[(&[&str], &str)] = &[
+        (&["--query-limit", "0"], "--query-limit must be in 1..=50"),
+        (&["--query-limit", "51"], "--query-limit must be in 1..=50"),
+        (
+            &["--hybrid-prefix-limit", "0"],
+            "--hybrid-prefix-limit must be in 1..=50",
+        ),
+        (
+            &["--hybrid-prefix-limit", "51"],
+            "--hybrid-prefix-limit must be in 1..=50",
+        ),
+        (
+            &["--hybrid-prefix-max-tokens", "0"],
+            "--hybrid-prefix-max-tokens must be > 0",
+        ),
+        (
+            &["--hybrid-prefix-max-bytes", "0"],
+            "--hybrid-prefix-max-bytes must be in 1..=268435456",
+        ),
+        (
+            &["--hybrid-prefix-max-bytes", over_max_bytes.as_str()],
+            "--hybrid-prefix-max-bytes must be in 1..=268435456",
+        ),
+    ];
+    for (bad_args, expected_err) in cases {
+        let out = Command::new(bin).args(*bad_args).output().unwrap();
         assert!(
             !out.status.success(),
             "CLI must reject invalid args {bad_args:?}"
         );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "CLI stderr for {bad_args:?} missing '{expected_err}'; got: {stderr}"
+        );
     }
+}
+
+#[test]
+fn wide_kv_head_geometry_clamps_explicit_max_tokens_within_256mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(ConstantQueryEmbedder);
+    let (store, _needle_id, _ranked_ids) =
+        build_rank_controlled_store(&dir.path().join("db_wide"), 1, 65);
+    let snap = store.begin_turn_snapshot();
+
+    // Case 1: Wide Qwen4 (`n_kv_heads = 4` -> 80 KiB/tok FP32, would exceed 256 MiB at 2,816 tok!).
+    let (mut qh, qrows) = qwen4_35b_geometry(Qwen4KvType::Q8_0, 0, 128);
+    qh.n_kv_heads = 4;
+    let q_geom = estimate_mhsp_budget_geometry(&qh, &qrows).unwrap();
+    let q_cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 1_000,
+        default_query_limit: 20,
+        hybrid_prefix_max_tokens: Some(100_000), // intentionally huge override -> must clamp!
+        hybrid_page_budget_geometry: Some(q_geom),
+        max_hybrid_page_bytes: Some(MAX_HYBRID_PAGE_BYTES),
+        ..Default::default()
+    };
+    let q_budget = effective_hybrid_prefix_token_budget_with_geometry(
+        &q_cfg,
+        Some(HybridFamily::Qwen4),
+        Some(MAX_HYBRID_PAGE_BYTES as u64),
+        Some(q_geom),
+    );
+    assert!(
+        q_budget < 2_500,
+        "wide n_kv_heads=4 Qwen4 budget must clamp below 2500 tok, got {q_budget}"
+    );
+    let q_packed = pack_ordered_hybrid_prefix_for_family(
+        &store,
+        &q_cfg,
+        Some(&embedder),
+        QUERY_TEXT,
+        Some("sys"),
+        HYBRID_SEP,
+        snap.snapshot(),
+        1_000,
+        Some(HybridFamily::Qwen4),
+        Some(MAX_HYBRID_PAGE_BYTES as u64),
+    )
+    .unwrap()
+    .unwrap();
+    let q_n_pos = estimate_model_tokens(&format!(
+        "sys{}{HYBRID_SEP}{QUERY_TEXT}",
+        q_packed.packed_evidence
+    )) as u32;
+    let (_, mut qrows_eval) = qwen4_35b_geometry(Qwen4KvType::Q8_0, q_n_pos, 128);
+    for r in &mut qrows_eval {
+        if r.layer_type == MHSP_LAYER_TYPE_QSA {
+            r.n_pool = q_n_pos / r.pool_stride;
+        }
+    }
+    let q_est =
+        estimate_mhsp_page_sizes(&qh, &qrows_eval, q_n_pos, HybridRecurrentQuant::Int8Group32)
+            .unwrap();
+    assert!(
+        q_est.expanded_total_bytes <= MAX_HYBRID_PAGE_BYTES as u64,
+        "wide Qwen4 expanded {} > 256 MiB",
+        q_est.expanded_total_bytes
+    );
+
+    // Case 2: Wide Cascade (`n_kv_heads = 16` -> 256 KiB/tok FP32, would exceed 256 MiB at 1,200 tok!).
+    let mut ch = cascade_large_geometry(CascadeKvType::Q8_0);
+    ch.n_kv_heads = 16;
+    let c_geom = ch.expanded_budget_geometry().unwrap();
+    let c_cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 1_000,
+        default_query_limit: 20,
+        hybrid_prefix_max_tokens: Some(100_000),
+        hybrid_page_budget_geometry: Some(c_geom),
+        max_hybrid_page_bytes: Some(MAX_HYBRID_PAGE_BYTES),
+        ..Default::default()
+    };
+    let c_packed = pack_ordered_hybrid_prefix_for_family(
+        &store,
+        &c_cfg,
+        Some(&embedder),
+        QUERY_TEXT,
+        Some("sys"),
+        HYBRID_SEP,
+        snap.snapshot(),
+        1_000,
+        Some(HybridFamily::Cascade),
+        Some(MAX_HYBRID_PAGE_BYTES as u64),
+    )
+    .unwrap()
+    .unwrap();
+    let c_n_pos = estimate_model_tokens(&format!(
+        "sys{}{HYBRID_SEP}{QUERY_TEXT}",
+        c_packed.packed_evidence
+    )) as u32;
+    let (_, c_exp) = estimate_chsp_expanded_bytes(&ch, c_n_pos, HybridRecurrentQuant::Int8Group32);
+    assert!(
+        c_exp <= MAX_HYBRID_PAGE_BYTES as u64,
+        "wide Cascade expanded {c_exp} > 256 MiB"
+    );
+}
+
+#[test]
+fn capture_inherits_contract_sys_prompt_checks_n_pos_and_explicit_ref_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(ConstantQueryEmbedder);
+    let (store, _needle_id, _ranked_ids) =
+        build_rank_controlled_store(&dir.path().join("db_p2"), 14, 0);
+    let ps = Arc::new(MemoryPageStore::open(dir.path().join("pages_p2")).unwrap());
+
+    // 1. P2-01: capture_hybrid_state_for_question with `system_prompt: None` inherits
+    //    `contract.system_prompt` so `run_turn_with_hybrid_state` matches the published page!
+    let cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 1_000,
+        default_query_limit: 20,
+        hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+        hybrid_separator: Some(HYBRID_SEP.into()),
+        ..Default::default()
+    };
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        DetBackend::hybrid(HybridFamily::Qwen4, false),
+        Some(Arc::clone(&embedder)),
+        cfg.clone(),
+    )
+    .with_kv_page_store(Some(Arc::clone(&ps)));
+    let published_ref = match rt
+        .capture_hybrid_state_for_question(
+            QUERY_TEXT,
+            None, // intentionally None -> must inherit contract.system_prompt!
+            Some(HYBRID_SEP),
+            8192,
+            None,
+            None,
+            Some("det"),
+            &ps,
+            None,
+        )
+        .unwrap()
+    {
+        HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+        other => panic!("expected Published, got {other:?}"),
+    };
+    let turn = rt.run_turn_with_hybrid_state(QUERY_TEXT).unwrap();
+    assert_eq!(
+        turn.injected_page_ref.as_deref(),
+        Some(published_ref.as_str()),
+        "turn-time restore must match page captured with system_prompt=None via contract fallback"
+    );
+    assert!(turn.final_answer.contains(NEEDLE_CODE));
+
+    // 2. P1-02: capture_hybrid_state_for_question rejects captured page.n_pos > hybrid_prefix_max_tokens
+    //    AND respects backend.exact_model_token_count when provided.
+    let mut strict_backend = DetBackend::hybrid(HybridFamily::Qwen4, false);
+    strict_backend.forced_capture_n_pos = Some(512);
+    let mut rt_npos = MindfallRuntime::new(
+        Arc::clone(&store),
+        strict_backend,
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            hybrid_prefix_max_tokens: Some(400),
+            ..cfg.clone()
+        },
+    )
+    .with_kv_page_store(Some(Arc::clone(&ps)));
+    let npos_err = rt_npos
+        .capture_hybrid_state_for_question(
+            QUERY_TEXT,
+            None,
+            Some(HYBRID_SEP),
+            8192,
+            None,
+            None,
+            Some("det"),
+            &ps,
+            None,
+        )
+        .expect_err("captured n_pos=512 > hybrid_prefix_max_tokens=400 must fail closed");
+    assert!(npos_err
+        .to_string()
+        .contains("exceeds effective hybrid_prefix_max_tokens"));
+
+    let mut tok_backend = DetBackend::hybrid(HybridFamily::Qwen4, false);
+    tok_backend.exact_tok_multiplier = Some(4); // 4x denser tokenizer -> packs fewer chunks!
+    let ps_tok = Arc::new(MemoryPageStore::open(dir.path().join("pages_tok")).unwrap());
+    let mut rt_tok = MindfallRuntime::new(
+        Arc::clone(&store),
+        tok_backend,
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            hybrid_prefix_max_tokens: Some(600),
+            ..cfg.clone()
+        },
+    )
+    .with_kv_page_store(Some(Arc::clone(&ps_tok)));
+    let tok_chunks = match rt_tok
+        .capture_hybrid_state_for_question(
+            QUERY_TEXT,
+            None,
+            Some(HYBRID_SEP),
+            8192,
+            None,
+            None,
+            Some("det"),
+            &ps_tok,
+            None,
+        )
+        .unwrap()
+    {
+        HybridCaptureOutcome::Published {
+            ordered_revisions, ..
+        } => ordered_revisions,
+        other => panic!("expected Published, got {other:?}"),
+    };
+    assert!(
+        tok_chunks < 5,
+        "4x exact_model_token_count must tighten packed chunks below 5 (got {tok_chunks})"
+    );
+
+    // 3. P2-02: Explicit --kv-page with impossible budget MUST fail closed instead of falling
+    //    back silently to ordinary text generation!
+    let mut rt_explicit = MindfallRuntime::new(
+        Arc::clone(&store),
+        DetBackend::hybrid(HybridFamily::Qwen4, false),
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            hybrid_prefix_max_tokens: Some(1),
+            ..cfg
+        },
+    )
+    .with_kv_page_store(Some(Arc::clone(&ps)))
+    .with_kv_page_ref(Some(published_ref));
+    let explicit_err = rt_explicit
+        .run_turn_with_hybrid_state(QUERY_TEXT)
+        .expect_err("explicit --kv-page must fail closed when packing budget produces None");
+    assert!(explicit_err.to_string().contains("explicit --kv-page"));
 }

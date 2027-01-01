@@ -10,8 +10,8 @@
 use crate::error::{MindfallError, Result};
 use crate::hybrid_state_page::{
     checked_byte_len, detect_hybrid_family, push_f32_slice, push_recurrent_state,
-    split_header_payload, HybridEnvelope, HybridFamily, HybridReader, HybridRecurrentQuant,
-    HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES,
+    split_header_payload, HybridEnvelope, HybridFamily, HybridPageBudgetGeometry, HybridReader,
+    HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES,
 };
 
 /// `kv_type` 0: FP16 attention KV.
@@ -162,6 +162,44 @@ impl CascadeHeader {
             ],
             "CHSP materialized FP32 attention tensor bytes",
         )
+    }
+
+    /// Derive exact linear expanded-FP32 budget geometry `(fixed_expanded_bytes,
+    /// expanded_bytes_per_token)` from this `CascadeHeader` so callers can bound hybrid prefix
+    /// packing strictly inside `MAX_HYBRID_PAGE_BYTES` for any `n_attn` / `n_kv_heads` / `head_dim`.
+    pub fn expanded_budget_geometry(&self) -> Result<HybridPageBudgetGeometry> {
+        self.validate()?;
+        let header_bytes = (HYBRID_ENVELOPE_BYTES as u64)
+            .checked_add(self.encoded_len()? as u64)
+            .ok_or_else(|| MindfallError::Validation("CHSP header size overflow".into()))?;
+        let conv_el = self.conv_elements()? as u64;
+        let ssm_el = self.ssm_elements()? as u64;
+        let mamba_per_layer = conv_el
+            .checked_add(ssm_el)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MindfallError::Validation("CHSP mamba FP32 size overflow".into()))?;
+        let mamba_total = (self.n_mamba as u64)
+            .checked_mul(mamba_per_layer)
+            .ok_or_else(|| MindfallError::Validation("CHSP total mamba FP32 overflow".into()))?;
+        let last_hidden = (self.hidden as u64)
+            .checked_mul(4)
+            .ok_or_else(|| MindfallError::Validation("CHSP last_hidden overflow".into()))?;
+        let fixed = header_bytes
+            .checked_add(mamba_total)
+            .and_then(|v| v.checked_add(last_hidden))
+            .ok_or_else(|| MindfallError::Validation("CHSP fixed FP32 size overflow".into()))?;
+        let per_tok = (self.n_attn as u64)
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.n_kv_heads as u64))
+            .and_then(|v| v.checked_mul(self.head_dim as u64))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MindfallError::Validation("CHSP per-token FP32 overflow".into()))?;
+        let geom = HybridPageBudgetGeometry {
+            fixed_expanded_bytes: fixed,
+            expanded_bytes_per_token: per_tok,
+        };
+        geom.validate()?;
+        Ok(geom)
     }
 
     /// Serialized family-header byte length.
