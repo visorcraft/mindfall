@@ -3768,6 +3768,19 @@ pub struct RuntimeConfig {
     pub kv_superpage_max_tokens: u32,
     /// Optional hybrid page transport cap forwarded by Milestone 3D CLI wiring.
     pub max_hybrid_page_bytes: Option<usize>,
+    /// Optional explicit chunk retrieval limit for ordered hybrid prefix packing
+    /// (`1..=protocol::MAX_QUERY_LIMIT`). When `None`, defaults to
+    /// `default_query_limit.max(DEFAULT_HYBRID_PREFIX_LIMIT).clamp(1, MAX_QUERY_LIMIT)`
+    /// so default behavior (`15`) is preserved while higher `default_query_limit` values
+    /// are honored cleanly without a hardcoded `limit: 15` cliff.
+    pub hybrid_prefix_limit: Option<usize>,
+    /// Optional explicit maximum token budget for ordered hybrid prefix packing (covering
+    /// system prompt, packed evidence XML, separator, and question). When `None`, a
+    /// conservative budget is derived from the effective `max_hybrid_page_bytes` ceiling
+    /// and target `HybridFamily` so large chunks never exceed `MAX_HYBRID_PAGE_BYTES`.
+    pub hybrid_prefix_max_tokens: Option<usize>,
+    /// Optional explicit maximum UTF-8 byte budget for `PackedHybridPrefix::raw_bytes`.
+    pub hybrid_prefix_max_bytes: Option<usize>,
     /// Disk-only quantization applied to fixed-size FP32 recurrent state matrices when publishing
     /// captured `MHSP`/`CHSP` pages (`Fp32` v1 default; `Int8Group32` or `Bf16` v2 restores to
     /// FP32 once on load so decode never executes low-bit recurrence).
@@ -3834,6 +3847,9 @@ impl Default for RuntimeConfig {
             kv_max_superpage_pages: 8,
             kv_superpage_max_tokens: 2048,
             max_hybrid_page_bytes: None,
+            hybrid_prefix_limit: None,
+            hybrid_prefix_max_tokens: None,
+            hybrid_prefix_max_bytes: None,
             hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
             hybrid_separator: None,
             page_hmac_key: None,
@@ -4679,7 +4695,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 retrieval_query,
                 &[],
             )?;
-            let desired_limit = self.config.default_query_limit.clamp(1, 15);
+            let desired_limit = self
+                .config
+                .default_query_limit
+                .clamp(1, crate::protocol::MAX_QUERY_LIMIT);
             let req = MindfallSearch {
                 tenant_id: self.config.tenant_id,
                 repo_id: repo_filter,
@@ -4699,7 +4718,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 rerank_weight: 1.0,
                 fusion_constant: 60,
                 limit: desired_limit,
-                candidate_k: self.config.candidate_k.max(32),
+                candidate_k: self.config.candidate_k.max(32).max(desired_limit),
             };
             let hits = self
                 .store
@@ -5350,7 +5369,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 let cancel_bg = Arc::clone(&prefetch_cancel);
                 let tenant_id = self.config.tenant_id;
                 let repo_id = self.config.default_repo_id;
-                let candidate_k = self.config.candidate_k.max(32);
+                let prefetch_limit = self
+                    .config
+                    .default_query_limit
+                    .max(DEFAULT_HYBRID_PREFIX_LIMIT)
+                    .clamp(1, crate::protocol::MAX_QUERY_LIMIT);
+                let candidate_k = self.config.candidate_k.max(32).max(prefetch_limit);
                 let use_bm25 = self.config.use_bm25;
                 let hybrid_search = self.config.hybrid_search;
                 let prompt_bg = prompt.to_string();
@@ -5397,7 +5421,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             rerank_metric: VectorMetric::Cosine,
                             rerank_weight: 1.0,
                             fusion_constant: 60,
-                            limit: 15,
+                            limit: prefetch_limit,
                             candidate_k,
                         };
                         let Ok(hits) = store_bg.search_weighted(&req, weights) else {
@@ -8944,10 +8968,79 @@ fn hybrid_xml_escape_attr(value: &str) -> String {
     out
 }
 
+/// Default chunk count limit for ordered hybrid prefix packing when neither
+/// `RuntimeConfig::hybrid_prefix_limit` nor a higher `RuntimeConfig::default_query_limit` is set.
+pub const DEFAULT_HYBRID_PREFIX_LIMIT: usize = 15;
+
+/// Minimum auto-derived token budget floor when `RuntimeConfig::hybrid_prefix_max_tokens` is
+/// unset so tiny synthetic test contracts (e.g. 4 KiB-8 MiB mock caps) remain packable until
+/// transport-level cap enforcement runs. Explicit `hybrid_prefix_max_tokens` has no floor.
+const AUTO_HYBRID_PREFIX_TOKEN_BUDGET_FLOOR: usize = 256;
+/// Conservative fixed expanded-FP32 state overhead reserved for Qwen4-35B-class hybrid pages (80 MiB).
+const QWEN4_DEFAULT_FIXED_EXPANDED_BYTES: usize = 80 * 1024 * 1024;
+/// Conservative per-token expanded-FP32 KV budget for Qwen4-class hybrid pages (64 KiB/tok).
+const QWEN4_DEFAULT_EXPANDED_BYTES_PER_TOKEN: usize = 64 * 1024;
+/// Conservative fixed expanded-FP32 state overhead reserved for Cascade Mamba-2 hybrid pages (32 MiB).
+const CASCADE_DEFAULT_FIXED_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+/// Conservative per-token expanded-FP32 KV budget for Cascade-class hybrid pages (128 KiB/tok).
+const CASCADE_DEFAULT_EXPANDED_BYTES_PER_TOKEN: usize = 128 * 1024;
+
+/// Resolve the effective chunk retrieval limit for ordered hybrid prefix packing.
+///
+/// Preserves the legacy default of `15` when `RuntimeConfig::default()` (`default_query_limit = 5`,
+/// `hybrid_prefix_limit = None`) is used, while honoring higher `default_query_limit` values and
+/// explicit `hybrid_prefix_limit` overrides up to `protocol::MAX_QUERY_LIMIT` (`50`).
+pub fn effective_hybrid_prefix_limit(config: &RuntimeConfig) -> usize {
+    config
+        .hybrid_prefix_limit
+        .unwrap_or_else(|| config.default_query_limit.max(DEFAULT_HYBRID_PREFIX_LIMIT))
+        .clamp(1, crate::protocol::MAX_QUERY_LIMIT)
+}
+
+/// Resolve the effective prompt token budget for ordered hybrid prefix packing against
+/// `MAX_HYBRID_PAGE_BYTES` (`256 MiB`) and the target `HybridFamily`.
+///
+/// Explicit `RuntimeConfig::hybrid_prefix_max_tokens` always takes precedence without flooring.
+/// Otherwise, derives a conservative token ceiling from the effective hybrid page byte cap and
+/// family-specific expanded-FP32 KV/recurrent geometry so large chunks never overflow 256 MiB.
+pub fn effective_hybrid_prefix_token_budget(
+    config: &RuntimeConfig,
+    family: Option<HybridFamily>,
+    contract_max_hybrid_page_bytes: Option<u64>,
+) -> usize {
+    if let Some(explicit_tokens) = config.hybrid_prefix_max_tokens {
+        return explicit_tokens;
+    }
+    let contract_cap = contract_max_hybrid_page_bytes
+        .filter(|&b| b > 0)
+        .map(|b| b.min(MAX_HYBRID_PAGE_BYTES as u64) as usize);
+    let eff_cap = match (config.max_hybrid_page_bytes, contract_cap) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => MAX_HYBRID_PAGE_BYTES,
+    }
+    .clamp(1, MAX_HYBRID_PAGE_BYTES);
+    let (fixed, per_tok) = match family {
+        Some(HybridFamily::Cascade) => (
+            (eff_cap / 8).min(CASCADE_DEFAULT_FIXED_EXPANDED_BYTES),
+            CASCADE_DEFAULT_EXPANDED_BYTES_PER_TOKEN,
+        ),
+        Some(HybridFamily::Qwen4) | None => (
+            (eff_cap.saturating_mul(5) / 16).min(QWEN4_DEFAULT_FIXED_EXPANDED_BYTES),
+            QWEN4_DEFAULT_EXPANDED_BYTES_PER_TOKEN,
+        ),
+    };
+    let usable = eff_cap.saturating_sub(fixed);
+    (usable / per_tok).max(AUTO_HYBRID_PREFIX_TOKEN_BUDGET_FLOOR)
+}
+
 /// Retrieve, authorize, and pack one ordered hybrid prefix.
 ///
 /// Retrieval order is preserved verbatim (never reordered by `memory_id`); hits outside the
-/// tenant or the authorized repos are dropped. Returns `Ok(None)` when no authorized hit remains.
+/// tenant or the authorized repos are dropped. Packs a contiguous top-ranked prefix that fits
+/// within the configured chunk limit, token budget, and optional byte budget. Returns `Ok(None)`
+/// when no authorized hit fits.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_ordered_hybrid_prefix(
     store: &MindfallStore,
@@ -8959,6 +9052,61 @@ pub fn pack_ordered_hybrid_prefix(
     snapshot: mongreldb_core::Snapshot,
     frozen_read_ts: i64,
 ) -> Result<Option<PackedHybridPrefix>> {
+    pack_ordered_hybrid_prefix_for_family(
+        store,
+        config,
+        embedder,
+        question,
+        system_prompt,
+        separator,
+        snapshot,
+        frozen_read_ts,
+        None,
+        None,
+    )
+}
+
+/// Retrieve, authorize, and pack one ordered hybrid prefix with explicit target `HybridFamily`
+/// and serving-contract `max_hybrid_page_bytes` awareness so capture and runtime selection use
+/// identical token/byte budget bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_ordered_hybrid_prefix_for_family(
+    store: &MindfallStore,
+    config: &RuntimeConfig,
+    embedder: Option<&Arc<dyn EmbeddingProvider>>,
+    question: &str,
+    system_prompt: Option<&str>,
+    separator: &str,
+    snapshot: mongreldb_core::Snapshot,
+    frozen_read_ts: i64,
+    family: Option<HybridFamily>,
+    contract_max_hybrid_page_bytes: Option<u64>,
+) -> Result<Option<PackedHybridPrefix>> {
+    if let Some(lim) = config.hybrid_prefix_limit {
+        if lim == 0 || lim > crate::protocol::MAX_QUERY_LIMIT {
+            return Err(MindfallError::Validation(format!(
+                "hybrid_prefix_limit {lim} out of range 1..={}",
+                crate::protocol::MAX_QUERY_LIMIT
+            )));
+        }
+    }
+    if config.hybrid_prefix_max_tokens == Some(0) {
+        return Err(MindfallError::Validation(
+            "hybrid_prefix_max_tokens must be > 0".into(),
+        ));
+    }
+    if config.hybrid_prefix_max_bytes == Some(0) {
+        return Err(MindfallError::Validation(
+            "hybrid_prefix_max_bytes must be > 0".into(),
+        ));
+    }
+    if let Some(cap) = config.max_hybrid_page_bytes {
+        if cap == 0 || cap > MAX_HYBRID_PAGE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "max_hybrid_page_bytes {cap} out of range 1..={MAX_HYBRID_PAGE_BYTES}"
+            )));
+        }
+    }
     if question.trim().is_empty() || config.tenant_id <= 0 || config.default_repo_id <= 0 {
         return Ok(None);
     }
@@ -8983,6 +9131,7 @@ pub fn pack_ordered_hybrid_prefix(
     let weights = config
         .hybrid_search
         .resolve_weights(config.use_bm25, retrieval_query, &[])?;
+    let hybrid_limit = effective_hybrid_prefix_limit(config);
     let req = MindfallSearch {
         tenant_id: config.tenant_id,
         repo_id: repo_filter,
@@ -8999,8 +9148,8 @@ pub fn pack_ordered_hybrid_prefix(
         rerank_metric: VectorMetric::Cosine,
         rerank_weight: 1.0,
         fusion_constant: 60,
-        limit: 15,
-        candidate_k: config.candidate_k.max(32),
+        limit: hybrid_limit,
+        candidate_k: config.candidate_k.max(32).max(hybrid_limit),
     };
     let hits = store.search_with_records_weighted_at(&req, weights, Some(snapshot))?;
     let mut seen: HashSet<i64> = HashSet::new();
@@ -9033,15 +9182,23 @@ pub fn pack_ordered_hybrid_prefix(
         return Ok(None);
     }
 
+    let max_tokens =
+        effective_hybrid_prefix_token_budget(config, family, contract_max_hybrid_page_bytes);
+    let max_bytes = config.hybrid_prefix_max_bytes;
+    let sys_prefix = system_prompt.unwrap_or("");
+    let footer = "</mem_result>";
+
+    // Greedily pack the longest contiguous top-ranked prefix that fits within both the
+    // token budget and optional raw byte budget, preserving strict retrieval order.
+    let mut acc_body = String::new();
     let mut packed = String::new();
-    packed.push_str(&format!(
-        "<mem_result op=\"query\" mode=\"hybrid_prefix\" count=\"{}\">\n",
-        authorized.len()
-    ));
     let mut ordered_revisions = Vec::with_capacity(authorized.len());
     for hit in &authorized {
-        packed.push_str(&format!(
-            "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" state=\"{}\" score=\"{:.4}\"]\n",
+        let mut block = String::new();
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            block,
+            "[mem:{} kind=\"{}\" symbol=\"{}\" repo=\"{}\" valid_from=\"{}\" state=\"{}\" score=\"{:.4}\"]",
             hit.id,
             hybrid_xml_escape_attr(&hit.kind),
             hybrid_xml_escape_attr(&hit.symbol),
@@ -9049,12 +9206,41 @@ pub fn pack_ordered_hybrid_prefix(
             hit.valid_from_ts,
             hybrid_xml_escape_attr(&hit.state),
             hit.score
-        ));
-        packed.push_str(&format!(
-            "{}\n",
+        );
+        let _ = writeln!(
+            block,
+            "{}",
             crate::protocol::sanitize_evidence_body(&hit.content)
-        ));
-        packed.push_str(&format!("[/mem:{}]\n", hit.id));
+        );
+        let _ = writeln!(block, "[/mem:{}]", hit.id);
+
+        let next_count = ordered_revisions.len() + 1;
+        let header =
+            format!("<mem_result op=\"query\" mode=\"hybrid_prefix\" count=\"{next_count}\">\n");
+        let cand_packed_len = header.len() + acc_body.len() + block.len() + footer.len();
+        let cand_user_len = cand_packed_len + separator.len() + question.len();
+        if let Some(byte_cap) = max_bytes {
+            if cand_user_len > byte_cap {
+                break;
+            }
+        }
+        let mut cand_packed = String::with_capacity(cand_packed_len);
+        cand_packed.push_str(&header);
+        cand_packed.push_str(&acc_body);
+        cand_packed.push_str(&block);
+        cand_packed.push_str(footer);
+
+        let mut token_probe = String::with_capacity(sys_prefix.len() + cand_user_len);
+        token_probe.push_str(sys_prefix);
+        token_probe.push_str(&cand_packed);
+        token_probe.push_str(separator);
+        token_probe.push_str(question);
+        if crate::protocol::estimate_model_tokens(&token_probe) > max_tokens {
+            break;
+        }
+
+        acc_body.push_str(&block);
+        packed = cand_packed;
         ordered_revisions.push(crate::memory_page::OrderedRevision {
             memory_id: hit.id,
             revision_id: hit.id,
@@ -9065,7 +9251,9 @@ pub fn pack_ordered_hybrid_prefix(
             repo_id: hit.repo_id,
         });
     }
-    packed.push_str("</mem_result>");
+    if ordered_revisions.is_empty() {
+        return Ok(None);
+    }
 
     validate_hybrid_separator(separator, &packed, question)?;
 
@@ -9567,7 +9755,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let system_prompt = contract.system_prompt.clone();
         let frozen_read_ts = self.next_op_ts();
         let snap = self.store.begin_turn_snapshot();
-        let Some(packed) = pack_ordered_hybrid_prefix(
+        let Some(packed) = pack_ordered_hybrid_prefix_for_family(
             &self.store,
             &self.config,
             self.embedder.as_ref(),
@@ -9576,6 +9764,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             &separator,
             snap.snapshot(),
             frozen_read_ts,
+            Some(family),
+            Some(contract.max_hybrid_page_bytes),
         )?
         else {
             return self.run_turn_with_kv_page_and_hints(question, None, None, None);
@@ -9803,7 +9993,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .unwrap_or_else(|| contract.separator.clone());
         let frozen_read_ts = self.next_op_ts();
         let snap = self.store.begin_turn_snapshot();
-        let Some(packed) = pack_ordered_hybrid_prefix(
+        let Some(packed) = pack_ordered_hybrid_prefix_for_family(
             &self.store,
             &self.config,
             self.embedder.as_ref(),
@@ -9812,6 +10002,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             &separator,
             snap.snapshot(),
             frozen_read_ts,
+            Some(family),
+            Some(contract.max_hybrid_page_bytes),
         )?
         else {
             return Ok(HybridCaptureOutcome::NoHits);

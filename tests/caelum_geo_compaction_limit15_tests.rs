@@ -1,0 +1,1356 @@
+//! Regression tests for Caelum Follow-Up #2:
+//! - Part 1: Geometric checkpoint compaction O(1) write amplification across scale & cold replay.
+//! - Part 2: Elimination of hardcoded `limit: 15` cutoffs across ranks 14, 15, 16, 17
+//!   (MKKV automatic resolution, Hybrid MHSP/CHSP prefix packing, and speculative prefetch)
+//!   plus token/byte-budget-aware hybrid packing staying strictly within `MAX_HYBRID_PAGE_BYTES`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use mindfall::cascade_state_page::{
+    CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage,
+    CHSP_FIXED_HEADER_BYTES,
+};
+use mindfall::hybrid_state_page::{
+    HybridEnvelope, HybridFamily, HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES,
+    HYBRID_FINGERPRINT_BYTES, MAX_HYBRID_PAGE_BYTES,
+};
+use mindfall::kv_economics::{BoltKvGeometry, MongrelKvScope};
+use mindfall::memory_page::{
+    compute_combined_checksum, encode_mongrel_kv_blob_v2, quantize_tensor_to_mongrel_kv,
+    sha256_bytes_hex, KvQuantKind, MemoryPageManifest, MemoryPageStore, MongrelKvChunkSpan,
+    MongrelKvLayerBlob, MongrelKvPageBlob, MongrelKvPageSession, MongrelKvPrefixKeyInput,
+    PagePayload, PrefixKvCacheIndex, PreparedKvPage, PREFIX_KV_INDEX_FILENAME,
+    PREFIX_KV_INDEX_WAL_FILENAME,
+};
+use mindfall::model_family::FamilyContract;
+use mindfall::protocol::{estimate_model_tokens, MAX_QUERY_LIMIT};
+use mindfall::qwen4_state_page::{
+    compute_mhsp_prefix_token_sha256, estimate_mhsp_page_sizes, Qwen4GdnState, Qwen4Header,
+    Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage,
+    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
+    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+};
+use mindfall::runtime::{
+    effective_hybrid_prefix_limit, effective_hybrid_prefix_token_budget,
+    pack_ordered_hybrid_prefix, pack_ordered_hybrid_prefix_for_family, CapturedHybridPage,
+    HybridCaptureOutcome, HybridCaptureRequest, HybridLoadOutcome, LlamaBackend, LlamaToken,
+    MindfallRuntime, RuntimeConfig, DEFAULT_HYBRID_PREFIX_LIMIT,
+};
+use mindfall::schema::VALID_OPEN_END;
+use mindfall::store::{MemoryInput, MemoryTrustRing, MindfallSearch, MindfallStore};
+use mindfall::tokenizer::encode_boosted_sparse_terms;
+use mindfall::working_set::WorkingSetBudget;
+use mongreldb_core::query::VectorMetric;
+use mongreldb_core::{
+    EmbeddingError, EmbeddingNormalization, EmbeddingProvider, EmbeddingRequest, EmbeddingResponse,
+};
+use sha2::{Digest as _, Sha256};
+
+const HYBRID_TOK_FP_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const HYBRID_MODEL_FP_HEX: &str =
+    "2222222222222222222222222222222222222222222222222222222222222222";
+const HYBRID_SEP: &str = "\n---MINDFALL_HYBRID_SEP---\n";
+const NEEDLE_CODE: &str = "NEEDLE_CODE_9472_OMEGA";
+const QUERY_TEXT: &str = "albatross calibration protocol verification";
+
+struct ConstantQueryEmbedder;
+
+impl EmbeddingProvider for ConstantQueryEmbedder {
+    fn provider_id(&self) -> &str {
+        "det-rank-embedder"
+    }
+    fn model_id(&self) -> &str {
+        "det-rank-16d"
+    }
+    fn model_version(&self) -> &str {
+        "1"
+    }
+    fn dimension(&self) -> u32 {
+        16
+    }
+    fn normalization(&self) -> EmbeddingNormalization {
+        EmbeddingNormalization::L2
+    }
+    fn preprocessing_version(&self) -> &str {
+        "v1"
+    }
+    fn embed(
+        &self,
+        request: EmbeddingRequest<'_>,
+    ) -> std::result::Result<EmbeddingResponse, EmbeddingError> {
+        let mut vectors = Vec::with_capacity(request.texts.len());
+        for _ in request.texts {
+            let mut v = vec![0.0f32; 16];
+            v[0] = 1.0;
+            vectors.push(v);
+        }
+        Ok(EmbeddingResponse { vectors })
+    }
+}
+
+fn unit_vec_for_cosine(cos_sim: f32) -> Vec<f32> {
+    let c = cos_sim.clamp(-1.0, 1.0);
+    let s = (1.0 - c * c).max(0.0).sqrt();
+    let mut v = vec![0.0f32; 16];
+    v[0] = c;
+    v[1] = s;
+    v
+}
+
+fn build_rank_controlled_store(
+    db_dir: &Path,
+    target_rank: usize,
+    padding_words: usize,
+) -> (Arc<MindfallStore>, i64, Vec<i64>) {
+    let store = Arc::new(MindfallStore::create(db_dir, 16).unwrap());
+    let embedder = ConstantQueryEmbedder;
+    let pad = if padding_words > 0 {
+        let mut s = String::with_capacity(padding_words * 16);
+        for w in 0..padding_words {
+            s.push_str(&format!(" payload_field_{w:04}"));
+        }
+        s
+    } else {
+        String::new()
+    };
+    let decoy_cos = |k: usize| -> f32 { 0.99 - 0.02 * ((k - 1) as f32) };
+    let base_sparse = encode_boosted_sparse_terms(QUERY_TEXT, 2.5);
+    let scaled_sparse = |scale: f32| -> Vec<(u32, f32)> {
+        base_sparse
+            .iter()
+            .map(|&(tid, w)| (tid, w * scale))
+            .collect()
+    };
+    for k in 1..=24usize {
+        let id = k as i64;
+        let c = decoy_cos(k);
+        store
+            .insert_memory(&MemoryInput {
+                id,
+                tenant_id: 1,
+                repo_id: 1,
+                state: "active".into(),
+                memory_kind: "doc".into(),
+                origin_lineage_id: id,
+                symbol_path: format!("svc/decoy_{k:02}"),
+                content: format!("{QUERY_TEXT} decoy_record_{k:02} status=nominal{pad}"),
+                dense_vec: Some(unit_vec_for_cosine(c)),
+                sparse_terms: scaled_sparse(c),
+                valid_from_ts: 1,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 1,
+                superseded_by: None,
+                trust_ring: MemoryTrustRing::UserAsserted,
+            })
+            .unwrap();
+    }
+    let needle_id = 100i64;
+    let needle_cos = if target_rank <= 1 {
+        0.998
+    } else {
+        0.5 * (decoy_cos(target_rank - 1) + decoy_cos(target_rank))
+    };
+    store
+        .insert_memory(&MemoryInput {
+            id: needle_id,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: needle_id,
+            symbol_path: "svc/needle_target".into(),
+            content: format!("{QUERY_TEXT} secret_key={NEEDLE_CODE} status=verified{pad}"),
+            dense_vec: Some(unit_vec_for_cosine(needle_cos)),
+            sparse_terms: scaled_sparse(needle_cos),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 1,
+            superseded_by: None,
+            trust_ring: MemoryTrustRing::UserAsserted,
+        })
+        .unwrap();
+
+    let snap = store.begin_turn_snapshot();
+    let qvec = embedder
+        .embed(EmbeddingRequest {
+            texts: &[QUERY_TEXT],
+            control: &mongreldb_core::ExecutionControl::new(None),
+            trace_id: "verify-rank",
+        })
+        .unwrap()
+        .vectors
+        .into_iter()
+        .next()
+        .unwrap();
+    let weights = mindfall::protocol::HybridSearchOptions::default()
+        .resolve_weights(false, QUERY_TEXT, &[])
+        .unwrap();
+    let hits = store
+        .search_with_records_weighted_at(
+            &MindfallSearch {
+                tenant_id: 1,
+                repo_id: Some(1),
+                as_of_ts: Some(1_000),
+                symbol_prefix: None,
+                use_fm_for_symbol_prefix: false,
+                content_contains: None,
+                dense_query: Some(qvec),
+                sparse_query: Some(mindfall::tokenizer::encode_query_sparse_terms(
+                    QUERY_TEXT, 2.5,
+                )),
+                bm25_query: None,
+                minhash_members: None,
+                rerank_exact_vector: true,
+                rerank_metric: VectorMetric::Cosine,
+                rerank_weight: 1.0,
+                fusion_constant: 60,
+                limit: 25,
+                candidate_k: 64,
+            },
+            weights,
+            Some(snap.snapshot()),
+        )
+        .unwrap();
+    let ranked_ids: Vec<i64> = hits.iter().map(|(r, _, _)| r.id).collect();
+    let actual_rank = ranked_ids
+        .iter()
+        .position(|&id| id == needle_id)
+        .map(|i| i + 1)
+        .unwrap();
+    assert_eq!(actual_rank, target_rank);
+    (store, needle_id, ranked_ids)
+}
+
+fn qwen4_35b_geometry(
+    kv_type: Qwen4KvType,
+    n_pos: u32,
+    idx_hd: u32,
+) -> (Qwen4Header, Vec<Qwen4LayerRow>) {
+    let idx_kpool = 4u32;
+    let h = Qwen4Header {
+        hidden: 2048,
+        n_layers: 40,
+        n_qsa: 10,
+        n_gdn: 30,
+        n_kv_heads: 2,
+        head_dim: 256,
+        idx_hd,
+        idx_kpool,
+        ple_index: 0,
+        hc: 1,
+        gdn_nk: 16,
+        gdn_nv: 32,
+        gdn_dk: 128,
+        gdn_dv: 128,
+        gdn_dconv: 4,
+        ple_conv_k: 1,
+        ple_ngram: 1,
+        vocab: 248_320,
+        kv_type,
+        has_mtp: 0,
+        enable_thinking: 0,
+        reserved: 0,
+    };
+    let mut rows = Vec::with_capacity(40);
+    let qsa_presence = MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER;
+    let n_pool = n_pos / idx_kpool;
+    for lid in 0..40u16 {
+        if lid % 4 == 3 {
+            rows.push(Qwen4LayerRow {
+                layer_id: lid,
+                layer_type: MHSP_LAYER_TYPE_QSA,
+                presence: qsa_presence,
+                pool_stride: idx_kpool,
+                n_pool,
+                reserved: 0,
+            });
+        } else {
+            rows.push(Qwen4LayerRow {
+                layer_id: lid,
+                layer_type: MHSP_LAYER_TYPE_GDN,
+                presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                pool_stride: 1,
+                n_pool: n_pos,
+                reserved: 0,
+            });
+        }
+    }
+    (h, rows)
+}
+
+fn cascade_large_geometry(kv_type: CascadeKvType) -> CascadeHeader {
+    let mut pattern = Vec::with_capacity(40);
+    for i in 0..40 {
+        if i % 5 == 0 || i % 5 == 3 {
+            pattern.push(b'A');
+        } else {
+            pattern.push(b'M');
+        }
+    }
+    CascadeHeader {
+        hidden: 2048,
+        n_mamba: 24,
+        n_attn: 16,
+        n_heads: 32,
+        n_kv_heads: 8,
+        head_dim: 128,
+        rope_dim: 128,
+        ssm_conv_kernel: 4,
+        ssm_inner_size: 2048,
+        ssm_n_groups: 8,
+        ssm_state_size: 64,
+        ssm_n_heads: 32,
+        ssm_head_dim: 64,
+        kv_type,
+        last_hidden_valid: 1,
+        position_contract: b"zero_based_v1".to_vec(),
+        layer_pattern: pattern,
+    }
+}
+
+fn estimate_chsp_expanded_bytes(
+    header: &CascadeHeader,
+    n_pos: u32,
+    quant: HybridRecurrentQuant,
+) -> (u64, u64) {
+    let header_bytes = (HYBRID_ENVELOPE_BYTES + CHSP_FIXED_HEADER_BYTES) as u64
+        + header.position_contract.len() as u64
+        + header.layer_pattern.len() as u64;
+    let conv_el = header.conv_elements().unwrap() as u64;
+    let ssm_el = header.ssm_elements().unwrap() as u64;
+    let ssm_wire = match quant {
+        HybridRecurrentQuant::Fp32 => ssm_el * 4,
+        HybridRecurrentQuant::Bf16 => ssm_el * 2,
+        HybridRecurrentQuant::Int8Group32 => ssm_el.div_ceil(32) * 2 + ssm_el,
+    };
+    let mamba_wire = (header.n_mamba as u64) * (conv_el * 4 + ssm_wire);
+    let mamba_exp = (header.n_mamba as u64) * (conv_el + ssm_el) * 4;
+    let kv_head_wire = header.kv_type.head_bytes(header.head_dim).unwrap() as u64;
+    let attn_wire =
+        (header.n_attn as u64) * 2 * (n_pos as u64) * (header.n_kv_heads as u64) * kv_head_wire;
+    let attn_exp = (header.n_attn as u64)
+        * 2
+        * (n_pos as u64)
+        * (header.n_kv_heads as u64)
+        * (header.head_dim as u64)
+        * 4;
+    let last_h = (header.hidden as u64) * 4;
+    (
+        header_bytes + mamba_wire + attn_wire + last_h,
+        header_bytes + mamba_exp + attn_exp + last_h,
+    )
+}
+
+fn make_compact_mhsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, String) {
+    let header = Qwen4Header {
+        hidden: 4,
+        n_layers: 2,
+        n_qsa: 1,
+        n_gdn: 1,
+        n_kv_heads: 2,
+        head_dim: 64,
+        idx_hd: 2,
+        idx_kpool: 2,
+        ple_index: 0,
+        hc: 2,
+        gdn_nk: 1,
+        gdn_nv: 1,
+        gdn_dk: 2,
+        gdn_dv: 2,
+        gdn_dconv: 3,
+        ple_conv_k: 2,
+        ple_ngram: 2,
+        vocab: 100,
+        kv_type: Qwen4KvType::F16,
+        has_mtp: 0,
+        enable_thinking: 0,
+        reserved: 0,
+    };
+    let pool_stride = header.idx_kpool;
+    let n_pool = n_pos / pool_stride;
+    let pooled_el = (n_pool as usize) * (header.idx_hd as usize);
+    let kv_len = header.kv_tensor_bytes(n_pos).unwrap();
+    let tok_hist: Vec<i32> = (0..n_pos as i32).map(|i| (i % 97) + 1).collect();
+    let prefix_sha = compute_mhsp_prefix_token_sha256(&tok_hist);
+    let env = HybridEnvelope::new_with_quant(
+        HybridFamily::Qwen4,
+        n_pos,
+        tmax,
+        [0x22u8; HYBRID_FINGERPRINT_BYTES],
+        [0x11u8; HYBRID_FINGERPRINT_BYTES],
+        [0u8; HYBRID_FINGERPRINT_BYTES],
+        prefix_sha,
+        HybridRecurrentQuant::Int8Group32,
+    );
+    let page = Qwen4StatePage {
+        envelope: env,
+        header: header.clone(),
+        layers: vec![
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 0,
+                    layer_type: MHSP_LAYER_TYPE_QSA,
+                    presence: MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                    pool_stride,
+                    n_pool,
+                    reserved: 0,
+                },
+                k_bytes: Some(vec![0u8; kv_len]),
+                v_bytes: Some(vec![0u8; kv_len]),
+                indexer: Some(Qwen4IndexerState {
+                    ring: vec![0.0; header.indexer_ring_elements().unwrap()],
+                    pooled_keys: vec![0.0; pooled_el],
+                }),
+                gdn: None,
+            },
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 1,
+                    layer_type: MHSP_LAYER_TYPE_GDN,
+                    presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    pool_stride: 1,
+                    n_pool: n_pos,
+                    reserved: 0,
+                },
+                k_bytes: None,
+                v_bytes: None,
+                indexer: None,
+                gdn: Some(Qwen4GdnState {
+                    conv_state: Some(vec![0.0; header.gdn_conv_elements().unwrap()]),
+                    state: Some(vec![0.1; header.gdn_state_elements().unwrap()]),
+                }),
+            },
+        ],
+        ple_conv: vec![0.0; header.ple_conv_elements().unwrap()],
+        tok_hist,
+        last_h_nextn: vec![0.0; header.nextn_elements().unwrap()],
+    };
+    let bytes = page
+        .encode_with_quant(HybridRecurrentQuant::Int8Group32)
+        .unwrap();
+    let psha_hex: String = prefix_sha.iter().map(|b| format!("{b:02x}")).collect();
+    (bytes, env, psha_hex)
+}
+
+fn make_compact_chsp_bytes(n_pos: u32, tmax: u32) -> (Vec<u8>, HybridEnvelope, String) {
+    let header = CascadeHeader {
+        hidden: 4,
+        n_mamba: 1,
+        n_attn: 1,
+        n_heads: 2,
+        n_kv_heads: 2,
+        head_dim: 32,
+        rope_dim: 32,
+        ssm_conv_kernel: 3,
+        ssm_inner_size: 4,
+        ssm_n_groups: 1,
+        ssm_state_size: 2,
+        ssm_n_heads: 1,
+        ssm_head_dim: 4,
+        kv_type: CascadeKvType::F16,
+        last_hidden_valid: 1,
+        position_contract: b"zero_based_v1".to_vec(),
+        layer_pattern: b"MA".to_vec(),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"chsp-test-");
+    hasher.update(n_pos.to_le_bytes());
+    let prefix_sha: [u8; 32] = hasher.finalize().into();
+    let env = HybridEnvelope::new_with_quant(
+        HybridFamily::Cascade,
+        n_pos,
+        tmax,
+        [0x22u8; HYBRID_FINGERPRINT_BYTES],
+        [0x11u8; HYBRID_FINGERPRINT_BYTES],
+        [0u8; HYBRID_FINGERPRINT_BYTES],
+        prefix_sha,
+        HybridRecurrentQuant::Int8Group32,
+    );
+    let attn_len = header.attn_tensor_bytes(n_pos).unwrap();
+    let page = CascadeStatePage {
+        envelope: env,
+        header: header.clone(),
+        mamba_layers: vec![CascadeMambaLayer {
+            conv_state: vec![0.0; header.conv_elements().unwrap()],
+            ssm_state: vec![0.1; header.ssm_elements().unwrap()],
+        }],
+        attn_layers: vec![CascadeAttnLayer {
+            k_bytes: vec![0u8; attn_len],
+            v_bytes: vec![0u8; attn_len],
+        }],
+        last_hidden: vec![0.0; header.hidden as usize],
+    };
+    let bytes = page
+        .encode_with_quant(HybridRecurrentQuant::Int8Group32)
+        .unwrap();
+    let psha_hex: String = prefix_sha.iter().map(|b| format!("{b:02x}")).collect();
+    (bytes, env, psha_hex)
+}
+
+fn make_contract(family: HybridFamily) -> FamilyContract {
+    let (fam, arch) = match family {
+        HybridFamily::Qwen4 => ("qwen4", "qwen4exp"),
+        HybridFamily::Cascade => ("cascade3", "cascade3"),
+    };
+    serde_json::from_value(serde_json::json!({
+        "family": fam,
+        "arch": arch,
+        "tripi_version": "0.1.0-test",
+        "gguf_sha256": HYBRID_MODEL_FP_HEX,
+        "tokenizer_sha256": HYBRID_TOK_FP_HEX,
+        "renderer": "test",
+        "use_jinja": false,
+        "enable_thinking": false,
+        "separator": HYBRID_SEP,
+        "model_fingerprint": HYBRID_MODEL_FP_HEX,
+        "tokenizer_fingerprint": HYBRID_TOK_FP_HEX,
+        "tripi_model_fp": HYBRID_MODEL_FP_HEX,
+        "max_hybrid_page_bytes": MAX_HYBRID_PAGE_BYTES as u64,
+        "renderer_digest": "rd",
+        "user_content_verbatim": true,
+        "add_special": false,
+        "add_generation_prompt": true,
+        "system_prompt": "Answer strictly from injected memory.",
+        "stop": ["</mem_query>"],
+        "assistant_prefix_utf8": "",
+        "assistant_prefix_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "continuation_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "prompt_matrix": [{"name": "user_thinking_off", "sha256": "aa", "utf8_path": "a"}]
+    }))
+    .unwrap()
+}
+
+struct DetBackend {
+    family: Option<HybridFamily>,
+    contract: Option<FamilyContract>,
+    enforce_256mib: bool,
+    page_raw: HashMap<String, String>,
+    restored_msgs: Vec<serde_json::Value>,
+    injected_kv: Option<String>,
+    hybrid_restored: bool,
+    out_toks: Vec<LlamaToken>,
+    cursor: usize,
+    kv_pos: usize,
+}
+
+impl DetBackend {
+    fn hybrid(family: HybridFamily, enforce_256mib: bool) -> Self {
+        Self {
+            family: Some(family),
+            contract: Some(make_contract(family)),
+            enforce_256mib,
+            page_raw: HashMap::new(),
+            restored_msgs: Vec::new(),
+            injected_kv: None,
+            hybrid_restored: false,
+            out_toks: Vec::new(),
+            cursor: 0,
+            kv_pos: 0,
+        }
+    }
+
+    fn mkkv(page_raw: HashMap<String, String>) -> Self {
+        Self {
+            family: None,
+            contract: None,
+            enforce_256mib: false,
+            page_raw,
+            restored_msgs: Vec::new(),
+            injected_kv: None,
+            hybrid_restored: false,
+            out_toks: Vec::new(),
+            cursor: 0,
+            kv_pos: 0,
+        }
+    }
+
+    fn set_answer_from(&mut self, text: &str) {
+        let ans = if text.contains(NEEDLE_CODE) {
+            format!("Verified: {NEEDLE_CODE}")
+        } else {
+            "MISSING_NEEDLE".into()
+        };
+        self.out_toks = ans.chars().map(|c| c as i32).collect();
+        self.cursor = 0;
+    }
+}
+
+impl LlamaBackend for DetBackend {
+    fn tokenize(&self, text: &str, _add_special: bool) -> mindfall::Result<Vec<LlamaToken>> {
+        Ok(text.chars().map(|c| c as i32).collect())
+    }
+    fn detokenize(&self, token: LlamaToken) -> mindfall::Result<String> {
+        Ok(char::from_u32(token as u32)
+            .map(|c| c.to_string())
+            .unwrap_or_default())
+    }
+    fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> mindfall::Result<()> {
+        self.kv_pos += tokens.len();
+        if self.out_toks.is_empty() {
+            let txt = self
+                .injected_kv
+                .as_deref()
+                .and_then(|r| self.page_raw.get(r))
+                .cloned()
+                .unwrap_or_default();
+            self.set_answer_from(&txt);
+        }
+        Ok(())
+    }
+    fn sample_next_token(&mut self) -> mindfall::Result<Option<LlamaToken>> {
+        if self.cursor >= self.out_toks.len() {
+            return Ok(None);
+        }
+        let t = self.out_toks[self.cursor];
+        self.cursor += 1;
+        self.kv_pos += 1;
+        Ok(Some(t))
+    }
+    fn kv_position(&self) -> usize {
+        self.kv_pos
+    }
+    fn reset_kv(&mut self) -> mindfall::Result<()> {
+        self.cursor = 0;
+        self.kv_pos = 0;
+        self.out_toks.clear();
+        self.injected_kv = None;
+        self.hybrid_restored = false;
+        self.restored_msgs.clear();
+        Ok(())
+    }
+    fn supports_mongrel_kv_v2(&self) -> bool {
+        self.family.is_none()
+    }
+    fn inject_mongrel_kv_page(&mut self, page: &PreparedKvPage) -> mindfall::Result<bool> {
+        self.injected_kv = Some(page.page_ref.clone());
+        let txt = self
+            .page_raw
+            .get(&page.page_ref)
+            .cloned()
+            .unwrap_or_default();
+        self.set_answer_from(&txt);
+        Ok(true)
+    }
+    fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+        Some(self.injected_kv.is_some())
+    }
+    fn clear_pending_mongrel_kv_state(&mut self) {
+        self.injected_kv = None;
+    }
+    fn supports_cascade_hybrid_state(&self) -> bool {
+        self.family == Some(HybridFamily::Cascade)
+    }
+    fn supports_qwen4_hybrid_state(&self) -> bool {
+        self.family == Some(HybridFamily::Qwen4)
+    }
+    fn supports_hybrid_state(&self) -> bool {
+        self.family.is_some()
+    }
+    fn hybrid_state_family(&self) -> Option<HybridFamily> {
+        self.family
+    }
+    fn hybrid_serving_contract(&self) -> Option<&FamilyContract> {
+        self.contract.as_ref()
+    }
+    fn capture_hybrid_state(
+        &mut self,
+        request: &HybridCaptureRequest<'_>,
+        max_page_bytes: usize,
+    ) -> mindfall::Result<CapturedHybridPage> {
+        let full = format!(
+            "{}{}{}{}",
+            request.system_prompt.unwrap_or(""),
+            request.packed_evidence,
+            request.separator,
+            request.question
+        );
+        let n_pos = estimate_model_tokens(&full).clamp(4, u32::MAX as usize) as u32;
+        if self.enforce_256mib {
+            let cap = max_page_bytes.min(MAX_HYBRID_PAGE_BYTES) as u64;
+            match request.family {
+                HybridFamily::Qwen4 => {
+                    let (h, rows) = qwen4_35b_geometry(Qwen4KvType::Q8_0, n_pos, 128);
+                    let est = estimate_mhsp_page_sizes(
+                        &h,
+                        &rows,
+                        n_pos,
+                        HybridRecurrentQuant::Int8Group32,
+                    )?;
+                    if est.expanded_total_bytes > cap || est.wire_total_bytes > cap {
+                        return Err(mindfall::MindfallError::Validation(format!(
+                            "MHSP expanded FP32 {} > {cap}",
+                            est.expanded_total_bytes
+                        )));
+                    }
+                }
+                HybridFamily::Cascade => {
+                    let h = cascade_large_geometry(CascadeKvType::Q8_0);
+                    let (w, e) =
+                        estimate_chsp_expanded_bytes(&h, n_pos, HybridRecurrentQuant::Int8Group32);
+                    if e > cap || w > cap {
+                        return Err(mindfall::MindfallError::Validation(format!(
+                            "CHSP expanded FP32 {e} > {cap}"
+                        )));
+                    }
+                }
+            }
+        }
+        let (bytes, envelope, psha) = match request.family {
+            HybridFamily::Qwen4 => make_compact_mhsp_bytes(n_pos.min(256), request.tmax),
+            HybridFamily::Cascade => make_compact_chsp_bytes(n_pos.min(256), request.tmax),
+        };
+        Ok(CapturedHybridPage {
+            family: request.family,
+            model: "det".into(),
+            sha256: sha256_bytes_hex(&bytes),
+            n_pos: envelope.n_pos,
+            prefix_token_sha256: psha,
+            envelope,
+            bytes,
+        })
+    }
+    fn load_hybrid_state(
+        &mut self,
+        _family: HybridFamily,
+        page_bytes: &[u8],
+        _tenant_id: &str,
+        _model: Option<&str>,
+    ) -> mindfall::Result<HybridLoadOutcome> {
+        let env = HybridEnvelope::decode(page_bytes)?;
+        Ok(HybridLoadOutcome::Stored { n_pos: env.n_pos })
+    }
+    fn stage_hybrid_restore(
+        &mut self,
+        _tenant_id: &str,
+        messages: Vec<serde_json::Value>,
+    ) -> mindfall::Result<()> {
+        self.restored_msgs = messages;
+        self.hybrid_restored = true;
+        Ok(())
+    }
+    fn begin_hybrid_generation(&mut self) -> mindfall::Result<()> {
+        let joined: String = self
+            .restored_msgs
+            .iter()
+            .filter_map(|m| m.get("content").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.set_answer_from(&joined);
+        Ok(())
+    }
+    fn confirmed_hybrid_state_restore(&self) -> Option<bool> {
+        Some(self.hybrid_restored)
+    }
+    fn clear_hybrid_state(&mut self) {
+        self.hybrid_restored = false;
+        self.restored_msgs.clear();
+    }
+}
+
+fn make_mkkv_blob(n_tokens: u32) -> Vec<u8> {
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let mut layers = Vec::new();
+    for &lid in scope.layer_ids() {
+        let n_el = (n_tokens as usize) * geom.global_nkv * geom.global_head_dim;
+        let k_vals = vec![0.125f32; n_el];
+        let v_vals = vec![0.0625f32; n_el];
+        let (k_data, k_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&k_vals, KvQuantKind::Int8Group32).unwrap();
+        let (v_data, v_scales_f16) =
+            quantize_tensor_to_mongrel_kv(&v_vals, KvQuantKind::Int8Group32).unwrap();
+        layers.push(MongrelKvLayerBlob {
+            layer_id: lid,
+            head_dim: geom.global_head_dim as u16,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+        scope,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: geom.global_nkv as u16,
+        is_mixed_v2: true,
+        layers,
+    })
+    .unwrap()
+}
+
+fn publish_mkkv(page_store: &MemoryPageStore, page_ref: &str, ids: &[i64], raw: &str, blob: &[u8]) {
+    let scope = MongrelKvScope::Fa5To23GlobalOnly;
+    let geom = BoltKvGeometry::nemotron_bolt_e4b();
+    let raw_bytes = raw.as_bytes().to_vec();
+    let spans: Vec<MongrelKvChunkSpan> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, cid)| MongrelKvChunkSpan {
+            id: cid.to_string(),
+            start: i as u32,
+            end: (i + 1) as u32,
+        })
+        .collect();
+    let manifest = MemoryPageManifest {
+        memory_id: ids[0],
+        revision_id: 1,
+        parent_id: None,
+        lineage_id: ids[0],
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 1,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: sha256_bytes_hex(&raw_bytes),
+        source_byte_ranges: vec![(0, raw_bytes.len())],
+        tokenizer_fingerprint: "tok_t".into(),
+        token_ids: vec![1; ids.len().max(2)],
+        byte_token_map: Vec::new(),
+        embedder_fingerprint: "det-rank-16d".into(),
+        representation_kind: "mongrel_kv".into(),
+        model_fingerprint: "mod_t".into(),
+        adapter_fingerprint: None,
+        layer_set: scope.layer_ids().to_vec(),
+        shape: vec![4, ids.len().max(2), geom.global_nkv],
+        dtype: "mixed_v2".into(),
+        quantization: "mixed_v2".into(),
+        position_contract: "abs_rope_sw512".into(),
+        payload_reference: page_ref.into(),
+        checksum: compute_combined_checksum(&raw_bytes, Some(blob)),
+        chunk_spans: spans,
+        rank0_chunk_id: Some(ids[0].to_string()),
+        constituent_memory_ids: ids.to_vec(),
+        ..Default::default()
+    };
+    page_store
+        .stage_and_publish(
+            &manifest,
+            &PagePayload {
+                raw_bytes,
+                latent_blob: Some(blob.to_vec()),
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn geometric_compaction_o1_wa_and_streaming_cold_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+    let mut idx = PrefixKvCacheIndex::new();
+    let mut total_written = 0u64;
+    let mut compactions = 0usize;
+    let mut prev_wal = 0u64;
+
+    for n in 1..=3_000usize {
+        let inp = MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(1, 1, "a".into()), (1_000 + n as i64, 1, format!("c_{n}"))],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "mod".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Int4Group32,
+            position_contract: "zero_based_v1".into(),
+            format_version: Some(mindfall::memory_page::MONGREL_KV_VERSION_V2),
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+        idx.insert(&inp, format!("p_{n:05}"), 4096, 64, None)
+            .unwrap();
+        let snap = idx.snapshot_for_persist();
+        let (_p, nb) = PrefixKvCacheIndex::save_snapshot_to_store(&snap, &store).unwrap();
+        total_written += nb as u64;
+        let wal_len = fs::metadata(store.root().join(PREFIX_KV_INDEX_WAL_FILENAME))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if prev_wal > 0 && wal_len == 0 {
+            compactions += 1;
+        }
+        prev_wal = wal_len;
+    }
+
+    let ckpt_len = fs::metadata(store.root().join(PREFIX_KV_INDEX_FILENAME))
+        .unwrap()
+        .len();
+    let disk_total = ckpt_len + prev_wal;
+    let wa = total_written as f64 / disk_total as f64;
+    assert!(compactions >= 3, "expected geometric compactions across 3K");
+    assert!(wa < 6.0, "expected O(1) WA (<6x), got {wa:.2}x");
+
+    let cold_store = MemoryPageStore::open(store.root()).unwrap();
+    let loaded = PrefixKvCacheIndex::load_from_store(&cold_store).unwrap();
+    assert_eq!(loaded.len(), 3_000);
+}
+
+#[test]
+fn limit15_boundary_ranks_14_15_16_17_mhsp_chsp_and_mkkv() {
+    let dir = tempfile::tempdir().unwrap();
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(ConstantQueryEmbedder);
+    let blob20 = make_mkkv_blob(20);
+    let blob15 = make_mkkv_blob(15);
+    let blob2 = make_mkkv_blob(2);
+
+    for rank in [14usize, 15, 16, 17] {
+        let (store, needle_id, ranked_ids) =
+            build_rank_controlled_store(&dir.path().join(format!("db_r{rank}")), rank, 0);
+
+        // 1. Hybrid MHSP (Qwen4) and CHSP (Cascade) paths with default_query_limit = 20.
+        for family in [HybridFamily::Qwen4, HybridFamily::Cascade] {
+            let ps = Arc::new(
+                MemoryPageStore::open(dir.path().join(format!("hyb_{}_r{rank}", family.as_str())))
+                    .unwrap(),
+            );
+            let cfg = RuntimeConfig {
+                tenant_id: 1,
+                default_repo_id: 1,
+                now_ns: 1_000,
+                default_query_limit: 20,
+                candidate_k: 64,
+                hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+                hybrid_separator: Some(HYBRID_SEP.into()),
+                ..Default::default()
+            };
+            let mut rt = MindfallRuntime::new(
+                Arc::clone(&store),
+                DetBackend::hybrid(family, false),
+                Some(Arc::clone(&embedder)),
+                cfg,
+            )
+            .with_kv_page_store(Some(Arc::clone(&ps)));
+
+            let cap = rt
+                .capture_hybrid_state_for_question(
+                    QUERY_TEXT,
+                    Some("Answer strictly from injected memory."),
+                    Some(HYBRID_SEP),
+                    8192,
+                    None,
+                    None,
+                    Some("det"),
+                    &ps,
+                    None,
+                )
+                .unwrap();
+            match cap {
+                HybridCaptureOutcome::Published {
+                    ordered_revisions, ..
+                } => assert_eq!(ordered_revisions, 20),
+                other => panic!(
+                    "expected Published for {} rank {rank}, got {other:?}",
+                    family.as_str()
+                ),
+            }
+            let turn = rt.run_turn_with_hybrid_state(QUERY_TEXT).unwrap();
+            assert!(turn.injected_page_ref.is_some());
+            assert_eq!(turn.selected_evidence_ids.len(), 20);
+            assert!(
+                turn.selected_evidence_ids.contains(&needle_id),
+                "{} rank {rank} must retain needle_id",
+                family.as_str()
+            );
+            assert!(
+                turn.final_answer.contains(NEEDLE_CODE),
+                "{} rank {rank} must answer with needle code",
+                family.as_str()
+            );
+        }
+
+        // 2. MKKV automatic resolution (both dual top-15 vs top-20 AND needle-only page).
+        let top15: Vec<i64> = ranked_ids.iter().take(15).copied().collect();
+        let top20: Vec<i64> = ranked_ids.iter().take(20).copied().collect();
+        let mk_raw = |ids: &[i64]| -> String {
+            ids.iter()
+                .map(|&id| {
+                    let rec = store.get_memory(id).unwrap().unwrap();
+                    format!("[mem:{id}] {} [/mem:{id}]", rec.content)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let raw15 = mk_raw(&top15);
+        let raw20 = mk_raw(&top20);
+        let raw_needle = mk_raw(&[needle_id]);
+
+        let ps_dual =
+            Arc::new(MemoryPageStore::open(dir.path().join(format!("mkkv_dual_r{rank}"))).unwrap());
+        publish_mkkv(&ps_dual, "page_top15", &top15, &raw15, &blob15);
+        publish_mkkv(&ps_dual, "page_top20", &top20, &raw20, &blob20);
+        let mut raw_map = HashMap::new();
+        raw_map.insert("page_top15".into(), raw15);
+        raw_map.insert("page_top20".into(), raw20);
+        let sess = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 128 * 1024 * 1024,
+                max_entries: 32,
+            },
+            4096,
+            1_000_000.0,
+        )));
+        let cfg = RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 1_000,
+            default_query_limit: 20,
+            candidate_k: 10, // intentionally < 20 to verify candidate_k floors at desired_limit!
+            ..Default::default()
+        };
+        let mut rt = MindfallRuntime::new(
+            Arc::clone(&store),
+            DetBackend::mkkv(raw_map),
+            Some(Arc::clone(&embedder)),
+            cfg.clone(),
+        )
+        .with_kv_page_session(Some(sess))
+        .with_kv_page_store(Some(ps_dual));
+        let turn = rt.run_turn(QUERY_TEXT).unwrap();
+        assert_eq!(turn.desired_evidence_ids.len(), 20);
+        assert!(turn.desired_evidence_ids.contains(&needle_id));
+        assert_eq!(turn.injected_page_ref.as_deref(), Some("page_top20"));
+        assert!(turn.selected_evidence_ids.contains(&needle_id));
+        assert!(turn.final_answer.contains(NEEDLE_CODE));
+
+        let ps_one =
+            Arc::new(MemoryPageStore::open(dir.path().join(format!("mkkv_one_r{rank}"))).unwrap());
+        publish_mkkv(&ps_one, "page_needle", &[needle_id], &raw_needle, &blob2);
+        let mut raw_one = HashMap::new();
+        raw_one.insert("page_needle".into(), raw_needle);
+        let sess_one = Arc::new(std::sync::Mutex::new(MongrelKvPageSession::new(
+            WorkingSetBudget {
+                max_bytes: 128 * 1024 * 1024,
+                max_entries: 32,
+            },
+            4096,
+            1_000_000.0,
+        )));
+        let mut rt_one = MindfallRuntime::new(
+            Arc::clone(&store),
+            DetBackend::mkkv(raw_one),
+            Some(Arc::clone(&embedder)),
+            cfg,
+        )
+        .with_kv_page_session(Some(sess_one))
+        .with_kv_page_store(Some(ps_one));
+        let turn_one = rt_one.run_turn(QUERY_TEXT).unwrap();
+        assert_eq!(turn_one.injected_page_ref.as_deref(), Some("page_needle"));
+        assert!(turn_one.final_answer.contains(NEEDLE_CODE));
+    }
+}
+
+#[test]
+fn hybrid_prefix_defaults_preserved_and_validation_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _nid, ranked_ids) = build_rank_controlled_store(&dir.path().join("db"), 14, 0);
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(ConstantQueryEmbedder);
+    let snap = store.begin_turn_snapshot();
+
+    // 1. Default config preserves 15-chunk hybrid prefix default.
+    let def_cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 1_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_hybrid_prefix_limit(&def_cfg),
+        DEFAULT_HYBRID_PREFIX_LIMIT
+    );
+    let packed_def = pack_ordered_hybrid_prefix(
+        &store,
+        &def_cfg,
+        Some(&embedder),
+        QUERY_TEXT,
+        None,
+        HYBRID_SEP,
+        snap.snapshot(),
+        1_000,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(packed_def.ordered_revisions.len(), 15);
+
+    // 2. Explicit lower & higher hybrid_prefix_limit overrides work and respect exact rank order.
+    for lim in [8usize, 22usize] {
+        let cfg = RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 1_000,
+            hybrid_prefix_limit: Some(lim),
+            candidate_k: 8, // intentionally smaller than lim to ensure candidate_k never clips lim
+            ..Default::default()
+        };
+        let packed = pack_ordered_hybrid_prefix(
+            &store,
+            &cfg,
+            Some(&embedder),
+            QUERY_TEXT,
+            None,
+            HYBRID_SEP,
+            snap.snapshot(),
+            1_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(packed.ordered_revisions.len(), lim);
+        let got_ids: Vec<i64> = packed
+            .ordered_revisions
+            .iter()
+            .map(|r| r.memory_id)
+            .collect();
+        assert_eq!(got_ids, ranked_ids[..lim]);
+    }
+
+    // 3. Invalid zero / out-of-range limits and budgets fail closed.
+    let bad_configs = [
+        RuntimeConfig {
+            hybrid_prefix_limit: Some(0),
+            ..def_cfg.clone()
+        },
+        RuntimeConfig {
+            hybrid_prefix_limit: Some(MAX_QUERY_LIMIT + 1),
+            ..def_cfg.clone()
+        },
+        RuntimeConfig {
+            hybrid_prefix_max_tokens: Some(0),
+            ..def_cfg.clone()
+        },
+        RuntimeConfig {
+            hybrid_prefix_max_bytes: Some(0),
+            ..def_cfg.clone()
+        },
+        RuntimeConfig {
+            max_hybrid_page_bytes: Some(0),
+            ..def_cfg.clone()
+        },
+        RuntimeConfig {
+            max_hybrid_page_bytes: Some(MAX_HYBRID_PAGE_BYTES + 1),
+            ..def_cfg.clone()
+        },
+    ];
+    for cfg in bad_configs {
+        assert!(
+            pack_ordered_hybrid_prefix(
+                &store,
+                &cfg,
+                Some(&embedder),
+                QUERY_TEXT,
+                None,
+                HYBRID_SEP,
+                snap.snapshot(),
+                1_000,
+            )
+            .is_err(),
+            "invalid config must fail closed: {cfg:?}"
+        );
+    }
+
+    // 4. Explicit tight byte & token budgets cap strictly and return Ok(None) if chunk #1 exceeds cap.
+    let tight_tok_cfg = RuntimeConfig {
+        hybrid_prefix_max_tokens: Some(250),
+        ..def_cfg.clone()
+    };
+    let packed_tok = pack_ordered_hybrid_prefix(
+        &store,
+        &tight_tok_cfg,
+        Some(&embedder),
+        QUERY_TEXT,
+        Some("sys"),
+        HYBRID_SEP,
+        snap.snapshot(),
+        1_000,
+    )
+    .unwrap()
+    .unwrap();
+    let full_probe = format!("sys{}{HYBRID_SEP}{QUERY_TEXT}", packed_tok.packed_evidence);
+    assert!(estimate_model_tokens(&full_probe) <= 250);
+    assert!(packed_tok.ordered_revisions.len() < 15);
+
+    let impossible_tok_cfg = RuntimeConfig {
+        hybrid_prefix_max_tokens: Some(5),
+        ..def_cfg.clone()
+    };
+    assert!(pack_ordered_hybrid_prefix(
+        &store,
+        &impossible_tok_cfg,
+        Some(&embedder),
+        QUERY_TEXT,
+        None,
+        HYBRID_SEP,
+        snap.snapshot(),
+        1_000,
+    )
+    .unwrap()
+    .is_none());
+
+    let tight_byte_cfg = RuntimeConfig {
+        hybrid_prefix_max_bytes: Some(900),
+        ..def_cfg.clone()
+    };
+    let packed_bytes = pack_ordered_hybrid_prefix(
+        &store,
+        &tight_byte_cfg,
+        Some(&embedder),
+        QUERY_TEXT,
+        None,
+        HYBRID_SEP,
+        snap.snapshot(),
+        1_000,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(packed_bytes.raw_bytes.len() <= 900);
+    assert!(!packed_bytes.ordered_revisions.is_empty());
+}
+
+#[test]
+fn large_chunk_256mib_budget_packing_succeeds_for_mhsp_and_chsp_with_auth_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let embedder: Arc<dyn EmbeddingProvider> = Arc::new(ConstantQueryEmbedder);
+    let (store, needle_id, ranked_ids) =
+        build_rank_controlled_store(&dir.path().join("db_large"), 1, 65);
+
+    // Inject an unauthorized foreign-tenant memory with even higher score (cosine 1.0)
+    // and verify authorization still excludes it BEFORE budget packing!
+    store
+        .insert_memory(&MemoryInput {
+            id: 999,
+            tenant_id: 2,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 999,
+            symbol_path: "svc/foreign".into(),
+            content: format!("{QUERY_TEXT} FOREIGN_SECRET_DO_NOT_LEAK"),
+            dense_vec: Some(unit_vec_for_cosine(1.0)),
+            sparse_terms: encode_boosted_sparse_terms(QUERY_TEXT, 5.0),
+            valid_from_ts: 1,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: 1,
+            superseded_by: None,
+            trust_ring: MemoryTrustRing::UserAsserted,
+        })
+        .unwrap();
+
+    for family in [HybridFamily::Qwen4, HybridFamily::Cascade] {
+        let ps = Arc::new(
+            MemoryPageStore::open(dir.path().join(format!("pages_{}", family.as_str()))).unwrap(),
+        );
+        let cfg = RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 1_000,
+            default_query_limit: 20,
+            candidate_k: 64,
+            max_hybrid_page_bytes: Some(MAX_HYBRID_PAGE_BYTES),
+            hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+            hybrid_separator: Some(HYBRID_SEP.into()),
+            ..Default::default()
+        };
+        let snap = store.begin_turn_snapshot();
+        let packed = pack_ordered_hybrid_prefix_for_family(
+            &store,
+            &cfg,
+            Some(&embedder),
+            QUERY_TEXT,
+            Some("Answer strictly from injected memory."),
+            HYBRID_SEP,
+            snap.snapshot(),
+            1_000,
+            Some(family),
+            Some(MAX_HYBRID_PAGE_BYTES as u64),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(!packed
+            .packed_evidence
+            .contains("FOREIGN_SECRET_DO_NOT_LEAK"));
+        let kept_ids: Vec<i64> = packed
+            .ordered_revisions
+            .iter()
+            .map(|r| r.memory_id)
+            .collect();
+        assert_eq!(kept_ids[0], needle_id);
+        assert_eq!(kept_ids, ranked_ids[..kept_ids.len()]);
+        assert!(
+            kept_ids.len() < 15,
+            "large chunks must be budget-capped below 15"
+        );
+
+        let budget = effective_hybrid_prefix_token_budget(
+            &cfg,
+            Some(family),
+            Some(MAX_HYBRID_PAGE_BYTES as u64),
+        );
+        let full_prompt = format!(
+            "Answer strictly from injected memory.{}{HYBRID_SEP}{QUERY_TEXT}",
+            packed.packed_evidence
+        );
+        let n_pos = estimate_model_tokens(&full_prompt) as u32;
+        assert!(n_pos as usize <= budget);
+
+        let mut rt = MindfallRuntime::new(
+            Arc::clone(&store),
+            DetBackend::hybrid(family, true),
+            Some(Arc::clone(&embedder)),
+            cfg,
+        )
+        .with_kv_page_store(Some(Arc::clone(&ps)));
+        let cap = rt
+            .capture_hybrid_state_for_question(
+                QUERY_TEXT,
+                Some("Answer strictly from injected memory."),
+                Some(HYBRID_SEP),
+                8192,
+                None,
+                None,
+                Some("det"),
+                &ps,
+                None,
+            )
+            .unwrap();
+        match cap {
+            HybridCaptureOutcome::Published {
+                ordered_revisions, ..
+            } => assert_eq!(ordered_revisions, kept_ids.len()),
+            other => panic!(
+                "expected Published for large-chunk {}, got {other:?}",
+                family.as_str()
+            ),
+        }
+        let turn = rt.run_turn_with_hybrid_state(QUERY_TEXT).unwrap();
+        assert!(turn.injected_page_ref.is_some());
+        assert_eq!(turn.selected_evidence_ids, kept_ids);
+        assert!(turn.final_answer.contains(NEEDLE_CODE));
+    }
+}
+
+#[test]
+fn cli_rejects_invalid_query_and_hybrid_prefix_limits() {
+    let bin = env!("CARGO_BIN_EXE_mindfall_runtime");
+    for bad_args in [
+        vec!["--query-limit", "0"],
+        vec!["--query-limit", "51"],
+        vec!["--hybrid-prefix-limit", "0"],
+        vec!["--hybrid-prefix-limit", "51"],
+        vec!["--hybrid-prefix-max-tokens", "0"],
+        vec!["--hybrid-prefix-max-bytes", "0"],
+    ] {
+        let out = Command::new(bin).args(&bad_args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI must reject invalid args {bad_args:?}"
+        );
+    }
+}

@@ -4851,6 +4851,7 @@ struct PrefixIndexDiskCache {
     wal_len: u64,
     wal_records: usize,
     tombstone_count: usize,
+    tombstones_json_bytes: u64,
     disk_revision: u64,
     last_writer_id: u64,
     last_writer_generation: u64,
@@ -8248,8 +8249,131 @@ const MAX_RECENT_PREFIX_TOUCHED_KEYS: usize = 1_024;
 /// Maximum permitted serialized size of `_mindfall_prefix_kv_index.json` (64 MiB),
 /// enforced on BOTH write and load so a live index can never persist an unloadable file.
 pub const MAX_PREFIX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// Sound upper bound on the serialized fixed header bytes of `PrefixKvCacheIndexState`
+/// (all fixed keys, braces, empty map wrappers, and 11 max-width 20-digit `u64`/`u32` fields = 493 B).
+const PREFIX_STATE_HEADER_UPPER_BYTES: u64 = 512;
 const MAX_PREFIX_INDEX_TOMBSTONES: usize = 16_384;
 static NEXT_PREFIX_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ByteCountWriter(usize);
+
+impl std::io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_len<T: Serialize>(value: &T) -> usize {
+    let mut counter = ByteCountWriter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        MAX_PREFIX_INDEX_BYTES.saturating_add(1)
+    }
+}
+
+#[inline]
+fn u64_dec_len(mut v: u64) -> usize {
+    let mut n = 1usize;
+    while v >= 10 {
+        v /= 10;
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+fn i64_dec_len(v: i64) -> usize {
+    if v < 0 {
+        1 + u64_dec_len(v.unsigned_abs())
+    } else {
+        u64_dec_len(v as u64)
+    }
+}
+
+#[inline]
+fn is_plain_json_ascii(s: &str) -> bool {
+    s.bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+}
+
+/// Exact serialized byte contribution of one `(key, entry)` pair inside `"entries":{...}`
+/// including 1 byte for the JSON comma separator (making the sum over all entries a sound
+/// upper bound equal to or 1 byte above the exact `"entries":{...}` body length).
+fn prefix_map_entry_json_bytes(key: &str, entry: &PrefixKvCacheEntry) -> usize {
+    if is_plain_json_ascii(key)
+        && is_plain_json_ascii(&entry.prefix_key)
+        && is_plain_json_ascii(&entry.page_ref)
+    {
+        let obs_len = match entry.observation_class {
+            PrefixObservationClass::PersistentWorkspace => "persistent_workspace".len(),
+            PrefixObservationClass::EphemeralObservation => "ephemeral_observation".len(),
+        };
+        let mut rev_len = entry.revisions.len().saturating_sub(1);
+        for &(m, r) in &entry.revisions {
+            rev_len = rev_len
+                .saturating_add(3)
+                .saturating_add(i64_dec_len(m))
+                .saturating_add(i64_dec_len(r));
+        }
+        // `,"<key>":` = 4 + key.len(); fixed entry JSON template = 185 bytes.
+        4usize
+            .saturating_add(key.len())
+            .saturating_add(185)
+            .saturating_add(entry.prefix_key.len())
+            .saturating_add(entry.page_ref.len())
+            .saturating_add(i64_dec_len(entry.tenant_id))
+            .saturating_add(i64_dec_len(entry.repo_id))
+            .saturating_add(u64_dec_len(entry.policy_generation))
+            .saturating_add(rev_len)
+            .saturating_add(u64_dec_len(entry.blob_bytes as u64))
+            .saturating_add(u64_dec_len(entry.n_tokens as u64))
+            .saturating_add(u64_dec_len(entry.inserted_seq))
+            .saturating_add(u64_dec_len(entry.last_hit_seq))
+            .saturating_add(u64_dec_len(entry.hit_count))
+            .saturating_add(obs_len)
+    } else {
+        // Exact fallback for any string requiring JSON escaping.
+        json_serialized_len(&key)
+            .saturating_add(1)
+            .saturating_add(json_serialized_len(entry))
+            .saturating_add(1)
+    }
+}
+
+fn tombstones_map_json_bytes(
+    revoked_prefix_keys: &BTreeMap<String, PrefixTombstone>,
+    revoked_memories: &BTreeMap<String, PrefixTombstone>,
+) -> u64 {
+    let pk_bytes = if revoked_prefix_keys.is_empty() {
+        0
+    } else {
+        json_serialized_len(revoked_prefix_keys)
+    };
+    let mem_bytes = if revoked_memories.is_empty() {
+        0
+    } else {
+        json_serialized_len(revoked_memories)
+    };
+    (pk_bytes as u64).saturating_add(mem_bytes as u64)
+}
+
+fn tombstones_delta_upper_bytes(delta: &[(String, PrefixTombstone)]) -> u64 {
+    let mut sum = 0u64;
+    for (k, tomb) in delta {
+        let entry_bytes = json_serialized_len(k)
+            .saturating_add(1)
+            .saturating_add(json_serialized_len(tomb))
+            .saturating_add(1);
+        sum = sum.saturating_add(entry_bytes as u64);
+    }
+    sum
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PrefixWalDeltaRecord {
@@ -8277,8 +8401,8 @@ struct PrefixWalDeltaRecord {
     tombstone_horizon: Option<(u64, u64, u64)>,
 }
 
-struct ParsedPrefixWal {
-    records: Vec<PrefixWalDeltaRecord>,
+struct AppliedPrefixWal {
+    applied_records: usize,
     valid_end_offset: u64,
     had_torn_tail: bool,
     has_superseded_records: bool,
@@ -8307,8 +8431,13 @@ fn encode_prefix_wal_line(rec: &PrefixWalDeltaRecord) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-fn parse_prefix_wal_bytes(bytes: &[u8], ckpt_rev: u64, ckpt_xxh3: u64) -> Result<ParsedPrefixWal> {
-    let mut records = Vec::new();
+fn parse_and_apply_prefix_wal_bytes(
+    bytes: &[u8],
+    ckpt_rev: u64,
+    ckpt_xxh3: u64,
+    state: &mut PrefixKvCacheIndexState,
+) -> Result<AppliedPrefixWal> {
+    let mut applied_records = 0usize;
     let mut offset = 0usize;
     let mut valid_end_offset = 0u64;
     let mut had_torn_tail = false;
@@ -8422,13 +8551,14 @@ fn parse_prefix_wal_bytes(bytes: &[u8], ckpt_rev: u64, ckpt_xxh3: u64) -> Result
                 )));
             }
             last_applied_rev = rec.disk_revision;
-            records.push(rec);
+            apply_prefix_wal_record(state, rec);
+            applied_records += 1;
         }
         offset = next_offset;
     }
 
-    Ok(ParsedPrefixWal {
-        records,
+    Ok(AppliedPrefixWal {
+        applied_records,
         valid_end_offset,
         had_torn_tail,
         has_superseded_records,
@@ -8485,19 +8615,18 @@ fn apply_prefix_wal_record(state: &mut PrefixKvCacheIndexState, rec: PrefixWalDe
             .or_insert(tomb);
     }
     if !rec.removals.is_empty() || !rec.upserts.is_empty() || !rec.hit_updates.is_empty() {
-        let entries = Arc::make_mut(&mut state.entries);
         for pk in rec.removals {
-            entries.remove(&pk);
+            state.entries.remove(&pk);
         }
         for mut e in rec.upserts {
             let pk = e.prefix_key.clone();
-            if let Some(prev) = entries.get(&pk) {
+            if let Some(prev) = state.entries.get(&pk) {
                 if same_prefix_entry_incarnation(&e, prev.entry.as_ref()) {
                     e.last_hit_seq = e.last_hit_seq.max(prev.last_hit_seq);
                     e.hit_count = e.hit_count.max(prev.hit_count);
                 }
             }
-            entries.insert(
+            state.entries.insert(
                 pk,
                 SharedPrefixEntry {
                     entry: Arc::new(e),
@@ -8506,11 +8635,10 @@ fn apply_prefix_wal_record(state: &mut PrefixKvCacheIndexState, rec: PrefixWalDe
             );
         }
         for (pk, last_hit_seq, hit_count) in rec.hit_updates {
-            if let Some(existing) = entries.get_mut(&pk) {
-                let inner = Arc::make_mut(&mut existing.entry);
+            state.entries.modify_entry(&pk, |inner| {
                 inner.last_hit_seq = inner.last_hit_seq.max(last_hit_seq);
                 inner.hit_count = inner.hit_count.max(hit_count);
-            }
+            });
         }
     }
 }
@@ -8917,20 +9045,132 @@ impl<'de> Deserialize<'de> for SharedPrefixEntry {
     }
 }
 
-mod serde_arc_prefix_entries {
-    use super::*;
+/// Copy-on-write prefix entry map paired with an exact O(1)-maintained serialized JSON byte sum
+/// so `persist_snapshot_locked` can prove in O(1) whether the live compacted checkpoint still fits
+/// within `MAX_PREFIX_INDEX_BYTES` without triggering false compactions on overwrite/hit WAL churn.
+#[derive(Debug, Clone)]
+struct TrackedPrefixEntries {
+    map: Arc<BTreeMap<String, SharedPrefixEntry>>,
+    json_bytes: u64,
+}
 
-    pub fn serialize<S: serde::Serializer>(
-        entries: &Arc<BTreeMap<String, SharedPrefixEntry>>,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        entries.as_ref().serialize(serializer)
+impl Default for TrackedPrefixEntries {
+    fn default() -> Self {
+        Self {
+            map: Arc::new(BTreeMap::new()),
+            json_bytes: 0,
+        }
+    }
+}
+
+impl PartialEq for TrackedPrefixEntries {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl Eq for TrackedPrefixEntries {}
+
+impl TrackedPrefixEntries {
+    fn from_map(map: BTreeMap<String, SharedPrefixEntry>) -> Self {
+        let mut json_bytes = 0u64;
+        for (k, e) in &map {
+            json_bytes =
+                json_bytes.saturating_add(prefix_map_entry_json_bytes(k, e.entry.as_ref()) as u64);
+        }
+        Self {
+            map: Arc::new(map),
+            json_bytes,
+        }
     }
 
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+    fn json_bytes(&self) -> u64 {
+        self.json_bytes
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn get(&self, key: &str) -> Option<&SharedPrefixEntry> {
+        self.map.get(key)
+    }
+
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, String, SharedPrefixEntry> {
+        self.map.iter()
+    }
+
+    fn values(&self) -> std::collections::btree_map::Values<'_, String, SharedPrefixEntry> {
+        self.map.values()
+    }
+
+    fn insert(&mut self, key: String, val: SharedPrefixEntry) -> Option<SharedPrefixEntry> {
+        let new_bytes = prefix_map_entry_json_bytes(&key, val.entry.as_ref()) as u64;
+        let prev = Arc::make_mut(&mut self.map).insert(key.clone(), val);
+        if let Some(ref old) = prev {
+            let old_bytes = prefix_map_entry_json_bytes(&key, old.entry.as_ref()) as u64;
+            self.json_bytes = self.json_bytes.saturating_sub(old_bytes);
+        }
+        self.json_bytes = self.json_bytes.saturating_add(new_bytes);
+        prev
+    }
+
+    fn remove(&mut self, key: &str) -> Option<SharedPrefixEntry> {
+        let prev = Arc::make_mut(&mut self.map).remove(key);
+        if let Some(ref old) = prev {
+            let old_bytes = prefix_map_entry_json_bytes(key, old.entry.as_ref()) as u64;
+            self.json_bytes = self.json_bytes.saturating_sub(old_bytes);
+        }
+        prev
+    }
+
+    fn modify_entry<R>(
+        &mut self,
+        key: &str,
+        f: impl FnOnce(&mut PrefixKvCacheEntry) -> R,
+    ) -> Option<R> {
+        let existing = Arc::make_mut(&mut self.map).get_mut(key)?;
+        let old_bytes = prefix_map_entry_json_bytes(key, existing.entry.as_ref()) as u64;
+        let out = f(Arc::make_mut(&mut existing.entry));
+        let new_bytes = prefix_map_entry_json_bytes(key, existing.entry.as_ref()) as u64;
+        self.json_bytes = self
+            .json_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        Some(out)
+    }
+
+    fn set_observed_disk_rev(&mut self, key: &str, min_rev: u64) {
+        if let Some(existing) = Arc::make_mut(&mut self.map).get_mut(key) {
+            existing.observed_disk_rev = existing.observed_disk_rev.max(min_rev);
+        }
+    }
+
+    fn set_all_observed_disk_rev(&mut self, rev: u64) {
+        for e in Arc::make_mut(&mut self.map).values_mut() {
+            e.observed_disk_rev = rev;
+        }
+    }
+}
+
+impl Serialize for TrackedPrefixEntries {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.map.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrackedPrefixEntries {
+    fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> std::result::Result<Arc<BTreeMap<String, SharedPrefixEntry>>, D::Error> {
-        BTreeMap::<String, SharedPrefixEntry>::deserialize(deserializer).map(Arc::new)
+    ) -> std::result::Result<Self, D::Error> {
+        BTreeMap::<String, SharedPrefixEntry>::deserialize(deserializer).map(Self::from_map)
     }
 }
 
@@ -8957,8 +9197,7 @@ struct PrefixKvCacheIndexState {
     revoked_prefix_keys: BTreeMap<String, PrefixTombstone>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     revoked_memories: BTreeMap<String, PrefixTombstone>,
-    #[serde(with = "serde_arc_prefix_entries")]
-    entries: Arc<BTreeMap<String, SharedPrefixEntry>>,
+    entries: TrackedPrefixEntries,
 }
 
 impl Default for PrefixKvCacheIndexState {
@@ -8977,7 +9216,7 @@ impl Default for PrefixKvCacheIndexState {
             tombstone_horizon_writer_generation: 0,
             revoked_prefix_keys: BTreeMap::new(),
             revoked_memories: BTreeMap::new(),
-            entries: Arc::new(BTreeMap::new()),
+            entries: TrackedPrefixEntries::default(),
         }
     }
 }
@@ -9326,9 +9565,8 @@ impl PrefixKvCacheIndex {
                 }
             }
             let dropped_keys: Vec<String> = to_drop.iter().map(|(k, _)| k.clone()).collect();
-            let entries = Arc::make_mut(&mut self.state.entries);
             for (k, _) in to_drop {
-                entries.remove(&k);
+                self.state.entries.remove(&k);
             }
             self.state.invalidations = self.state.invalidations.saturating_add(dropped as u64);
             self.bump_persist_generation();
@@ -9339,9 +9577,9 @@ impl PrefixKvCacheIndex {
             self.invalidate_recent_touched_keys();
             self.invalidate_recent_hit_keys();
             self.loaded_disk_revision = None;
-            for e in Arc::make_mut(&mut self.state.entries).values_mut() {
-                e.observed_disk_rev = on_disk.state.disk_revision;
-            }
+            self.state
+                .entries
+                .set_all_observed_disk_rev(on_disk.state.disk_revision);
             self.state.disk_revision = on_disk.state.disk_revision;
             self.state.revoked_prefix_keys = on_disk.state.revoked_prefix_keys.clone();
             self.state.revoked_memories = on_disk.state.revoked_memories.clone();
@@ -9399,14 +9637,13 @@ impl PrefixKvCacheIndex {
                 if self.origin_store_root.is_none() {
                     self.origin_store_root = on_disk.origin_store_root.clone();
                 }
-                if let Some(entry) = Arc::make_mut(&mut self.state.entries).get_mut(prefix_key) {
-                    entry.observed_disk_rev =
-                        entry.observed_disk_rev.max(on_disk.state.disk_revision);
-                }
+                self.state
+                    .entries
+                    .set_observed_disk_rev(prefix_key, on_disk.state.disk_revision);
             }
             return false;
         }
-        if let Some(old) = Arc::make_mut(&mut self.state.entries).remove(prefix_key) {
+        if let Some(old) = self.state.entries.remove(prefix_key) {
             if let Some(ws) = working_set {
                 let ws_key = Self::ws_cache_key(old.tenant_id, old.repo_id, prefix_key);
                 if let Some(we) = ws.get(&ws_key) {
@@ -9488,13 +9725,12 @@ impl PrefixKvCacheIndex {
             return false;
         }
         let touched_key = token.prefix_key.clone();
-        let entries = Arc::make_mut(&mut self.state.entries);
         match token.prev_entry {
             Some(prev) => {
-                entries.insert(token.prefix_key.clone(), prev);
+                self.state.entries.insert(token.prefix_key.clone(), prev);
             }
             None => {
-                entries.remove(&token.prefix_key);
+                self.state.entries.remove(&token.prefix_key);
             }
         }
         match token.prev_local_revoked_gen {
@@ -9847,15 +10083,30 @@ impl PrefixKvCacheIndex {
                                     let next_wal_len =
                                         cur_wal_len.saturating_add(wal_line.len() as u64);
                                     let next_wal_records = cached.wal_records.saturating_add(1);
-                                    let compact_byte_limit =
-                                        (cur_ckpt_len as usize).max(PREFIX_WAL_MIN_COMPACT_BYTES);
+                                    let next_tombstones_json_bytes = cached
+                                        .tombstones_json_bytes
+                                        .saturating_add(tombstones_delta_upper_bytes(&new_rev_pk))
+                                        .saturating_add(tombstones_delta_upper_bytes(&new_rev_mem));
+                                    let compact_byte_limit = (cur_ckpt_len as usize)
+                                        .max(PREFIX_WAL_MIN_COMPACT_BYTES)
+                                        .min(max_bytes);
+                                    let wal_exceeds_file_cap = (next_wal_len as usize) > max_bytes;
+                                    let live_ckpt_upper_bytes = PREFIX_STATE_HEADER_UPPER_BYTES
+                                        .saturating_add(snapshot.state.entries.json_bytes())
+                                        .saturating_add(next_tombstones_json_bytes);
+                                    let live_state_may_exceed_cap =
+                                        if cached.has_external_merged_entries {
+                                            (cur_ckpt_len as usize)
+                                                .saturating_add(next_wal_len as usize)
+                                                > max_bytes
+                                        } else {
+                                            live_ckpt_upper_bytes > max_bytes as u64
+                                        };
                                     let should_compact = (next_wal_records
                                         >= PREFIX_WAL_MIN_COMPACT_RECORDS
                                         && (next_wal_len as usize) >= compact_byte_limit)
-                                        || (cur_ckpt_len as usize)
-                                            .saturating_add(next_wal_len as usize)
-                                            > max_bytes
-                                        || max_bytes < MAX_PREFIX_INDEX_BYTES;
+                                        || wal_exceeds_file_cap
+                                        || live_state_may_exceed_cap;
 
                                     if !should_compact {
                                         let (new_wal_id, new_wal_len, inflight_guard) =
@@ -9884,6 +10135,7 @@ impl PrefixKvCacheIndex {
                                                 wal_len: new_wal_len,
                                                 wal_records: next_wal_records,
                                                 tombstone_count: next_tomb_count,
+                                                tombstones_json_bytes: next_tombstones_json_bytes,
                                                 disk_revision: new_disk_rev,
                                                 last_writer_id: snapshot.writer_id,
                                                 last_writer_generation: snapshot.generation,
@@ -9944,6 +10196,7 @@ impl PrefixKvCacheIndex {
                                                     wal_len: 0,
                                                     wal_records: 0,
                                                     tombstone_count: 0,
+                                                    tombstones_json_bytes: 0,
                                                     disk_revision: new_disk_rev,
                                                     last_writer_id: snapshot.writer_id,
                                                     last_writer_generation: snapshot.generation,
@@ -10090,7 +10343,7 @@ impl PrefixKvCacheIndex {
                     merged_any_from_disk = true;
                 }
             }
-            let entries = Arc::new(merged);
+            let entries = TrackedPrefixEntries::from_map(merged);
 
             let mut revoked_prefix_keys = on_disk.revoked_prefix_keys.clone();
             let mut revoked_memories = on_disk.revoked_memories.clone();
@@ -10215,7 +10468,6 @@ impl PrefixKvCacheIndex {
                 && p_rev == 0
                 && m_rev == 0
                 && persisted_gen == 0
-                && max_bytes >= MAX_PREFIX_INDEX_BYTES
                 && snapshot.origin_store_root.as_deref() == Some(store_key.as_path())
                 && snapshot.loaded_disk_rev == Some(on_disk.disk_revision)
                 && snapshot.reconciled_disk_rev == on_disk.disk_revision;
@@ -10359,6 +10611,8 @@ impl PrefixKvCacheIndex {
             .revoked_prefix_keys
             .len()
             .saturating_add(out_state.revoked_memories.len());
+        let out_tombstones_json_bytes =
+            tombstones_map_json_bytes(&out_state.revoked_prefix_keys, &out_state.revoked_memories);
 
         // Attempt O(1) authoritative WAL append when eligible and below compaction threshold.
         if let (
@@ -10420,10 +10674,17 @@ impl PrefixKvCacheIndex {
                 let wal_line = encode_prefix_wal_line(&rec)?;
                 let next_wal_len = wal_len_disk.saturating_add(wal_line.len() as u64);
                 let next_wal_records = wal_records_disk.saturating_add(1);
-                let compact_byte_limit = (ckpt_len_disk as usize).max(PREFIX_WAL_MIN_COMPACT_BYTES);
+                let compact_byte_limit = (ckpt_len_disk as usize)
+                    .max(PREFIX_WAL_MIN_COMPACT_BYTES)
+                    .min(max_bytes);
+                let wal_exceeds_file_cap = (next_wal_len as usize) > max_bytes;
+                let live_ckpt_upper_bytes = PREFIX_STATE_HEADER_UPPER_BYTES
+                    .saturating_add(out_state.entries.json_bytes())
+                    .saturating_add(out_tombstones_json_bytes);
                 let should_compact = (next_wal_records >= PREFIX_WAL_MIN_COMPACT_RECORDS
                     && (next_wal_len as usize) >= compact_byte_limit)
-                    || (ckpt_len_disk as usize).saturating_add(next_wal_len as usize) > max_bytes;
+                    || wal_exceeds_file_cap
+                    || live_ckpt_upper_bytes > max_bytes as u64;
                 if !should_compact {
                     let (new_wal_id, new_wal_len, inflight_guard) =
                         append_prefix_wal_line_locked(store, &wal_line, None, None)?;
@@ -10441,6 +10702,7 @@ impl PrefixKvCacheIndex {
                             wal_len: new_wal_len,
                             wal_records: next_wal_records,
                             tombstone_count: total_tombstone_count,
+                            tombstones_json_bytes: out_tombstones_json_bytes,
                             disk_revision: out_state.disk_revision,
                             last_writer_id: snapshot.writer_id,
                             last_writer_generation: snapshot.generation,
@@ -10491,6 +10753,7 @@ impl PrefixKvCacheIndex {
                     wal_len: 0,
                     wal_records: 0,
                     tombstone_count: total_tombstone_count,
+                    tombstones_json_bytes: out_tombstones_json_bytes,
                     disk_revision: out_state.disk_revision,
                     last_writer_id: snapshot.writer_id,
                     last_writer_generation: snapshot.generation,
@@ -10613,7 +10876,7 @@ impl PrefixKvCacheIndex {
         // still persists (this newly inserted entry carries a higher `persist_generation`, so
         // `tombstone_supersedes_snapshot` never drops it).
         self.local_revoked_prefix_keys.remove(&prefix_key);
-        Arc::make_mut(&mut self.state.entries).insert(
+        self.state.entries.insert(
             prefix_key.clone(),
             SharedPrefixEntry {
                 entry: Arc::new(PrefixKvCacheEntry {
@@ -10645,12 +10908,14 @@ impl PrefixKvCacheIndex {
         prefix_key: &str,
         observation_class: PrefixObservationClass,
     ) -> Result<()> {
-        let entry = Arc::make_mut(&mut self.state.entries)
-            .get_mut(prefix_key)
+        self.state
+            .entries
+            .modify_entry(prefix_key, |inner| {
+                inner.observation_class = observation_class;
+            })
             .ok_or_else(|| {
                 MindfallError::Protocol(format!("prefix_key not found in index: {prefix_key}"))
             })?;
-        Arc::make_mut(&mut entry.entry).observation_class = observation_class;
         self.bump_persist_generation();
         let gen = self.persist_generation;
         self.record_touched_keys(gen, std::iter::once(prefix_key.to_string()));
@@ -10687,7 +10952,7 @@ impl PrefixKvCacheIndex {
         if let Some(ws) = working_set {
             let ws_key = Self::ws_cache_key(tenant_id, repo_id, prefix_key);
             if !ws.touch(&ws_key, 1) {
-                Arc::make_mut(&mut self.state.entries).remove(prefix_key);
+                self.state.entries.remove(prefix_key);
                 self.state.misses = self.state.misses.saturating_add(1);
                 self.bump_persist_generation();
                 let gen = self.persist_generation;
@@ -10698,13 +10963,11 @@ impl PrefixKvCacheIndex {
         }
         self.state.seq = self.state.seq.saturating_add(1);
         let seq = self.state.seq;
-        let page_ref = {
-            let entry = Arc::make_mut(&mut self.state.entries).get_mut(prefix_key)?;
-            let inner = Arc::make_mut(&mut entry.entry);
+        let page_ref = self.state.entries.modify_entry(prefix_key, |inner| {
             inner.last_hit_seq = seq;
             inner.hit_count = inner.hit_count.saturating_add(1);
             inner.page_ref.clone()
-        };
+        })?;
         self.state.hits = self.state.hits.saturating_add(1);
         self.record_hit_key(seq, prefix_key);
         Some(page_ref)
@@ -10746,9 +11009,8 @@ impl PrefixKvCacheIndex {
         self.bump_persist_generation();
         let gen = self.persist_generation;
         let mut touched = Vec::with_capacity(removed);
-        let entries = Arc::make_mut(&mut self.state.entries);
         for (pk, _) in victims {
-            entries.remove(&pk);
+            self.state.entries.remove(&pk);
             touched.push(pk.clone());
             self.local_revoked_prefix_keys.insert(pk, gen);
         }
@@ -10915,9 +11177,8 @@ impl PrefixKvCacheIndex {
         self.bump_persist_generation();
         let gen = self.persist_generation;
         let mut touched = Vec::with_capacity(removed);
-        let entries = Arc::make_mut(&mut self.state.entries);
         for (pk, _) in victims {
-            entries.remove(&pk);
+            self.state.entries.remove(&pk);
             touched.push(pk.clone());
             self.local_revoked_prefix_keys.insert(pk, gen);
         }
@@ -10983,9 +11244,8 @@ impl PrefixKvCacheIndex {
             self.bump_persist_generation();
             let gen = self.persist_generation;
             let mut touched = Vec::with_capacity(removed);
-            let entries = Arc::make_mut(&mut self.state.entries);
             for pk in victims {
-                entries.remove(&pk);
+                self.state.entries.remove(&pk);
                 touched.push(pk.clone());
                 self.local_revoked_prefix_keys.insert(pk, gen);
             }
@@ -11063,14 +11323,12 @@ impl PrefixKvCacheIndex {
         if wal_target.exists() {
             let wal_bytes = read_bounded_file(&wal_target, MAX_PREFIX_INDEX_BYTES)?;
             wal_len = wal_bytes.len() as u64;
-            let parsed = parse_prefix_wal_bytes(&wal_bytes, ckpt_rev, ckpt_xxh3)?;
-            wal_valid_end = parsed.valid_end_offset;
-            had_torn_tail = parsed.had_torn_tail;
-            has_superseded_records = parsed.has_superseded_records;
-            wal_records = parsed.records.len();
-            for rec in parsed.records {
-                apply_prefix_wal_record(&mut state, rec);
-            }
+            let applied =
+                parse_and_apply_prefix_wal_bytes(&wal_bytes, ckpt_rev, ckpt_xxh3, &mut state)?;
+            wal_valid_end = applied.valid_end_offset;
+            had_torn_tail = applied.had_torn_tail;
+            has_superseded_records = applied.has_superseded_records;
+            wal_records = applied.applied_records;
         }
         Ok(LoadedPrefixDiskState {
             state,
@@ -11141,6 +11399,10 @@ impl PrefixKvCacheIndex {
                         .revoked_prefix_keys
                         .len()
                         .saturating_add(state.revoked_memories.len());
+                    let tombstones_json_bytes = tombstones_map_json_bytes(
+                        &state.revoked_prefix_keys,
+                        &state.revoked_memories,
+                    );
                     if let Ok(mut guard) = store.prefix_index_cache.lock() {
                         let already_matches = guard.as_ref().is_some_and(|c| {
                             c.ckpt_identity == ckpt_id
@@ -11160,6 +11422,7 @@ impl PrefixKvCacheIndex {
                                 wal_len,
                                 wal_records: loaded.wal_records,
                                 tombstone_count,
+                                tombstones_json_bytes,
                                 disk_revision: state.disk_revision,
                                 last_writer_id: lw,
                                 last_writer_generation: state.last_writer_generation,
@@ -11179,9 +11442,7 @@ impl PrefixKvCacheIndex {
         }
         let base_disk_revision = state.disk_revision;
         let loaded_seq = state.seq;
-        for entry in Arc::make_mut(&mut state.entries).values_mut() {
-            entry.observed_disk_rev = base_disk_revision;
-        }
+        state.entries.set_all_observed_disk_rev(base_disk_revision);
         Ok(Self {
             state,
             persist_generation: 0,
@@ -20784,5 +21045,268 @@ mod hybrid_composite_tests {
             !p3.cache_hit,
             "prepare_page_with_mode must deny warm cache_hit against rev-2 tombstone even when reconciled_disk_revision == 2"
         );
+    }
+
+    #[test]
+    fn prefix_entry_json_bytes_and_header_upper_bound_exact_parity() {
+        let cases = [
+            (
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                PrefixKvCacheEntry {
+                    prefix_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .into(),
+                    page_ref: "page_exact_001".into(),
+                    tenant_id: 1,
+                    repo_id: 7,
+                    policy_generation: 42,
+                    revisions: vec![(1, 1), (2, 1), (999_999, 123)],
+                    blob_bytes: 16_384,
+                    n_tokens: 512,
+                    inserted_seq: 1,
+                    last_hit_seq: 100,
+                    hit_count: 9,
+                    observation_class: PrefixObservationClass::PersistentWorkspace,
+                },
+            ),
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                PrefixKvCacheEntry {
+                    prefix_key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .into(),
+                    page_ref: "hs_qwen4_deadbeef".into(),
+                    tenant_id: i64::MAX,
+                    repo_id: i64::MIN,
+                    policy_generation: u64::MAX,
+                    revisions: vec![],
+                    blob_bytes: 0,
+                    n_tokens: u32::MAX,
+                    inserted_seq: 0,
+                    last_hit_seq: u64::MAX,
+                    hit_count: u64::MAX,
+                    observation_class: PrefixObservationClass::EphemeralObservation,
+                },
+            ),
+            (
+                "escaped\"key\\unicode_\u{03bb}",
+                PrefixKvCacheEntry {
+                    prefix_key: "escaped\"key\\unicode_\u{03bb}".into(),
+                    page_ref: "page_fallback".into(),
+                    tenant_id: 1,
+                    repo_id: 1,
+                    policy_generation: 1,
+                    revisions: vec![(-5, -10)],
+                    blob_bytes: 1,
+                    n_tokens: 1,
+                    inserted_seq: 1,
+                    last_hit_seq: 1,
+                    hit_count: 0,
+                    observation_class: PrefixObservationClass::PersistentWorkspace,
+                },
+            ),
+        ];
+
+        for (key, entry) in cases {
+            let exact = json_serialized_len(&key) + 1 + json_serialized_len(&entry) + 1;
+            assert_eq!(
+                prefix_map_entry_json_bytes(key, &entry),
+                exact,
+                "prefix_map_entry_json_bytes must match serde_json byte-for-byte for key={key}"
+            );
+        }
+
+        // Verify PREFIX_STATE_HEADER_UPPER_BYTES strictly covers worst-case max-width integer header
+        // plus non-empty revoked map wrappers.
+        let mut max_header = PrefixKvCacheIndexState {
+            version: u32::MAX,
+            seq: u64::MAX,
+            hits: u64::MAX,
+            misses: u64::MAX,
+            invalidations: u64::MAX,
+            disk_revision: u64::MAX,
+            last_writer_id: u64::MAX,
+            last_writer_generation: u64::MAX,
+            tombstone_horizon_disk_revision: u64::MAX,
+            tombstone_horizon_writer_id: u64::MAX,
+            tombstone_horizon_writer_generation: u64::MAX,
+            revoked_prefix_keys: BTreeMap::new(),
+            revoked_memories: BTreeMap::new(),
+            entries: TrackedPrefixEntries::default(),
+        };
+        let empty_header_bytes = serde_json::to_vec(&max_header).unwrap().len() as u64;
+        // Include `"revoked_prefix_keys":{},` (25 B) + `"revoked_memories":{},` (22 B).
+        assert!(
+            empty_header_bytes + 47 <= PREFIX_STATE_HEADER_UPPER_BYTES,
+            "max header {} + 47 exceeds PREFIX_STATE_HEADER_UPPER_BYTES ({PREFIX_STATE_HEADER_UPPER_BYTES})",
+            empty_header_bytes
+        );
+
+        // Verify TrackedPrefixEntries upper bound stays sound and tight across insert/overwrite/hit/remove.
+        let mut idx = PrefixKvCacheIndex::new();
+        let mk = |n: usize| MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(n as i64, 1, format!("h_{n}"))],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "mod".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Int4Group32,
+            position_contract: "zero_based_v1".into(),
+            format_version: Some(MONGREL_KV_VERSION_V2),
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+        let k1 = idx.insert(&mk(1), "p1", 1024, 16, None).unwrap();
+        let k2 = idx.insert(&mk(2), "p2", 2048, 32, None).unwrap();
+        let _ = idx.lookup_by_key(&k1, None);
+        let _ = idx
+            .insert(&mk(1), "p1_longer_ref_name", 4096, 64, None)
+            .unwrap();
+        idx.set_observation_class(&k2, PrefixObservationClass::EphemeralObservation)
+            .unwrap();
+        let exact_full = serde_json::to_vec(&idx.state).unwrap().len() as u64;
+        let upper = PREFIX_STATE_HEADER_UPPER_BYTES + idx.state.entries.json_bytes();
+        assert!(
+            upper >= exact_full && upper - exact_full <= PREFIX_STATE_HEADER_UPPER_BYTES,
+            "upper={upper} exact={exact_full}"
+        );
+        max_header.entries = idx.state.entries.clone();
+        let roundtrip: PrefixKvCacheIndexState =
+            serde_json::from_slice(&serde_json::to_vec(&max_header).unwrap()).unwrap();
+        assert_eq!(
+            roundtrip.entries.json_bytes(),
+            idx.state.entries.json_bytes()
+        );
+        assert_eq!(idx.invalidate_memory_revision(1, 2, None), 1);
+        let exact_after_rm = serde_json::to_vec(&idx.state).unwrap().len() as u64;
+        let upper_after_rm = PREFIX_STATE_HEADER_UPPER_BYTES + idx.state.entries.json_bytes();
+        assert!(
+            upper_after_rm >= exact_after_rm
+                && upper_after_rm - exact_after_rm <= PREFIX_STATE_HEADER_UPPER_BYTES,
+            "after remove: upper={upper_after_rm} exact={exact_after_rm}"
+        );
+    }
+
+    #[test]
+    fn prefix_wal_near_cap_avoids_quadratic_compaction_and_still_rejects_true_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+        let mut idx = PrefixKvCacheIndex::new();
+        let mk = |n: usize| MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![
+                (n as i64, 1, format!("h_{n:04}")),
+                (999, 1, "shared".into()),
+            ],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "mod".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Int4Group32,
+            position_contract: "zero_based_v1".into(),
+            format_version: Some(MONGREL_KV_VERSION_V2),
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+        for n in 1..=90usize {
+            idx.insert(&mk(n), format!("page_{n:04}"), 4096, 64, None)
+                .unwrap();
+        }
+        // Persist base checkpoint (~35 KiB) with tight cap leaving only ~2 KiB headroom.
+        let base_bytes = serde_json::to_vec(&idx.state).unwrap().len();
+        let tight_cap = base_bytes + 2_048;
+        {
+            let snap = idx.snapshot_for_persist();
+            let _lock = store.acquire_page_store_lock().unwrap();
+            PrefixKvCacheIndex::persist_snapshot_locked(
+                &snap,
+                &store,
+                false,
+                tight_cap,
+                MAX_PREFIX_INDEX_TOMBSTONES,
+            )
+            .unwrap();
+        }
+
+        // Perform 40 in-place updates (~20 KiB of WAL >> 2 KiB headroom, but live state stays
+        // constant <= tight_cap!): must append O(1) WAL without triggering premature rewrites!
+        let mut compactions = 0usize;
+        let mut prev_wal_len = 0u64;
+        for u in 1..=40usize {
+            let k = (u % 90) + 1;
+            idx.insert(&mk(k), format!("page_{k:04}"), 4096, 64, None)
+                .unwrap();
+            let snap = idx.snapshot_for_persist();
+            let _lock = store.acquire_page_store_lock().unwrap();
+            let (_p, written, _rev) = PrefixKvCacheIndex::persist_snapshot_locked(
+                &snap,
+                &store,
+                false,
+                tight_cap,
+                MAX_PREFIX_INDEX_TOMBSTONES,
+            )
+            .unwrap();
+            let wal_len = fs::metadata(store.root().join(PREFIX_KV_INDEX_WAL_FILENAME))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if wal_len < prev_wal_len || written > 4_096 {
+                compactions += 1;
+            }
+            prev_wal_len = wal_len;
+        }
+        assert_eq!(
+            compactions, 0,
+            "in-place updates near cap must stay on O(1) WAL path without premature full rewrites"
+        );
+        assert!(
+            prev_wal_len > 10_000,
+            "WAL should have grown cleanly past the 2 KiB headroom (got {prev_wal_len} B)"
+        );
+
+        // Cold reload recovers all 90 entries cleanly.
+        let reloaded = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert_eq!(reloaded.len(), 90);
+
+        // Now add genuinely NEW entries pushing live serialized state past `tight_cap`:
+        // MUST fail closed before persisting an unloadable checkpoint!
+        let mut rejected = false;
+        for extra in 91..=110usize {
+            idx.insert(&mk(extra), format!("page_{extra:04}"), 4096, 64, None)
+                .unwrap();
+            let snap = idx.snapshot_for_persist();
+            let _lock = store.acquire_page_store_lock().unwrap();
+            if PrefixKvCacheIndex::persist_snapshot_locked(
+                &snap,
+                &store,
+                false,
+                tight_cap,
+                MAX_PREFIX_INDEX_TOMBSTONES,
+            )
+            .is_err()
+            {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "true live-state growth past tight_cap must still fail closed"
+        );
+        // On-disk store remains 100% loadable and within tight_cap.
+        let after_reject = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert!(after_reject.len() >= 90);
+        let ckpt_disk = fs::metadata(store.root().join(PREFIX_KV_INDEX_FILENAME))
+            .unwrap()
+            .len() as usize;
+        let wal_disk = fs::metadata(store.root().join(PREFIX_KV_INDEX_WAL_FILENAME))
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        assert!(ckpt_disk <= tight_cap);
+        assert!(wal_disk <= tight_cap);
     }
 }
