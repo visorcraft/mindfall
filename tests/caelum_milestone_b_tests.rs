@@ -1786,13 +1786,19 @@ fn milestone_b_v2_cold_load_mtime_freshness_wal_orphan_and_single_flight_rebuild
 
     // Simulate crash between WAL catalog `Put` and manifest rename: orphan `Put` in catalog
     // resolves cleanly as missing and is evicted without failing.
+    let mut hash_buf = Vec::new();
+    hash_buf.extend_from_slice(b"mkkv_exact_v1\0");
+    hash_buf.extend_from_slice(&1i64.to_le_bytes());
+    hash_buf.extend_from_slice(&1u64.to_le_bytes());
+    hash_buf.extend_from_slice(&99i64.to_le_bytes());
+    let orphan_exact_hash = xxhash_rust::xxh3::xxh3_64(&hash_buf);
     let mut cat_f = std::fs::OpenOptions::new()
         .append(true)
         .open(page_dir.join(PAGE_CATALOG_FILENAME))
         .unwrap();
     writeln!(
         cat_f,
-        "{{\"op\":\"put\",\"entry\":{{\"page_ref\":\"orphan_pre_rename\",\"tenant_id\":1,\"repo_id\":1,\"memory_id\":99,\"constituent_memory_ids\":[99],\"representation_kind\":\"mongrel_kv\",\"quantization\":\"mixed_v2\",\"is_composite\":false}}}}"
+        "{{\"op\":\"put\",\"entry\":{{\"page_ref\":\"orphan_pre_rename\",\"tenant_id\":1,\"repo_id\":1,\"memory_id\":99,\"constituent_memory_ids\":[99],\"representation_kind\":\"mongrel_kv\",\"quantization\":\"mixed_v2\",\"is_composite\":false,\"policy_generation\":1,\"revision_id\":99,\"valid_from_ts\":1000,\"constituents_valid\":true,\"exact_bundle_hash\":{orphan_exact_hash}}}}}"
     )
     .unwrap();
     cat_f.sync_data().unwrap();

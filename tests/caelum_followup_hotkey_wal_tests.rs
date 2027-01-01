@@ -53,6 +53,8 @@ struct RecordingKvBackend {
     kv_pos: usize,
     pending_ref: Option<String>,
     injected_refs: Vec<String>,
+    injected_superpages: Vec<bool>,
+    injected_constituents: Vec<Vec<i64>>,
     family_contract: Option<FamilyContract>,
 }
 
@@ -64,6 +66,8 @@ impl RecordingKvBackend {
             kv_pos: 0,
             pending_ref: None,
             injected_refs: Vec::new(),
+            injected_superpages: Vec::new(),
+            injected_constituents: Vec::new(),
             family_contract: None,
         }
     }
@@ -125,6 +129,9 @@ impl LlamaBackend for RecordingKvBackend {
     fn inject_mongrel_kv_page(&mut self, page: &PreparedKvPage) -> mindfall::Result<bool> {
         self.pending_ref = Some(page.page_ref.clone());
         self.injected_refs.push(page.page_ref.clone());
+        self.injected_superpages.push(page.is_superpage());
+        self.injected_constituents
+            .push(page.constituent_memory_ids().to_vec());
         Ok(true)
     }
 
@@ -1092,6 +1099,21 @@ fn hotkey_o1_examined_and_manifest_opens_at_2000_pages_exact_and_partial_and_fal
         out_sup.execution_route,
         Some(ExecutionRoute::LatentKvInjection)
     );
+    let sup_ref = rt_sup.backend().injected_refs.last().unwrap();
+    assert!(
+        sup_ref.starts_with("superpage:2:"),
+        "expected composed 2-page superpage, got {sup_ref}"
+    );
+    assert_eq!(
+        rt_sup.backend().injected_superpages.last().copied(),
+        Some(true),
+        "superpage mode must actually compose a multi-page superpage"
+    );
+    assert_eq!(
+        rt_sup.backend().injected_constituents.last().cloned(),
+        Some(vec![1, 6]),
+        "superpage must compose both non-overlapping pages [1] and [6]"
+    );
     let m_sup = page_store.metrics_snapshot();
     assert!(
         m_sup.manifest_opens <= 6,
@@ -2024,4 +2046,457 @@ fn prefix_wal_concurrent_same_writer_fast_reads_and_foreign_invalidation_isolati
         .unwrap();
     assert!(dropped_b >= 1);
     assert!(sess_b.prefix_index.get_entry(&key_1).is_none());
+}
+
+#[test]
+fn prefix_wal_rejects_revision_gaps_divergent_checkpoint_and_mixed_superseded_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_a = MemoryPageStore::open(dir.path().join("store_a")).unwrap();
+    let mut idx_a = PrefixKvCacheIndex::new();
+    for i in 1..=5usize {
+        idx_a
+            .insert(&make_prefix_key_input(i), format!("pa_{i}"), 64, 4, None)
+            .unwrap();
+        let snap = idx_a.snapshot_for_persist();
+        PrefixKvCacheIndex::save_snapshot_to_store(&snap, &store_a).unwrap();
+    }
+    let ckpt_a_bytes = fs::read(store_a.root().join(PREFIX_KV_INDEX_FILENAME)).unwrap();
+    let wal_a_bytes = fs::read(store_a.root().join(PREFIX_KV_INDEX_WAL_FILENAME)).unwrap();
+    let wal_lines: Vec<Vec<u8>> = wal_a_bytes
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let mut v = l.to_vec();
+            v.push(b'\n');
+            v
+        })
+        .collect();
+    // Save #1 wrote checkpoint (rev 1); saves #2..#5 wrote 4 WAL lines (revs 2, 3, 4, 5).
+    assert_eq!(wal_lines.len(), 4);
+
+    // 1. Deleted middle WAL line (revs 2, 4, 5 with rev 3 missing) -> MUST fail closed!
+    let gap_mid_dir = dir.path().join("gap_mid");
+    fs::create_dir_all(&gap_mid_dir).unwrap();
+    fs::write(gap_mid_dir.join(PREFIX_KV_INDEX_FILENAME), &ckpt_a_bytes).unwrap();
+    let mut gap_mid_wal = Vec::new();
+    gap_mid_wal.extend_from_slice(&wal_lines[0]); // rev 2
+    gap_mid_wal.extend_from_slice(&wal_lines[2]); // rev 4 (gap!)
+    gap_mid_wal.extend_from_slice(&wal_lines[3]); // rev 5
+    fs::write(gap_mid_dir.join(PREFIX_KV_INDEX_WAL_FILENAME), &gap_mid_wal).unwrap();
+    let gap_mid_store = MemoryPageStore::open(&gap_mid_dir).unwrap();
+    let err_mid = PrefixKvCacheIndex::load_from_store(&gap_mid_store)
+        .expect_err("deleted middle WAL record (revision gap) must fail closed");
+    assert!(err_mid.to_string().contains("non-contiguous"), "{err_mid}");
+
+    // 2. Deleted first WAL line (revs 3, 4, 5 with rev 2 == ckpt_rev + 1 missing) -> fail closed!
+    let gap_first_dir = dir.path().join("gap_first");
+    fs::create_dir_all(&gap_first_dir).unwrap();
+    fs::write(gap_first_dir.join(PREFIX_KV_INDEX_FILENAME), &ckpt_a_bytes).unwrap();
+    let mut gap_first_wal = Vec::new();
+    gap_first_wal.extend_from_slice(&wal_lines[1]); // rev 3 (missing rev 2!)
+    gap_first_wal.extend_from_slice(&wal_lines[2]); // rev 4
+    fs::write(
+        gap_first_dir.join(PREFIX_KV_INDEX_WAL_FILENAME),
+        &gap_first_wal,
+    )
+    .unwrap();
+    let gap_first_store = MemoryPageStore::open(&gap_first_dir).unwrap();
+    let err_first = PrefixKvCacheIndex::load_from_store(&gap_first_store)
+        .expect_err("missing ckpt_rev+1 WAL record must fail closed");
+    assert!(
+        err_first.to_string().contains("non-contiguous"),
+        "{err_first}"
+    );
+
+    // 3. Divergent checkpoint at SAME disk_revision=1 paired with store_a's WAL -> fail closed!
+    let store_b = MemoryPageStore::open(dir.path().join("store_b")).unwrap();
+    let mut idx_b = PrefixKvCacheIndex::new();
+    idx_b
+        .insert(&make_prefix_key_input(999), "pb_divergent", 64, 4, None)
+        .unwrap();
+    idx_b.save_to_store(&store_b).unwrap(); // checkpoint at disk_revision = 1, different xxh3!
+    fs::write(
+        store_b.root().join(PREFIX_KV_INDEX_WAL_FILENAME),
+        &wal_a_bytes,
+    )
+    .unwrap();
+    let err_div = PrefixKvCacheIndex::load_from_store(&store_b)
+        .expect_err("WAL from divergent checkpoint at same disk_revision must fail closed");
+    assert!(
+        err_div.to_string().contains("lineage mismatch"),
+        "{err_div}"
+    );
+
+    // 4. Superseded pre-unlink WAL (all records <= ckpt_rev) recovers cleanly AND next write
+    // heals & unlinks the superseded WAL cleanly without mixing lineages; mixing superseded
+    // records with post-checkpoint records fails closed!
+    let heal_dir = dir.path().join("superseded_heal");
+    let heal_store = MemoryPageStore::open(&heal_dir).unwrap();
+    let mut idx_h = PrefixKvCacheIndex::new();
+    for i in 10..=19usize {
+        idx_h
+            .insert(&make_prefix_key_input(i), format!("ph_{i}"), 64, 4, None)
+            .unwrap();
+        idx_h.save_to_store(&heal_store).unwrap();
+    }
+    // Compact cleanly to checkpoint at rev 11.
+    {
+        let mut loaded = PrefixKvCacheIndex::load_from_store(&heal_store).unwrap();
+        loaded
+            .insert(&make_prefix_key_input(20), "ph_20", 64, 4, None)
+            .unwrap();
+        let mut wf = fs::OpenOptions::new()
+            .append(true)
+            .open(heal_store.root().join(PREFIX_KV_INDEX_WAL_FILENAME))
+            .unwrap();
+        wf.write_all(b"partial_tail").unwrap();
+        drop(wf);
+        loaded.save_to_store(&heal_store).unwrap();
+    }
+    assert!(!heal_store
+        .root()
+        .join(PREFIX_KV_INDEX_WAL_FILENAME)
+        .exists());
+    // Save one valid post-checkpoint WAL record (rev 12), grab its bytes, then test mixed WAL!
+    {
+        let mut post = PrefixKvCacheIndex::load_from_store(&heal_store).unwrap();
+        post.insert(&make_prefix_key_input(21), "ph_21", 64, 4, None)
+            .unwrap();
+        post.save_to_store(&heal_store).unwrap();
+    }
+    let post_wal_bytes = fs::read(heal_store.root().join(PREFIX_KV_INDEX_WAL_FILENAME)).unwrap();
+    let mut mixed_wal = Vec::new();
+    mixed_wal.extend_from_slice(&wal_a_bytes); // revs 2..5 (<= ckpt_rev 11)
+    mixed_wal.extend_from_slice(&post_wal_bytes); // rev 12 (> ckpt_rev 11)
+    fs::write(
+        heal_store.root().join(PREFIX_KV_INDEX_WAL_FILENAME),
+        &mixed_wal,
+    )
+    .unwrap();
+    let err_mixed = PrefixKvCacheIndex::load_from_store(&heal_store)
+        .expect_err("WAL mixing superseded and post-checkpoint records must fail closed");
+    assert!(
+        err_mixed.to_string().contains("mixes superseded"),
+        "{err_mixed}"
+    );
+
+    // Pure superseded pre-unlink WAL (revs 2..5 beside rev-11 checkpoint) recovers cleanly,
+    // and next write compacts & unlinks the superseded WAL!
+    fs::write(
+        heal_store.root().join(PREFIX_KV_INDEX_WAL_FILENAME),
+        &wal_a_bytes,
+    )
+    .unwrap();
+    let mut after_crash = PrefixKvCacheIndex::load_from_store(&heal_store).unwrap();
+    assert_eq!(after_crash.len(), 11);
+    let k_after = after_crash
+        .insert(&make_prefix_key_input(22), "ph_22", 64, 4, None)
+        .unwrap();
+    after_crash.save_to_store(&heal_store).unwrap();
+    assert!(!heal_store
+        .root()
+        .join(PREFIX_KV_INDEX_WAL_FILENAME)
+        .exists());
+    let verified_heal = PrefixKvCacheIndex::load_from_store(&heal_store).unwrap();
+    assert_eq!(verified_heal.len(), 12);
+    assert_eq!(
+        verified_heal
+            .get_entry(&k_after)
+            .map(|e| e.page_ref.as_str()),
+        Some("ph_22")
+    );
+}
+
+#[test]
+fn v2_catalog_rejects_incomplete_and_inconsistent_put_for_mkkv_and_hybrid_and_auto_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Part A: MKKV tie-breaker test — two pages on disk for [1, 2, 10], p_high has policy_gen=99,
+    // p_low has policy_gen=1. Tamper catalog Put to omit v2 fields on p_high (or forge hash) ->
+    // parse_catalog_records MUST reject and auto-rebuild from manifests so p_high still wins!
+    let mkkv_dir = dir.path().join("mkkv_pages");
+    let mkkv_store = MemoryPageStore::open(&mkkv_dir).unwrap();
+    let blob = make_mkkv_v2_blob(2);
+    let raw = b"v2_cat_strict_payload".to_vec();
+    let ch = sha256_bytes_hex(&raw);
+    let cs = compute_combined_checksum(&raw, Some(&blob));
+    write_mkkv_page(
+        mkkv_store.root(),
+        "p_low",
+        1,
+        1,
+        1,
+        &[1, 2, 10],
+        1,
+        10,
+        1_000,
+        &raw,
+        &ch,
+        &cs,
+        &blob,
+    );
+    write_mkkv_page(
+        mkkv_store.root(),
+        "p_high",
+        1,
+        1,
+        1,
+        &[1, 2, 10],
+        99,
+        10,
+        1_000,
+        &raw,
+        &ch,
+        &cs,
+        &blob,
+    );
+    mkkv_store.rebuild_page_catalog().unwrap();
+
+    // Case A1: Missing v2 ranking fields in a v2 catalog -> cold handle MUST rebuild and pick p_high!
+    let cat_path = mkkv_store.root().join(PAGE_CATALOG_FILENAME);
+    let valid_cat = fs::read_to_string(&cat_path).unwrap();
+    let incomplete_cat = "\
+{\"op\":\"header\",\"version\":2}\n\
+{\"op\":\"put\",\"entry\":{\"page_ref\":\"p_low\",\"tenant_id\":1,\"repo_id\":1,\"memory_id\":1,\"constituent_memory_ids\":[1,2,10],\"representation_kind\":\"mongrel_kv\",\"quantization\":\"mixed_v2\",\"is_composite\":false}}\n\
+{\"op\":\"put\",\"entry\":{\"page_ref\":\"p_high\",\"tenant_id\":1,\"repo_id\":1,\"memory_id\":1,\"constituent_memory_ids\":[1,2,10],\"representation_kind\":\"mongrel_kv\",\"quantization\":\"mixed_v2\",\"is_composite\":false}}\n";
+    fs::write(&cat_path, incomplete_cat).unwrap();
+    let cold_a1 = MemoryPageStore::open(&mkkv_dir).unwrap();
+    let mut cur_a1 = cold_a1
+        .open_mkkv_candidate_cursor(1, vec![1, 2, 10], Some(1_000), HashSet::new())
+        .unwrap();
+    assert_eq!(
+        cold_a1.next_ranked_mkkv_candidates(&mut cur_a1, 1).unwrap(),
+        vec!["p_high".to_string()],
+        "incomplete v2 Put must trigger rebuild so true policy_generation=99 winner is selected"
+    );
+    assert_eq!(cold_a1.metrics_snapshot().catalog_rebuilds, 1);
+
+    // Case A2: Present v2 fields but tampered exact_bundle_hash -> MUST trigger rebuild!
+    let mut tampered_lines = Vec::new();
+    for line in valid_cat.lines() {
+        let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v.get("entry")
+            .and_then(|e| e.get("page_ref"))
+            .and_then(|r| r.as_str())
+            == Some("p_high")
+        {
+            v["entry"]["exact_bundle_hash"] = serde_json::json!(42u64);
+        }
+        tampered_lines.push(serde_json::to_string(&v).unwrap());
+    }
+    fs::write(&cat_path, format!("{}\n", tampered_lines.join("\n"))).unwrap();
+    let cold_a2 = MemoryPageStore::open(&mkkv_dir).unwrap();
+    let mut cur_a2 = cold_a2
+        .open_mkkv_candidate_cursor(1, vec![1, 2, 10], Some(1_000), HashSet::new())
+        .unwrap();
+    assert_eq!(
+        cold_a2.next_ranked_mkkv_candidates(&mut cur_a2, 1).unwrap(),
+        vec!["p_high".to_string()],
+        "inconsistent exact_bundle_hash must trigger rebuild"
+    );
+    assert_eq!(cold_a2.metrics_snapshot().catalog_rebuilds, 1);
+
+    // Part B: Hybrid composite entry missing exact_bundle_hash or tampered digest in v2 catalog ->
+    // MUST reject & auto-rebuild so scan_hybrid_exact_bundle_candidates finds it!
+    let hyb_dir = dir.path().join("hyb_pages");
+    let hyb_store = MemoryPageStore::open(&hyb_dir).unwrap();
+    let mhsp = make_valid_mhsp_v2_bytes(4, 4096);
+    let env = HybridEnvelope::decode(&mhsp).unwrap();
+    let psha: String = env
+        .prefix_token_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let hyb_raw = b"hyb_strict_v2_payload".to_vec();
+    let hyb_ch = sha256_bytes_hex(&hyb_raw);
+    let hyb_cs = compute_combined_checksum(&hyb_raw, Some(&mhsp));
+    let rev = OrderedRevision {
+        memory_id: 50,
+        revision_id: 50,
+        lineage_id: 50,
+        content_hash: sha256_bytes_hex(b"hyb_rev_50"),
+        valid_from_ts: 1_000,
+        valid_to_ts: VALID_OPEN_END,
+        repo_id: 1,
+    };
+    let hyb_manifest = MemoryPageManifest {
+        memory_id: 50,
+        revision_id: 50,
+        parent_id: None,
+        lineage_id: 50,
+        principal_scope: (1, 1),
+        policy_generation: 7,
+        transaction_generation: 1,
+        valid_from_ts: 1_000,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: hyb_ch,
+        source_byte_ranges: vec![(0, hyb_raw.len())],
+        tokenizer_fingerprint: HYBRID_TOK_FP_HEX.into(),
+        token_ids: Vec::new(),
+        byte_token_map: Vec::new(),
+        embedder_fingerprint: String::new(),
+        representation_kind: "qwen4_hybrid_state".into(),
+        model_fingerprint: HYBRID_MODEL_FP_HEX.into(),
+        adapter_fingerprint: None,
+        layer_set: vec![0, 1],
+        shape: vec![2, 4],
+        dtype: "hybrid_q8".into(),
+        quantization: "q8_0".into(),
+        position_contract: "zero_based_v1".into(),
+        payload_reference: "hyb_v2_page".into(),
+        checksum: hyb_cs,
+        manifest_hmac_hex: None,
+        manifest_schema: Some(2),
+        ordered_revisions: vec![rev.clone()],
+        prefix_token_sha256: Some(psha),
+        n_pos: Some(4),
+        tmax: Some(4096),
+        enable_thinking: Some(false),
+        separator: Some("\u{241f}MINDFALL-SPLIT\u{241f}".into()),
+        family: Some("qwen4".into()),
+        question_sha256: None,
+        system_prompt_sha256: Some(sha256_bytes_hex(b"sys")),
+        chunk_spans: Vec::new(),
+        rank0_chunk_id: None,
+        chunk_layout_unknown: false,
+        constituent_memory_ids: vec![50],
+        captured_token_origin: None,
+    };
+    fs::write(hyb_store.root().join("hyb_v2_page.raw"), &hyb_raw).unwrap();
+    fs::write(hyb_store.root().join("hyb_v2_page.lat"), &mhsp).unwrap();
+    fs::write(
+        hyb_store.root().join("hyb_v2_page.manifest.json"),
+        serde_json::to_vec(&hyb_manifest).unwrap(),
+    )
+    .unwrap();
+    hyb_store.rebuild_page_catalog().unwrap();
+
+    // Case B1: Strip exact_bundle_hash from the hybrid v2 Put record -> must rebuild and find it!
+    let hyb_cat_path = hyb_store.root().join(PAGE_CATALOG_FILENAME);
+    let hyb_cat_raw = fs::read_to_string(&hyb_cat_path).unwrap();
+    let mut stripped_lines = Vec::new();
+    for line in hyb_cat_raw.lines() {
+        let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(obj) = v.get_mut("entry").and_then(|e| e.as_object_mut()) {
+            obj.remove("exact_bundle_hash");
+        }
+        stripped_lines.push(serde_json::to_string(&v).unwrap());
+    }
+    fs::write(&hyb_cat_path, format!("{}\n", stripped_lines.join("\n"))).unwrap();
+    let cold_hyb = MemoryPageStore::open(&hyb_dir).unwrap();
+    let scan = cold_hyb
+        .scan_hybrid_exact_bundle_candidates(
+            HybridFamily::Qwen4,
+            1,
+            std::slice::from_ref(&rev),
+            &HashSet::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        scan.candidates,
+        vec!["hyb_v2_page".to_string()],
+        "hybrid composite Put missing exact_bundle_hash must trigger rebuild instead of silently returning empty"
+    );
+    assert_eq!(cold_hyb.metrics_snapshot().catalog_rebuilds, 1);
+
+    // Case B2: Tampered hybrid exact_bundle_hash -> must reject & rebuild!
+    let mut tampered_hyb_lines = Vec::new();
+    for line in hyb_cat_raw.lines() {
+        let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(obj) = v.get_mut("entry").and_then(|e| e.as_object_mut()) {
+            obj.insert("exact_bundle_hash".into(), serde_json::json!(999u64));
+        }
+        tampered_hyb_lines.push(serde_json::to_string(&v).unwrap());
+    }
+    fs::write(
+        &hyb_cat_path,
+        format!("{}\n", tampered_hyb_lines.join("\n")),
+    )
+    .unwrap();
+    let cold_hyb2 = MemoryPageStore::open(&hyb_dir).unwrap();
+    let scan2 = cold_hyb2
+        .scan_hybrid_exact_bundle_candidates(HybridFamily::Qwen4, 1, &[rev], &HashSet::new())
+        .unwrap();
+    assert_eq!(scan2.candidates, vec!["hyb_v2_page".to_string()]);
+    assert_eq!(cold_hyb2.metrics_snapshot().catalog_rebuilds, 1);
+}
+
+#[test]
+fn prefix_wal_persists_lookup_hit_count_and_last_hit_seq_across_cold_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryPageStore::open(dir.path().join("hit_wal")).unwrap();
+    let mut idx = PrefixKvCacheIndex::new();
+    let k1 = idx
+        .insert(&make_prefix_key_input(1), "p_hit_1", 64, 4, None)
+        .unwrap();
+    let k2 = idx
+        .insert(&make_prefix_key_input(2), "p_hit_2", 64, 4, None)
+        .unwrap();
+    idx.save_to_store(&store).unwrap(); // checkpoint at disk_rev = 1
+
+    // Case 1: lookup_by_key hit followed directly by save_to_store (same persist_generation!)
+    assert_eq!(idx.lookup_by_key(&k1, None).as_deref(), Some("p_hit_1"));
+    assert_eq!(idx.lookup_by_key(&k1, None).as_deref(), Some("p_hit_1"));
+    let expected_hit_count_1 = idx.get_entry(&k1).unwrap().hit_count;
+    let expected_hit_seq_1 = idx.get_entry(&k1).unwrap().last_hit_seq;
+    assert_eq!(expected_hit_count_1, 2);
+    idx.save_to_store(&store).unwrap();
+    assert!(
+        store.root().join(PREFIX_KV_INDEX_WAL_FILENAME).is_file(),
+        "lookup-hit save should append compact WAL delta"
+    );
+    let reloaded_1 = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+    assert_eq!(reloaded_1.stats().hits, 2);
+    assert_eq!(
+        reloaded_1.get_entry(&k1).unwrap().hit_count,
+        expected_hit_count_1
+    );
+    assert_eq!(
+        reloaded_1.get_entry(&k1).unwrap().last_hit_seq,
+        expected_hit_seq_1
+    );
+
+    // Case 2: lookup hit on k2 followed by insert of k3 and off-lock save_snapshot_to_store
+    assert_eq!(idx.lookup_by_key(&k2, None).as_deref(), Some("p_hit_2"));
+    let expected_hit_count_2 = idx.get_entry(&k2).unwrap().hit_count;
+    let expected_hit_seq_2 = idx.get_entry(&k2).unwrap().last_hit_seq;
+    let k3 = idx
+        .insert(&make_prefix_key_input(3), "p_hit_3", 64, 4, None)
+        .unwrap();
+    let snap = idx.snapshot_for_persist();
+    let (_p, nb) = PrefixKvCacheIndex::save_snapshot_to_store(&snap, &store).unwrap();
+    assert!(nb < 2_048, "expected compact WAL append, got {nb} bytes");
+    let mut reloaded_2 = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+    assert_eq!(reloaded_2.stats().hits, 3);
+    assert_eq!(
+        reloaded_2.get_entry(&k1).unwrap().hit_count,
+        expected_hit_count_1
+    );
+    assert_eq!(
+        reloaded_2.get_entry(&k2).unwrap().hit_count,
+        expected_hit_count_2
+    );
+    assert_eq!(
+        reloaded_2.get_entry(&k2).unwrap().last_hit_seq,
+        expected_hit_seq_2
+    );
+    assert_eq!(
+        reloaded_2.get_entry(&k3).map(|e| e.page_ref.as_str()),
+        Some("p_hit_3")
+    );
+
+    // Case 3: post-restart cold handle lookup hit -> save_to_store persists via authoritative WAL!
+    assert_eq!(
+        reloaded_2.lookup_by_key(&k3, None).as_deref(),
+        Some("p_hit_3")
+    );
+    let expected_hit_seq_3 = reloaded_2.get_entry(&k3).unwrap().last_hit_seq;
+    reloaded_2.save_to_store(&store).unwrap();
+    let reloaded_3 = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+    assert_eq!(reloaded_3.stats().hits, 4);
+    assert_eq!(reloaded_3.get_entry(&k3).unwrap().hit_count, 1);
+    assert_eq!(
+        reloaded_3.get_entry(&k3).unwrap().last_hit_seq,
+        expected_hit_seq_3
+    );
 }

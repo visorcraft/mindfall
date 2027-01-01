@@ -4635,10 +4635,6 @@ pub const PAGE_CATALOG_FILENAME: &str = "_mindfall_page_catalog.jsonl";
 const PAGE_CATALOG_VERSION: u32 = 2;
 const MAX_PAGE_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 
-fn default_true() -> bool {
-    true
-}
-
 fn hash_mkkv_exact_bundle(tenant_id: i64, constituents: &[i64]) -> u64 {
     let mut buf = Vec::with_capacity(24 + constituents.len().saturating_mul(8));
     buf.extend_from_slice(b"mkkv_exact_v1\0");
@@ -4650,16 +4646,9 @@ fn hash_mkkv_exact_bundle(tenant_id: i64, constituents: &[i64]) -> u64 {
     xxh3_64(&buf)
 }
 
-fn hash_hybrid_exact_bundle(
-    family: &str,
-    tenant_id: i64,
-    ordered_revisions: &[OrderedRevision],
-) -> u64 {
-    let mut buf = Vec::with_capacity(64 + ordered_revisions.len().saturating_mul(88));
-    buf.extend_from_slice(b"hybrid_exact_v1\0");
-    buf.extend_from_slice(&(family.len() as u64).to_le_bytes());
-    buf.extend_from_slice(family.as_bytes());
-    buf.extend_from_slice(&tenant_id.to_le_bytes());
+fn hash_hybrid_ordered_revisions(ordered_revisions: &[OrderedRevision]) -> u64 {
+    let mut buf = Vec::with_capacity(32 + ordered_revisions.len().saturating_mul(88));
+    buf.extend_from_slice(b"hybrid_revs_v1\0");
     buf.extend_from_slice(&(ordered_revisions.len() as u64).to_le_bytes());
     for rev in ordered_revisions {
         buf.extend_from_slice(&rev.memory_id.to_le_bytes());
@@ -4668,6 +4657,29 @@ fn hash_hybrid_exact_bundle(
         buf.extend_from_slice(rev.content_hash.as_bytes());
     }
     xxh3_64(&buf)
+}
+
+fn hash_hybrid_exact_bundle_from_digest(
+    family: &str,
+    tenant_id: i64,
+    revisions_digest: u64,
+) -> u64 {
+    let mut buf = Vec::with_capacity(48 + family.len());
+    buf.extend_from_slice(b"hybrid_exact_v2\0");
+    buf.extend_from_slice(&(family.len() as u64).to_le_bytes());
+    buf.extend_from_slice(family.as_bytes());
+    buf.extend_from_slice(&tenant_id.to_le_bytes());
+    buf.extend_from_slice(&revisions_digest.to_le_bytes());
+    xxh3_64(&buf)
+}
+
+fn hash_hybrid_exact_bundle(
+    family: &str,
+    tenant_id: i64,
+    ordered_revisions: &[OrderedRevision],
+) -> u64 {
+    let rev_digest = hash_hybrid_ordered_revisions(ordered_revisions);
+    hash_hybrid_exact_bundle_from_digest(family, tenant_id, rev_digest)
 }
 
 /// Snapshot of `MemoryPageStore` filesystem / catalog I/O counters for observability
@@ -4833,6 +4845,8 @@ struct InFlightPrefixWalAppend {
 struct PrefixIndexDiskCache {
     ckpt_identity: FileIdentity,
     ckpt_len: u64,
+    ckpt_disk_revision: u64,
+    ckpt_xxh3: u64,
     wal_identity: Option<FileIdentity>,
     wal_len: u64,
     wal_records: usize,
@@ -4840,6 +4854,7 @@ struct PrefixIndexDiskCache {
     disk_revision: u64,
     last_writer_id: u64,
     last_writer_generation: u64,
+    last_writer_seq: u64,
     max_tombstone_rev: u64,
     tombstone_horizon_rev: u64,
     max_foreign_tombstone_rev: u64,
@@ -4865,18 +4880,15 @@ struct PageCatalogEntry {
     quantization: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hybrid_family: Option<String>,
-    #[serde(default)]
     is_composite: bool,
-    #[serde(default)]
     policy_generation: u64,
-    #[serde(default)]
     revision_id: i64,
-    #[serde(default)]
     valid_from_ts: i64,
-    #[serde(default = "default_true")]
     constituents_valid: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exact_bundle_hash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hybrid_revisions_digest: Option<u64>,
 }
 
 impl PageCatalogEntry {
@@ -4903,21 +4915,34 @@ impl PageCatalogEntry {
         let hybrid_family = manifest.hybrid_family().map(|f| f.as_str().to_string());
         let is_mkkv =
             manifest.representation_kind == "mongrel_kv" && manifest.quantization == "mixed_v2";
-        let exact_bundle_hash = if is_mkkv && constituents_valid {
-            Some(hash_mkkv_exact_bundle(
-                manifest.principal_scope.0,
-                &constituents,
-            ))
-        } else if manifest.is_composite() {
-            hybrid_family.as_ref().map(|fam| {
-                hash_hybrid_exact_bundle(
-                    fam,
+        let (exact_bundle_hash, hybrid_revisions_digest) = if is_mkkv && constituents_valid {
+            (
+                Some(hash_mkkv_exact_bundle(
                     manifest.principal_scope.0,
-                    &manifest.ordered_revisions,
-                )
-            })
+                    &constituents,
+                )),
+                None,
+            )
+        } else if manifest.is_composite() {
+            if let Some(fam) = hybrid_family.as_deref() {
+                if !manifest.ordered_revisions.is_empty() {
+                    let rev_digest = hash_hybrid_ordered_revisions(&manifest.ordered_revisions);
+                    (
+                        Some(hash_hybrid_exact_bundle_from_digest(
+                            fam,
+                            manifest.principal_scope.0,
+                            rev_digest,
+                        )),
+                        Some(rev_digest),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
         } else {
-            None
+            (None, None)
         };
         Self {
             page_ref: manifest.payload_reference.clone(),
@@ -4934,6 +4959,7 @@ impl PageCatalogEntry {
             valid_from_ts: manifest.valid_from_ts,
             constituents_valid,
             exact_bundle_hash,
+            hybrid_revisions_digest,
         }
     }
 
@@ -4944,6 +4970,61 @@ impl PageCatalogEntry {
     fn effective_mkkv_exact_hash(&self) -> u64 {
         self.exact_bundle_hash
             .unwrap_or_else(|| hash_mkkv_exact_bundle(self.tenant_id, &self.constituent_memory_ids))
+    }
+
+    /// Strictly validate version-2 catalog entry completeness and exact-bundle hash consistency.
+    /// Any incomplete or inconsistent entry fails closed so `ensure_catalog_fresh` rebuilds from
+    /// authoritative manifests on disk.
+    fn validate_v2(&self) -> bool {
+        if validate_safe_ref(&self.page_ref).is_err() {
+            return false;
+        }
+        let expected_family = HybridFamily::from_representation_kind(&self.representation_kind)
+            .map(HybridFamily::as_str);
+        if self.hybrid_family.as_deref() != expected_family {
+            return false;
+        }
+        if self.constituents_valid {
+            let mut seen = HashSet::with_capacity(self.constituent_memory_ids.len());
+            if !self
+                .constituent_memory_ids
+                .iter()
+                .all(|cid| seen.insert(*cid))
+            {
+                return false;
+            }
+        }
+        if self.is_mkkv_v2() {
+            if self.hybrid_revisions_digest.is_some() {
+                return false;
+            }
+            if self.constituents_valid {
+                !self.constituent_memory_ids.is_empty()
+                    && self.exact_bundle_hash
+                        == Some(hash_mkkv_exact_bundle(
+                            self.tenant_id,
+                            &self.constituent_memory_ids,
+                        ))
+            } else {
+                self.exact_bundle_hash.is_none()
+            }
+        } else if self.is_composite {
+            if let Some(fam) = self.hybrid_family.as_deref() {
+                !self.constituent_memory_ids.is_empty()
+                    && self.hybrid_revisions_digest.is_some_and(|rev_digest| {
+                        self.exact_bundle_hash
+                            == Some(hash_hybrid_exact_bundle_from_digest(
+                                fam,
+                                self.tenant_id,
+                                rev_digest,
+                            ))
+                    })
+            } else {
+                self.exact_bundle_hash.is_none() && self.hybrid_revisions_digest.is_none()
+            }
+        } else {
+            self.exact_bundle_hash.is_none() && self.hybrid_revisions_digest.is_none()
+        }
     }
 }
 
@@ -5630,7 +5711,7 @@ impl MemoryPageStore {
                     saw_header = true;
                 }
                 PageCatalogRecord::Put { entry } => {
-                    if !saw_header || validate_safe_ref(&entry.page_ref).is_err() {
+                    if !saw_header || !entry.validate_v2() {
                         return None;
                     }
                     out.push(rec);
@@ -8162,6 +8243,8 @@ static NEXT_PREFIX_WRITER_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PrefixWalDeltaRecord {
     version: u32,
+    base_disk_revision: u64,
+    base_checkpoint_xxh3: u64,
     disk_revision: u64,
     writer_id: u64,
     writer_generation: u64,
@@ -8174,6 +8257,8 @@ struct PrefixWalDeltaRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removals: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hit_updates: Vec<(String, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     revoked_prefix_keys: Vec<(String, PrefixTombstone)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     revoked_memories: Vec<(String, PrefixTombstone)>,
@@ -8185,6 +8270,19 @@ struct ParsedPrefixWal {
     records: Vec<PrefixWalDeltaRecord>,
     valid_end_offset: u64,
     had_torn_tail: bool,
+    has_superseded_records: bool,
+}
+
+struct LoadedPrefixDiskState {
+    state: PrefixKvCacheIndexState,
+    ckpt_disk_revision: u64,
+    ckpt_xxh3: u64,
+    ckpt_len: u64,
+    wal_len: u64,
+    wal_records: usize,
+    _wal_valid_end: u64,
+    had_torn_tail: bool,
+    has_superseded_records: bool,
 }
 
 fn encode_prefix_wal_line(rec: &PrefixWalDeltaRecord) -> Result<Vec<u8>> {
@@ -8198,12 +8296,14 @@ fn encode_prefix_wal_line(rec: &PrefixWalDeltaRecord) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-fn parse_prefix_wal_bytes(bytes: &[u8], ckpt_rev: u64) -> Result<ParsedPrefixWal> {
+fn parse_prefix_wal_bytes(bytes: &[u8], ckpt_rev: u64, ckpt_xxh3: u64) -> Result<ParsedPrefixWal> {
     let mut records = Vec::new();
     let mut offset = 0usize;
     let mut valid_end_offset = 0u64;
     let mut had_torn_tail = false;
+    let mut has_superseded_records = false;
     let mut last_seen_rev = 0u64;
+    let mut last_applied_rev = ckpt_rev;
 
     while offset < bytes.len() {
         // Trailing all-NUL bytes from crashed filesystem extent pre-allocation are treated
@@ -8278,9 +8378,39 @@ fn parse_prefix_wal_bytes(bytes: &[u8], ckpt_rev: u64) -> Result<ParsedPrefixWal
                 ));
             }
         }
+        for (pk, _, _) in &rec.hit_updates {
+            if pk.is_empty() {
+                return Err(MindfallError::Validation(
+                    "PrefixKvCacheIndex WAL hit_update has empty prefix_key".into(),
+                ));
+            }
+        }
         last_seen_rev = rec.disk_revision;
         valid_end_offset = next_offset as u64;
-        if rec.disk_revision > ckpt_rev {
+        if rec.disk_revision <= ckpt_rev {
+            has_superseded_records = true;
+        } else {
+            if has_superseded_records {
+                return Err(MindfallError::Validation(
+                    "PrefixKvCacheIndex WAL mixes superseded pre-checkpoint records with post-checkpoint records".into(),
+                ));
+            }
+            if rec.base_disk_revision != ckpt_rev || rec.base_checkpoint_xxh3 != ckpt_xxh3 {
+                return Err(MindfallError::Validation(format!(
+                    "PrefixKvCacheIndex WAL checkpoint lineage mismatch: record base=({}, {:016x}) != checkpoint ({ckpt_rev}, {ckpt_xxh3:016x})",
+                    rec.base_disk_revision, rec.base_checkpoint_xxh3
+                )));
+            }
+            let expected_rev = last_applied_rev.checked_add(1).ok_or_else(|| {
+                MindfallError::Validation("PrefixKvCacheIndex WAL disk_revision overflow".into())
+            })?;
+            if rec.disk_revision != expected_rev {
+                return Err(MindfallError::Validation(format!(
+                    "non-contiguous PrefixKvCacheIndex WAL disk_revision {} (expected {expected_rev})",
+                    rec.disk_revision
+                )));
+            }
+            last_applied_rev = rec.disk_revision;
             records.push(rec);
         }
         offset = next_offset;
@@ -8290,6 +8420,7 @@ fn parse_prefix_wal_bytes(bytes: &[u8], ckpt_rev: u64) -> Result<ParsedPrefixWal
         records,
         valid_end_offset,
         had_torn_tail,
+        has_superseded_records,
     })
 }
 
@@ -8330,7 +8461,7 @@ fn apply_prefix_wal_record(state: &mut PrefixKvCacheIndexState, rec: PrefixWalDe
             })
             .or_insert(tomb);
     }
-    if !rec.removals.is_empty() || !rec.upserts.is_empty() {
+    if !rec.removals.is_empty() || !rec.upserts.is_empty() || !rec.hit_updates.is_empty() {
         let entries = Arc::make_mut(&mut state.entries);
         for pk in rec.removals {
             entries.remove(&pk);
@@ -8344,6 +8475,13 @@ fn apply_prefix_wal_record(state: &mut PrefixKvCacheIndexState, rec: PrefixWalDe
                     observed_disk_rev: rec.disk_revision,
                 },
             );
+        }
+        for (pk, last_hit_seq, hit_count) in rec.hit_updates {
+            if let Some(existing) = entries.get_mut(&pk) {
+                let inner = Arc::make_mut(&mut existing.entry);
+                inner.last_hit_seq = inner.last_hit_seq.max(last_hit_seq);
+                inner.hit_count = inner.hit_count.max(hit_count);
+            }
         }
     }
 }
@@ -8837,11 +8975,14 @@ pub struct PrefixKvCachePersistSnapshot {
     /// once per destination store without aliasing across different stores or replaying after
     /// an external writer updates `on_disk.last_writer_id`.
     shared_last_persisted_gen_by_store: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    shared_last_persisted_seq_by_store: Arc<Mutex<HashMap<PathBuf, u64>>>,
     local_revoked_prefix_keys: BTreeMap<String, u64>,
     local_revoked_memories: BTreeMap<(i64, i64), u64>,
     local_revocations_pruned_gen: u64,
     recent_touched_keys: Vec<(u64, String)>,
     recent_touched_floor_gen: u64,
+    recent_hit_keys: Vec<(String, u64)>,
+    recent_hit_floor_seq: u64,
     state: PrefixKvCacheIndexState,
 }
 
@@ -8869,6 +9010,20 @@ impl PrefixKvCachePersistSnapshot {
         Some(keys)
     }
 
+    fn collect_hit_keys_after(&self, persisted_seq: u64) -> Option<Vec<String>> {
+        if self.recent_hit_floor_seq == u64::MAX || self.recent_hit_floor_seq > persisted_seq {
+            return None;
+        }
+        let mut keys: Vec<String> = self
+            .recent_hit_keys
+            .iter()
+            .filter(|(_, s)| *s > persisted_seq && *s <= self.state.seq)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        Some(keys)
+    }
+
     fn persisted_gen_for_store(&self, store_key: &Path) -> Option<u64> {
         self.shared_last_persisted_gen_by_store
             .lock()
@@ -8876,15 +9031,31 @@ impl PrefixKvCachePersistSnapshot {
             .and_then(|m| m.get(store_key).copied())
     }
 
+    fn persisted_seq_for_store(&self, store_key: &Path) -> Option<u64> {
+        self.shared_last_persisted_seq_by_store
+            .lock()
+            .ok()
+            .and_then(|m| m.get(store_key).copied())
+    }
+
     fn record_persisted_gen_for_store(&self, store_key: PathBuf) {
         if let Ok(mut m) = self.shared_last_persisted_gen_by_store.lock() {
-            m.entry(store_key)
+            m.entry(store_key.clone())
                 .and_modify(|entry| {
                     if self.generation > *entry {
                         *entry = self.generation;
                     }
                 })
                 .or_insert(self.generation);
+        }
+        if let Ok(mut m) = self.shared_last_persisted_seq_by_store.lock() {
+            m.entry(store_key)
+                .and_modify(|entry| {
+                    if self.state.seq > *entry {
+                        *entry = self.state.seq;
+                    }
+                })
+                .or_insert(self.state.seq);
         }
     }
 }
@@ -8936,17 +9107,25 @@ pub struct PrefixKvCacheIndex {
     /// rejects stale out-of-order snapshots after intervening foreign writes, and isolates
     /// distinct store destinations).
     last_persisted_gen_by_store: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    last_persisted_seq_by_store: Arc<Mutex<HashMap<PathBuf, u64>>>,
     local_revoked_prefix_keys: BTreeMap<String, u64>,
     local_revoked_memories: BTreeMap<(i64, i64), u64>,
     local_revocations_pruned_gen: u64,
     recent_touched_keys: VecDeque<(u64, String)>,
     recent_touched_floor_gen: u64,
+    recent_hit_keys: HashMap<String, u64>,
+    recent_hit_floor_seq: u64,
 }
 
 impl Clone for PrefixKvCacheIndex {
     fn clone(&self) -> Self {
         let cloned_persisted = self
             .last_persisted_gen_by_store
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let cloned_persisted_seq = self
+            .last_persisted_seq_by_store
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
@@ -8965,11 +9144,14 @@ impl Clone for PrefixKvCacheIndex {
             reconciled_disk_revision: self.reconciled_disk_revision,
             loaded_disk_revision: None,
             last_persisted_gen_by_store: Arc::new(Mutex::new(cloned_persisted)),
+            last_persisted_seq_by_store: Arc::new(Mutex::new(cloned_persisted_seq)),
             local_revoked_prefix_keys: self.local_revoked_prefix_keys.clone(),
             local_revoked_memories: self.local_revoked_memories.clone(),
             local_revocations_pruned_gen: self.local_revocations_pruned_gen,
             recent_touched_keys: self.recent_touched_keys.clone(),
             recent_touched_floor_gen: self.recent_touched_floor_gen,
+            recent_hit_keys: self.recent_hit_keys.clone(),
+            recent_hit_floor_seq: self.recent_hit_floor_seq,
         }
     }
 }
@@ -8985,11 +9167,14 @@ impl Default for PrefixKvCacheIndex {
             reconciled_disk_revision: 0,
             loaded_disk_revision: None,
             last_persisted_gen_by_store: Arc::new(Mutex::new(HashMap::new())),
+            last_persisted_seq_by_store: Arc::new(Mutex::new(HashMap::new())),
             local_revoked_prefix_keys: BTreeMap::new(),
             local_revoked_memories: BTreeMap::new(),
             local_revocations_pruned_gen: 0,
             recent_touched_keys: VecDeque::new(),
             recent_touched_floor_gen: 0,
+            recent_hit_keys: HashMap::new(),
+            recent_hit_floor_seq: 0,
         }
     }
 }
@@ -9123,6 +9308,7 @@ impl PrefixKvCacheIndex {
         }
         if cross_store {
             self.invalidate_recent_touched_keys();
+            self.invalidate_recent_hit_keys();
             self.loaded_disk_revision = None;
             for e in Arc::make_mut(&mut self.state.entries).values_mut() {
                 e.observed_disk_rev = on_disk.state.disk_revision;
@@ -9307,11 +9493,18 @@ impl PrefixKvCacheIndex {
             origin_store_root: self.origin_store_root.clone(),
             shared_base_disk_rev: Arc::clone(&self.base_disk_revision),
             shared_last_persisted_gen_by_store: Arc::clone(&self.last_persisted_gen_by_store),
+            shared_last_persisted_seq_by_store: Arc::clone(&self.last_persisted_seq_by_store),
             local_revoked_prefix_keys: self.local_revoked_prefix_keys.clone(),
             local_revoked_memories: self.local_revoked_memories.clone(),
             local_revocations_pruned_gen: self.local_revocations_pruned_gen,
             recent_touched_keys: self.recent_touched_keys.iter().cloned().collect(),
             recent_touched_floor_gen: self.recent_touched_floor_gen,
+            recent_hit_keys: self
+                .recent_hit_keys
+                .iter()
+                .map(|(k, &s)| (k.clone(), s))
+                .collect(),
+            recent_hit_floor_seq: self.recent_hit_floor_seq,
             state: self.state.clone(),
         }
     }
@@ -9330,6 +9523,43 @@ impl PrefixKvCacheIndex {
     fn invalidate_recent_touched_keys(&mut self) {
         self.recent_touched_keys.clear();
         self.recent_touched_floor_gen = u64::MAX;
+    }
+
+    fn invalidate_recent_hit_keys(&mut self) {
+        self.recent_hit_keys.clear();
+        self.recent_hit_floor_seq = u64::MAX;
+    }
+
+    fn record_hit_key(&mut self, seq: u64, key: &str) {
+        if self.recent_hit_floor_seq == u64::MAX {
+            let prev_seq = seq.saturating_sub(1);
+            let all_caught_up = self
+                .last_persisted_seq_by_store
+                .lock()
+                .ok()
+                .is_some_and(|m| !m.is_empty() && m.values().all(|&s| s >= prev_seq));
+            if all_caught_up {
+                self.recent_hit_keys.clear();
+                self.recent_hit_floor_seq = prev_seq;
+            } else {
+                return;
+            }
+        }
+        self.recent_hit_keys.insert(key.to_string(), seq);
+        if self.recent_hit_keys.len() > 64 {
+            if let Some(min_persisted) = self
+                .last_persisted_seq_by_store
+                .lock()
+                .ok()
+                .and_then(|m| (!m.is_empty()).then(|| m.values().copied().min()).flatten())
+            {
+                self.recent_hit_keys.retain(|_, s| *s > min_persisted);
+                self.recent_hit_floor_seq = self.recent_hit_floor_seq.max(min_persisted);
+            }
+        }
+        if self.recent_hit_keys.len() > MAX_RECENT_PREFIX_TOUCHED_KEYS {
+            self.invalidate_recent_hit_keys();
+        }
     }
 
     fn record_touched_keys(&mut self, gen: u64, keys: impl IntoIterator<Item = String>) {
@@ -9532,14 +9762,18 @@ impl PrefixKvCacheIndex {
                             && (foreign_tombs_reconciled || !has_new_revocations)
                             && next_tomb_count <= max_tombstones
                         {
-                            if let Some(delta_keys) =
-                                snapshot.collect_delta_keys_after(persisted_gen)
-                            {
+                            let persisted_seq = snapshot
+                                .persisted_seq_for_store(&store_key)
+                                .map_or(cached.last_writer_seq, |s| s.max(cached.last_writer_seq));
+                            if let (Some(delta_keys), Some(hit_keys)) = (
+                                snapshot.collect_delta_keys_after(persisted_gen),
+                                snapshot.collect_hit_keys_after(persisted_seq),
+                            ) {
                                 let mut upserts = Vec::new();
                                 let mut removals = Vec::new();
                                 let mut all_upserts_postdate_foreign_tombs = true;
-                                for pk in delta_keys {
-                                    if let Some(entry) = snapshot.state.entries.get(&pk) {
+                                for pk in &delta_keys {
+                                    if let Some(entry) = snapshot.state.entries.get(pk) {
                                         if entry.observed_disk_rev
                                             < cached.max_foreign_tombstone_rev
                                             || entry.observed_disk_rev < cached.foreign_horizon_rev
@@ -9549,12 +9783,23 @@ impl PrefixKvCacheIndex {
                                         }
                                         upserts.push(entry.entry.as_ref().clone());
                                     } else {
-                                        removals.push(pk);
+                                        removals.push(pk.clone());
+                                    }
+                                }
+                                let mut hit_updates = Vec::new();
+                                for pk in hit_keys {
+                                    if delta_keys.contains(&pk) {
+                                        continue;
+                                    }
+                                    if let Some(entry) = snapshot.state.entries.get(&pk) {
+                                        hit_updates.push((pk, entry.last_hit_seq, entry.hit_count));
                                     }
                                 }
                                 if all_upserts_postdate_foreign_tombs {
                                     let rec = PrefixWalDeltaRecord {
                                         version: PREFIX_WAL_VERSION,
+                                        base_disk_revision: cached.ckpt_disk_revision,
+                                        base_checkpoint_xxh3: cached.ckpt_xxh3,
                                         disk_revision: new_disk_rev,
                                         writer_id: snapshot.writer_id,
                                         writer_generation: snapshot.generation,
@@ -9564,6 +9809,7 @@ impl PrefixKvCacheIndex {
                                         invalidations: snapshot.state.invalidations,
                                         upserts,
                                         removals,
+                                        hit_updates,
                                         revoked_prefix_keys: new_rev_pk.clone(),
                                         revoked_memories: new_rev_mem.clone(),
                                         tombstone_horizon: None,
@@ -9603,6 +9849,8 @@ impl PrefixKvCacheIndex {
                                             *guard = Some(PrefixIndexDiskCache {
                                                 ckpt_identity: cur_ckpt_id,
                                                 ckpt_len: cur_ckpt_len,
+                                                ckpt_disk_revision: cached.ckpt_disk_revision,
+                                                ckpt_xxh3: cached.ckpt_xxh3,
                                                 wal_identity: Some(new_wal_id),
                                                 wal_len: new_wal_len,
                                                 wal_records: next_wal_records,
@@ -9610,6 +9858,7 @@ impl PrefixKvCacheIndex {
                                                 disk_revision: new_disk_rev,
                                                 last_writer_id: snapshot.writer_id,
                                                 last_writer_generation: snapshot.generation,
+                                                last_writer_seq: snapshot.state.seq,
                                                 max_tombstone_rev: new_max_tomb,
                                                 tombstone_horizon_rev: cached.tombstone_horizon_rev,
                                                 max_foreign_tombstone_rev: cached
@@ -9645,6 +9894,7 @@ impl PrefixKvCacheIndex {
                                                 bytes.len()
                                             )));
                                         }
+                                        let ckpt_xxh3 = xxh3_64(&bytes);
                                         MemoryPageStore::write_atomic(&target, &bytes)?;
                                         remove_prefix_wal_after_checkpoint_locked(store)?;
                                         store.sync_catalog_mtime_to_dir_locked();
@@ -9659,6 +9909,8 @@ impl PrefixKvCacheIndex {
                                                 *guard = Some(PrefixIndexDiskCache {
                                                     ckpt_identity: new_id,
                                                     ckpt_len: new_len,
+                                                    ckpt_disk_revision: new_disk_rev,
+                                                    ckpt_xxh3,
                                                     wal_identity: None,
                                                     wal_len: 0,
                                                     wal_records: 0,
@@ -9666,6 +9918,7 @@ impl PrefixKvCacheIndex {
                                                     disk_revision: new_disk_rev,
                                                     last_writer_id: snapshot.writer_id,
                                                     last_writer_generation: snapshot.generation,
+                                                    last_writer_seq: out_state.seq,
                                                     max_tombstone_rev: 0,
                                                     tombstone_horizon_rev: 0,
                                                     max_foreign_tombstone_rev: 0,
@@ -9697,6 +9950,8 @@ impl PrefixKvCacheIndex {
         };
 
         struct AuthWalCandidate {
+            ckpt_disk_revision: u64,
+            ckpt_xxh3: u64,
             ckpt_len_disk: u64,
             wal_len_disk: u64,
             wal_records_disk: usize,
@@ -9704,18 +9959,17 @@ impl PrefixKvCacheIndex {
             added_rev_mem: Vec<(String, PrefixTombstone)>,
             merged_flag: bool,
             persisted_gen: u64,
+            persisted_seq: u64,
         }
         let mut merged_any_from_disk = false;
         let mut auth_wal_candidate: Option<AuthWalCandidate> = None;
-        let mut out_state = if let Some((
-            ref on_disk,
-            ckpt_len_disk,
-            wal_len_disk,
-            wal_records_disk,
-            _wal_valid_end,
-            had_torn_tail,
-        )) = loaded_disk_opt
-        {
+        let mut out_state = if let Some(ref loaded_disk) = loaded_disk_opt {
+            let on_disk = &loaded_disk.state;
+            let ckpt_len_disk = loaded_disk.ckpt_len;
+            let wal_len_disk = loaded_disk.wal_len;
+            let wal_records_disk = loaded_disk.wal_records;
+            let had_torn_tail = loaded_disk.had_torn_tail;
+            let has_superseded_records = loaded_disk.has_superseded_records;
             let prev_writer_gen_opt = (on_disk.last_writer_id == snapshot.writer_id)
                 .then_some(on_disk.last_writer_generation);
             let persisted_gen_opt = match (
@@ -9910,6 +10164,7 @@ impl PrefixKvCacheIndex {
             // directly instead of rewriting a multi-MB checkpoint.
             let can_authoritative_wal_append = !cross_store
                 && !had_torn_tail
+                && !has_superseded_records
                 && !merged_any_from_disk
                 && !local_pruned_active
                 && p_rev == 0
@@ -9921,6 +10176,8 @@ impl PrefixKvCacheIndex {
                 && snapshot.reconciled_disk_rev == on_disk.disk_revision;
             if can_authoritative_wal_append {
                 auth_wal_candidate = Some(AuthWalCandidate {
+                    ckpt_disk_revision: loaded_disk.ckpt_disk_revision,
+                    ckpt_xxh3: loaded_disk.ckpt_xxh3,
                     ckpt_len_disk,
                     wal_len_disk,
                     wal_records_disk,
@@ -9928,6 +10185,7 @@ impl PrefixKvCacheIndex {
                     added_rev_mem,
                     merged_flag: merged_any_from_disk,
                     persisted_gen,
+                    persisted_seq: on_disk.seq,
                 });
             }
 
@@ -10061,6 +10319,8 @@ impl PrefixKvCacheIndex {
         if let (
             Some((ckpt_id, _)),
             Some(AuthWalCandidate {
+                ckpt_disk_revision,
+                ckpt_xxh3,
                 ckpt_len_disk,
                 wal_len_disk,
                 wal_records_disk,
@@ -10068,21 +10328,36 @@ impl PrefixKvCacheIndex {
                 added_rev_mem,
                 merged_flag,
                 persisted_gen,
+                persisted_seq,
             }),
         ) = (existing_ckpt, auth_wal_candidate)
         {
-            if let Some(delta_keys) = snapshot.collect_delta_keys_after(persisted_gen) {
+            if let (Some(delta_keys), Some(hit_keys)) = (
+                snapshot.collect_delta_keys_after(persisted_gen),
+                snapshot.collect_hit_keys_after(persisted_seq),
+            ) {
                 let mut upserts = Vec::new();
                 let mut removals = Vec::new();
-                for pk in delta_keys {
-                    if let Some(entry) = out_state.entries.get(&pk) {
+                for pk in &delta_keys {
+                    if let Some(entry) = out_state.entries.get(pk) {
                         upserts.push(entry.entry.as_ref().clone());
                     } else {
-                        removals.push(pk);
+                        removals.push(pk.clone());
+                    }
+                }
+                let mut hit_updates = Vec::new();
+                for pk in hit_keys {
+                    if delta_keys.contains(&pk) {
+                        continue;
+                    }
+                    if let Some(entry) = out_state.entries.get(&pk) {
+                        hit_updates.push((pk, entry.last_hit_seq, entry.hit_count));
                     }
                 }
                 let rec = PrefixWalDeltaRecord {
                     version: PREFIX_WAL_VERSION,
+                    base_disk_revision: ckpt_disk_revision,
+                    base_checkpoint_xxh3: ckpt_xxh3,
                     disk_revision: out_state.disk_revision,
                     writer_id: snapshot.writer_id,
                     writer_generation: snapshot.generation,
@@ -10092,6 +10367,7 @@ impl PrefixKvCacheIndex {
                     invalidations: out_state.invalidations,
                     upserts,
                     removals,
+                    hit_updates,
                     revoked_prefix_keys: added_rev_pk,
                     revoked_memories: added_rev_mem,
                     tombstone_horizon: None,
@@ -10114,6 +10390,8 @@ impl PrefixKvCacheIndex {
                         *guard = Some(PrefixIndexDiskCache {
                             ckpt_identity: ckpt_id,
                             ckpt_len: ckpt_len_disk,
+                            ckpt_disk_revision,
+                            ckpt_xxh3,
                             wal_identity: Some(new_wal_id),
                             wal_len: new_wal_len,
                             wal_records: next_wal_records,
@@ -10121,6 +10399,7 @@ impl PrefixKvCacheIndex {
                             disk_revision: out_state.disk_revision,
                             last_writer_id: snapshot.writer_id,
                             last_writer_generation: snapshot.generation,
+                            last_writer_seq: out_state.seq,
                             max_tombstone_rev: max_tomb,
                             tombstone_horizon_rev: out_state.tombstone_horizon_disk_revision,
                             max_foreign_tombstone_rev: max_foreign_tomb,
@@ -10147,6 +10426,7 @@ impl PrefixKvCacheIndex {
                 bytes.len()
             )));
         }
+        let ckpt_xxh3 = xxh3_64(&bytes);
         MemoryPageStore::write_atomic(&target, &bytes)?;
         remove_prefix_wal_after_checkpoint_locked(store)?;
         store.sync_catalog_mtime_to_dir_locked();
@@ -10160,6 +10440,8 @@ impl PrefixKvCacheIndex {
                 *guard = Some(PrefixIndexDiskCache {
                     ckpt_identity: new_id,
                     ckpt_len: new_len,
+                    ckpt_disk_revision: out_state.disk_revision,
+                    ckpt_xxh3,
                     wal_identity: None,
                     wal_len: 0,
                     wal_records: 0,
@@ -10167,6 +10449,7 @@ impl PrefixKvCacheIndex {
                     disk_revision: out_state.disk_revision,
                     last_writer_id: snapshot.writer_id,
                     last_writer_generation: snapshot.generation,
+                    last_writer_seq: out_state.seq,
                     max_tombstone_rev: max_tomb,
                     tombstone_horizon_rev: out_state.tombstone_horizon_disk_revision,
                     max_foreign_tombstone_rev: max_foreign_tomb,
@@ -10370,12 +10653,16 @@ impl PrefixKvCacheIndex {
         }
         self.state.seq = self.state.seq.saturating_add(1);
         let seq = self.state.seq;
-        let entry = Arc::make_mut(&mut self.state.entries).get_mut(prefix_key)?;
-        let inner = Arc::make_mut(&mut entry.entry);
-        inner.last_hit_seq = seq;
-        inner.hit_count = inner.hit_count.saturating_add(1);
+        let page_ref = {
+            let entry = Arc::make_mut(&mut self.state.entries).get_mut(prefix_key)?;
+            let inner = Arc::make_mut(&mut entry.entry);
+            inner.last_hit_seq = seq;
+            inner.hit_count = inner.hit_count.saturating_add(1);
+            inner.page_ref.clone()
+        };
         self.state.hits = self.state.hits.saturating_add(1);
-        Some(inner.page_ref.clone())
+        self.record_hit_key(seq, prefix_key);
+        Some(page_ref)
     }
 
     fn evict_matching_entries(
@@ -10699,13 +10986,12 @@ impl PrefixKvCacheIndex {
         Ok(path)
     }
 
-    fn load_state_from_store_locked(
-        store: &MemoryPageStore,
-    ) -> Result<(PrefixKvCacheIndexState, u64, u64, usize, u64, bool)> {
+    fn load_state_from_store_locked(store: &MemoryPageStore) -> Result<LoadedPrefixDiskState> {
         let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
         let wal_target = store.root().join(PREFIX_KV_INDEX_WAL_FILENAME);
         let bytes = read_bounded_file(&target, MAX_PREFIX_INDEX_BYTES)?;
         let ckpt_len = bytes.len() as u64;
+        let ckpt_xxh3 = xxh3_64(&bytes);
         let mut state: PrefixKvCacheIndexState = serde_json::from_slice(&bytes)?;
         if state.version != PREFIX_KV_INDEX_VERSION {
             return Err(MindfallError::Validation(format!(
@@ -10728,25 +11014,30 @@ impl PrefixKvCacheIndex {
         let mut wal_records = 0usize;
         let mut wal_valid_end = 0u64;
         let mut had_torn_tail = false;
+        let mut has_superseded_records = false;
         if wal_target.exists() {
             let wal_bytes = read_bounded_file(&wal_target, MAX_PREFIX_INDEX_BYTES)?;
             wal_len = wal_bytes.len() as u64;
-            let parsed = parse_prefix_wal_bytes(&wal_bytes, ckpt_rev)?;
+            let parsed = parse_prefix_wal_bytes(&wal_bytes, ckpt_rev, ckpt_xxh3)?;
             wal_valid_end = parsed.valid_end_offset;
             had_torn_tail = parsed.had_torn_tail;
+            has_superseded_records = parsed.has_superseded_records;
             wal_records = parsed.records.len();
             for rec in parsed.records {
                 apply_prefix_wal_record(&mut state, rec);
             }
         }
-        Ok((
+        Ok(LoadedPrefixDiskState {
             state,
+            ckpt_disk_revision: ckpt_rev,
+            ckpt_xxh3,
             ckpt_len,
             wal_len,
             wal_records,
-            wal_valid_end,
+            _wal_valid_end: wal_valid_end,
             had_torn_tail,
-        ))
+            has_superseded_records,
+        })
     }
 
     fn load_from_store_locked(store: &MemoryPageStore) -> Result<Self> {
@@ -10766,10 +11057,10 @@ impl PrefixKvCacheIndex {
         let before_ckpt = file_identity_and_len(&target);
         #[cfg(unix)]
         let before_wal = file_identity_and_len(&wal_target);
-        let (mut state, _ckpt_len, _wal_len, wal_records, _valid_end, had_torn_tail) =
-            Self::load_state_from_store_locked(store)?;
+        let loaded = Self::load_state_from_store_locked(store)?;
+        let mut state = loaded.state;
         #[cfg(unix)]
-        if !had_torn_tail {
+        if !loaded.had_torn_tail && !loaded.has_superseded_records {
             if let Some((ckpt_id, ckpt_len)) = before_ckpt {
                 if file_identity_and_len(&target) == before_ckpt
                     && file_identity_and_len(&wal_target) == before_wal
@@ -10818,13 +11109,16 @@ impl PrefixKvCacheIndex {
                             *guard = Some(PrefixIndexDiskCache {
                                 ckpt_identity: ckpt_id,
                                 ckpt_len,
+                                ckpt_disk_revision: loaded.ckpt_disk_revision,
+                                ckpt_xxh3: loaded.ckpt_xxh3,
                                 wal_identity: wal_id,
                                 wal_len,
-                                wal_records,
+                                wal_records: loaded.wal_records,
                                 tombstone_count,
                                 disk_revision: state.disk_revision,
                                 last_writer_id: lw,
                                 last_writer_generation: state.last_writer_generation,
+                                last_writer_seq: state.seq,
                                 max_tombstone_rev: max_tomb,
                                 tombstone_horizon_rev: state.tombstone_horizon_disk_revision,
                                 max_foreign_tombstone_rev: max_foreign_tomb,
@@ -10838,9 +11132,8 @@ impl PrefixKvCacheIndex {
                 }
             }
         }
-        #[cfg(not(unix))]
-        let _ = (wal_records, had_torn_tail);
         let base_disk_revision = state.disk_revision;
+        let loaded_seq = state.seq;
         for entry in Arc::make_mut(&mut state.entries).values_mut() {
             entry.observed_disk_rev = base_disk_revision;
         }
@@ -10853,11 +11146,14 @@ impl PrefixKvCacheIndex {
             reconciled_disk_revision: base_disk_revision,
             loaded_disk_revision: Some(base_disk_revision),
             last_persisted_gen_by_store: Arc::new(Mutex::new(HashMap::new())),
+            last_persisted_seq_by_store: Arc::new(Mutex::new(HashMap::new())),
             local_revoked_prefix_keys: BTreeMap::new(),
             local_revoked_memories: BTreeMap::new(),
             local_revocations_pruned_gen: 0,
             recent_touched_keys: VecDeque::new(),
             recent_touched_floor_gen: 0,
+            recent_hit_keys: HashMap::new(),
+            recent_hit_floor_seq: loaded_seq,
         })
     }
 }
@@ -19493,7 +19789,8 @@ mod hybrid_composite_tests {
                 revision_id: 1,
                 valid_from_ts: 1,
                 constituents_valid: true,
-                exact_bundle_hash: None,
+                exact_bundle_hash: Some(hash_mkkv_exact_bundle(1, &[777])),
+                hybrid_revisions_digest: None,
             });
         }
         // Hold exclusive OS lock on `_mindfall_pages.lock` as a separate handle/process would.

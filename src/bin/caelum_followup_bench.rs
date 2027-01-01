@@ -1954,7 +1954,16 @@ fn verify_identical_outputs(before: &BenchReport, after: &BenchReport) {
             );
             assert_eq!(bq.execution_route, aq.execution_route);
             assert_eq!(bq.answer, aq.answer);
-            assert!(aq.exact_selection_match, "after did not match oracle");
+            assert!(
+                aq.exact_selection_match,
+                "after did not match oracle at N={} {}",
+                bp.n_pages, bq.query_type
+            );
+            assert!(
+                aq.all_iters_identical_page_ref,
+                "after had non-deterministic page selection across iterations at N={} {}",
+                bp.n_pages, bq.query_type
+            );
             b1_checked += 1;
         }
     }
@@ -1971,31 +1980,77 @@ fn verify_identical_outputs(before: &BenchReport, after: &BenchReport) {
         assert_eq!(bh.matched_page_ref, ah.matched_page_ref);
         assert!(ah.exact_match);
     }
+    let after_rec = &after.bottleneck2_prefix_index_wal.cold_recovery;
     assert_eq!(
         before
             .bottleneck2_prefix_index_wal
             .cold_recovery
             .recovered_entries,
-        after
-            .bottleneck2_prefix_index_wal
-            .cold_recovery
-            .recovered_entries
+        after_rec.recovered_entries
+    );
+    assert_eq!(after_rec.spot_checks_passed, after_rec.spot_checks_total);
+    assert!(
+        after_rec.corrupt_checkpoint_fails_closed,
+        "after corrupt checkpoint must fail closed"
     );
     assert_eq!(
-        after
-            .bottleneck2_prefix_index_wal
-            .cold_recovery
-            .spot_checks_passed,
-        after
-            .bottleneck2_prefix_index_wal
-            .cold_recovery
-            .spot_checks_total
+        after_rec.leftover_tmp_recovery_entries, after_rec.n_entries,
+        "after leftover .tmp recovery must preserve all entries"
     );
+    if after_rec.on_disk_wal_bytes > 0 {
+        assert!(
+            after_rec.torn_tail_wal_tested,
+            "after WAL torn-tail crash recovery must be exercised"
+        );
+        assert_eq!(
+            after_rec.torn_tail_wal_recovered_entries, after_rec.n_entries,
+            "after torn-tail WAL recovery must preserve all entries"
+        );
+        assert_eq!(
+            after_rec.mid_file_corrupt_wal_fails_closed,
+            Some(true),
+            "after mid-file corrupt WAL must fail closed"
+        );
+    }
     eprintln!(
         "[COMPARE] 100% IDENTICAL outputs verified across {b1_checked} MKKV hot-key cases, {} hybrid exact cases, and {} recovered prefix index entries!",
         after.bottleneck1_hybrid_exact.len(),
-        after.bottleneck2_prefix_index_wal.cold_recovery.recovered_entries
+        after_rec.recovered_entries
     );
+}
+
+fn verify_after_invariants(report: &BenchReport) {
+    for pt in &report.bottleneck1_mkkv_hotkey {
+        for q in &pt.queries {
+            assert!(
+                q.exact_selection_match,
+                "--phase after failed exact_selection_match at N={} {}: selected={} expected={}",
+                pt.n_pages, q.query_type, q.selected_page_ref, q.oracle_expected_page_ref
+            );
+            assert!(
+                q.all_iters_identical_page_ref,
+                "--phase after had non-deterministic page selection at N={} {}",
+                pt.n_pages, q.query_type
+            );
+        }
+    }
+    for h in &report.bottleneck1_hybrid_exact {
+        assert!(
+            h.exact_match,
+            "--phase after failed hybrid exact_match at N={}: matched={}",
+            h.n_pages, h.matched_page_ref
+        );
+    }
+    let rec = &report.bottleneck2_prefix_index_wal.cold_recovery;
+    assert_eq!(rec.recovered_entries, rec.n_entries);
+    assert_eq!(rec.spot_checks_passed, rec.spot_checks_total);
+    assert!(rec.corrupt_checkpoint_fails_closed);
+    assert_eq!(rec.leftover_tmp_recovery_entries, rec.n_entries);
+    if rec.on_disk_wal_bytes > 0 {
+        assert!(rec.torn_tail_wal_tested);
+        assert_eq!(rec.torn_tail_wal_recovered_entries, rec.n_entries);
+        assert_eq!(rec.mid_file_corrupt_wal_fails_closed, Some(true));
+    }
 }
 
 fn main() {
@@ -2075,6 +2130,10 @@ fn main() {
         bottleneck1_hybrid_exact: b1_hybrid,
         bottleneck2_prefix_index_wal: b2,
     };
+
+    if report.phase == "after" {
+        verify_after_invariants(&report);
+    }
 
     if let Some(ref before_path) = compare_before {
         let before_bytes = fs::read(before_path).expect("read before.json");
