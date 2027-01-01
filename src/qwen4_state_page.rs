@@ -316,7 +316,7 @@ impl Qwen4Header {
         Ok(())
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != MHSP_FIXED_HEADER_BYTES {
             return Err(MindfallError::Validation(format!(
                 "MHSP family header must be {MHSP_FIXED_HEADER_BYTES} bytes, got {}",

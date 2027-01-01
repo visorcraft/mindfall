@@ -352,27 +352,31 @@ impl HybridEnvelope {
         Ok(())
     }
 
-    /// Decode and fully validate the envelope prefix of `bytes`.
+    /// Decode and fully validate the 152-byte envelope prefix of `bytes`.
     ///
     /// Requires `bytes.len() == header_bytes + payload_bytes` and `<= 256 MiB`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < HYBRID_ENVELOPE_BYTES {
+        Self::decode_prefix(bytes, bytes.len())
+    }
+
+    /// Decode and validate the 152-byte envelope from `prefix` against the full on-disk/wire
+    /// `total_len` without buffering the full payload in RAM (O(1) RAM).
+    pub fn decode_prefix(prefix: &[u8], total_len: usize) -> Result<Self> {
+        if prefix.len() < HYBRID_ENVELOPE_BYTES || total_len < HYBRID_ENVELOPE_BYTES {
             return Err(MindfallError::Validation(format!(
-                "hybrid-state page truncated: {} bytes < {HYBRID_ENVELOPE_BYTES} byte envelope",
-                bytes.len()
+                "hybrid-state page truncated: {total_len} bytes < {HYBRID_ENVELOPE_BYTES} byte envelope"
             )));
         }
-        if bytes.len() > MAX_HYBRID_PAGE_BYTES {
+        if total_len > MAX_HYBRID_PAGE_BYTES {
             return Err(MindfallError::Validation(format!(
-                "hybrid-state page {} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling",
-                bytes.len()
+                "hybrid-state page {total_len} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
             )));
         }
         let mut magic = [0u8; 4];
-        magic.copy_from_slice(&bytes[0..4]);
+        magic.copy_from_slice(&prefix[0..4]);
         let fp = |offset: usize| -> Result<[u8; HYBRID_FINGERPRINT_BYTES]> {
             let mut out = [0u8; HYBRID_FINGERPRINT_BYTES];
-            let slice = bytes
+            let slice = prefix
                 .get(offset..offset + HYBRID_FINGERPRINT_BYTES)
                 .ok_or_else(|| {
                     MindfallError::Validation("hybrid-state envelope fingerprint truncated".into())
@@ -382,12 +386,12 @@ impl HybridEnvelope {
         };
         let env = Self {
             magic,
-            version: read_u16(bytes, 4)?,
-            flags: read_u16(bytes, 6)?,
-            header_bytes: read_u32(bytes, 8)?,
-            payload_bytes: read_u32(bytes, 12)?,
-            n_pos: read_u32(bytes, 16)?,
-            tmax: read_u32(bytes, 20)?,
+            version: read_u16(prefix, 4)?,
+            flags: read_u16(prefix, 6)?,
+            header_bytes: read_u32(prefix, 8)?,
+            payload_bytes: read_u32(prefix, 12)?,
+            n_pos: read_u32(prefix, 16)?,
+            tmax: read_u32(prefix, 20)?,
             model_fingerprint: fp(24)?,
             tokenizer_fingerprint: fp(56)?,
             adapter_fingerprint: fp(88)?,
@@ -395,10 +399,9 @@ impl HybridEnvelope {
         };
         env.validate()?;
         let total = env.declared_total_bytes()?;
-        if total != bytes.len() {
+        if total != total_len {
             return Err(MindfallError::Validation(format!(
-                "hybrid-state page size mismatch: declared {total} bytes, got {}",
-                bytes.len()
+                "hybrid-state page size mismatch: declared {total} bytes, got {total_len}"
             )));
         }
         Ok(env)

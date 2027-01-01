@@ -203,6 +203,9 @@ fn print_usage() {
         "  --async-compile-drop-oldest     Evict oldest queued compile job when queue is full (default: reject)"
     );
     println!(
+        "  --async-compile-prewarm-only    Explicitly opt in to background page prewarming when --max-concurrent-turns > 1 disables live KV injection"
+    );
+    println!(
         "  --kv-expected-model-fp <FP> Expected model fingerprint for --kv-page-dir auto-resolution"
     );
     println!(
@@ -623,6 +626,7 @@ struct CliArgs {
     async_compile_endpoint: Option<String>,
     async_compile_queue_cap: usize,
     async_compile_drop_oldest: bool,
+    async_compile_prewarm_only: bool,
     api_key: Option<String>,
     allow_writes: bool,
     allow_retire: bool,
@@ -791,6 +795,7 @@ where
         async_compile_endpoint: None,
         async_compile_queue_cap: mindfall::async_page_compile::DEFAULT_ASYNC_COMPILE_QUEUE_CAP,
         async_compile_drop_oldest: false,
+        async_compile_prewarm_only: false,
         api_key: std::env::var("MINDFALL_API_KEY")
             .ok()
             .filter(|v| !v.is_empty()),
@@ -1721,6 +1726,9 @@ where
             }
             "--async-compile-drop-oldest" => {
                 cli.async_compile_drop_oldest = true;
+            }
+            "--async-compile-prewarm-only" => {
+                cli.async_compile_prewarm_only = true;
             }
             "--api-key" => {
                 let v = args.next().ok_or("--api-key requires a secret value")?;
@@ -4557,6 +4565,29 @@ fn serve_http_proxy_listener<B: LlamaBackend + 'static>(
                                     serde_json::to_value(async_compile)
                                         .unwrap_or(serde_json::Value::Null);
                             }
+                            resp_json["mindfall_backend_injection_confirmation"] =
+                                serde_json::to_value(out.backend_injection_confirmation)
+                                    .unwrap_or(serde_json::Value::Null);
+                            if let Some(ref pref) = out.injected_page_ref {
+                                resp_json["mindfall_injected_page_ref"] =
+                                    serde_json::Value::String(pref.clone());
+                            }
+                            if let Some(ref pfmt) = out.injected_page_format {
+                                resp_json["mindfall_injected_page_format"] =
+                                    serde_json::Value::String(pfmt.clone());
+                            }
+                            if !out.desired_evidence_ids.is_empty() {
+                                resp_json["mindfall_desired_evidence_ids"] =
+                                    serde_json::json!(out.desired_evidence_ids);
+                            }
+                            if !out.selected_evidence_ids.is_empty() {
+                                resp_json["mindfall_selected_evidence_ids"] =
+                                    serde_json::json!(out.selected_evidence_ids);
+                            }
+                            if out.partial_page_hit {
+                                resp_json["mindfall_partial_page_hit"] =
+                                    serde_json::Value::Bool(true);
+                            }
                             write_http_json(&mut stream, "200 OK", &resp_json.to_string());
                         }
                         Err(e) => {
@@ -5139,6 +5170,7 @@ fn main() {
             || cli.max_mcp_inflight != DEFAULT_MAX_MCP_INFLIGHT
             || cli.async_compile_pages
             || cli.async_compile_endpoint.is_some()
+            || cli.async_compile_prewarm_only
         {
             eprintln!(
                 "error: --mcp-connect is a thin stdio bridge and cannot be combined with --db, --mcp, --mcp-socket, --serve, --allow-writes, concurrency/pool flags, repo sync, or backend flags"
@@ -5165,9 +5197,16 @@ fn main() {
     if cli.mcp_socket.is_some()
         && cli.serve.is_none()
         && !cli.allow_writes
-        && (cli.async_compile_pages || cli.async_compile_endpoint.is_some())
+        && (cli.async_compile_pages
+            || cli.async_compile_endpoint.is_some()
+            || cli.async_compile_prewarm_only)
     {
         eprintln!("error: --async-compile-pages is disabled in read-only --mcp-socket mode without --allow-writes");
+        process::exit(2);
+    }
+
+    if cli.async_compile_prewarm_only && !cli.async_compile_pages {
+        eprintln!("error: --async-compile-prewarm-only requires --async-compile-pages");
         process::exit(2);
     }
 
@@ -5255,7 +5294,8 @@ fn main() {
             || cli.query_media.is_some()
             || cli.route_shards.is_some()
             || cli.async_compile_pages
-            || cli.async_compile_endpoint.is_some())
+            || cli.async_compile_endpoint.is_some()
+            || cli.async_compile_prewarm_only)
     {
         eprintln!(
             "error: --mcp cannot be combined with page/MongrelKV/cartridge/evidence/qualify/bridge/media/routing CLI flags (stdout must remain pure JSON-RPC 2.0)"
@@ -6821,6 +6861,30 @@ fn main() {
     }
 
     let service_turn_ids = Arc::new(TurnIdAllocator::new());
+    let effective_use_bm25 =
+        cli.enable_bm25 || cli.bm25_weight.is_some_and(|w| w > 0.0) || cli.bm25_lexical_gate;
+    let hybrid_search = mindfall::protocol::HybridSearchOptions {
+        dense_weight: cli.dense_weight,
+        sparse_weight: cli.sparse_weight,
+        bm25_weight: cli.bm25_weight,
+        bm25_lexical_gate: cli.bm25_lexical_gate,
+    };
+    let build_mcp_cfg = || McpServerConfig {
+        tenant_id: cli.tenant_id,
+        default_repo_id: cli.repo_id,
+        allow_writes: cli.allow_writes,
+        allow_retire: cli.allow_retire && cli.allow_writes,
+        now_ns: if cli.use_wall_clock {
+            None
+        } else {
+            Some(cli.now_ns)
+        },
+        guarded_supersede: cli.guarded_supersede,
+        use_bm25: effective_use_bm25,
+        hybrid_search,
+        source_first_pack: cli.source_first_pack,
+        source_first_budget_chars: cli.source_first_budget,
+    };
 
     if cli.mcp {
         let mcp_ledger = if cli.allow_writes {
@@ -6846,18 +6910,7 @@ fn main() {
             embedder: embedder.clone(),
             embed_cache_stats: embed_cache_stats_fn.clone(),
             turn_ledger: mcp_ledger,
-            config: McpServerConfig {
-                tenant_id: cli.tenant_id,
-                default_repo_id: cli.repo_id,
-                allow_writes: cli.allow_writes,
-                allow_retire: cli.allow_retire && cli.allow_writes,
-                now_ns: if cli.use_wall_clock {
-                    None
-                } else {
-                    Some(cli.now_ns)
-                },
-                guarded_supersede: cli.guarded_supersede,
-            },
+            config: build_mcp_cfg(),
         };
         let stdin = io::stdin();
         let stdout = io::stdout();
@@ -6906,18 +6959,7 @@ fn main() {
                 .with_embed_cache_stats(embed_cache_stats_fn.clone())
                 .with_turn_ledger(mcp_ledger)
                 .with_turn_ids(Arc::clone(&service_turn_ids));
-            let mcp_cfg = McpServerConfig {
-                tenant_id: cli.tenant_id,
-                default_repo_id: cli.repo_id,
-                allow_writes: cli.allow_writes,
-                allow_retire: cli.allow_retire && cli.allow_writes,
-                now_ns: if cli.use_wall_clock {
-                    None
-                } else {
-                    Some(cli.now_ns)
-                },
-                guarded_supersede: cli.guarded_supersede,
-            };
+            let mcp_cfg = build_mcp_cfg();
             let sock_cfg = McpSocketConfig {
                 socket_path: sock_path.clone(),
                 max_clients: cli.max_mcp_clients,
@@ -6953,15 +6995,6 @@ fn main() {
             }
         }
     }
-
-    let effective_use_bm25 =
-        cli.enable_bm25 || cli.bm25_weight.is_some_and(|w| w > 0.0) || cli.bm25_lexical_gate;
-    let hybrid_search = mindfall::protocol::HybridSearchOptions {
-        dense_weight: cli.dense_weight,
-        sparse_weight: cli.sparse_weight,
-        bm25_weight: cli.bm25_weight,
-        bm25_lexical_gate: cli.bm25_lexical_gate,
-    };
 
     if cli.canary {
         let questions: Vec<CanaryQuestion> = if let Some(ref path) = cli.canary_file {
@@ -7228,7 +7261,7 @@ fn main() {
         None => None,
     };
 
-    let cfg = RuntimeConfig {
+    let mut cfg = RuntimeConfig {
         tenant_id: cli.tenant_id,
         default_repo_id: cli.repo_id,
         now_ns: cli.now_ns,
@@ -7312,7 +7345,26 @@ fn main() {
     let kv_page_ref = kv_attachments.page_ref;
     let _kv_temp_guard = kv_attachments._temp_guard;
 
-    let async_page_compiler = if cli.async_compile_pages {
+    let effective_async_compile_pages = if cli.async_compile_pages && cli.max_concurrent_turns > 1 {
+        if cli.async_compile_prewarm_only {
+            eprintln!(
+                "[mindfall_runtime] info: --async-compile-prewarm-only enabled for multi-slot serving (--max-concurrent-turns={}); compiled pages are prewarmed on disk for single-slot consumers while live multi-slot KV injection stays disabled",
+                cli.max_concurrent_turns
+            );
+            true
+        } else {
+            eprintln!(
+                "[mindfall_runtime] warning: skipping --async-compile-pages because --max-concurrent-turns={} disables automatic KV/hybrid page injection (pass --async-compile-prewarm-only to explicitly prewarm pages for a separate single-slot consumer)",
+                cli.max_concurrent_turns
+            );
+            false
+        }
+    } else {
+        cli.async_compile_pages
+    };
+    cfg.async_compile_pages = effective_async_compile_pages;
+
+    let async_page_compiler = if effective_async_compile_pages {
         let endpoint_url = if let Some(ref explicit) = cli.async_compile_endpoint {
             explicit.clone()
         } else if let Some(ref addr) = cli.tripi_server {
@@ -7431,18 +7483,7 @@ fn main() {
     let _mcp_socket_guard: Option<McpSocketServerHandle> = if let Some(ref sock_path) =
         cli.mcp_socket
     {
-        let mcp_cfg = McpServerConfig {
-            tenant_id: cli.tenant_id,
-            default_repo_id: cli.repo_id,
-            allow_writes: cli.allow_writes,
-            allow_retire: cli.allow_retire && cli.allow_writes,
-            now_ns: if cli.use_wall_clock {
-                None
-            } else {
-                Some(cli.now_ns)
-            },
-            guarded_supersede: cli.guarded_supersede,
-        };
+        let mcp_cfg = build_mcp_cfg();
         let sock_cfg = McpSocketConfig {
             socket_path: sock_path.clone(),
             max_clients: cli.max_mcp_clients,

@@ -3660,6 +3660,25 @@ pub fn dequantize_mongrel_kv_bytes_to_f32(
     if min_tensor_elems == usize::MAX {
         min_tensor_elems = 0;
     }
+    let max_decoded_bytes = resolve_max_mongrel_kv_decoded_bytes()?;
+    let mut total_decoded_bytes = 0usize;
+    for &(_, _, _, _, _, n_el) in &tasks {
+        let tensor_bytes = n_el
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                MindfallError::Validation("MongrelKV decoded FP32 tensor byte size overflow".into())
+            })?;
+        total_decoded_bytes = total_decoded_bytes
+            .checked_add(tensor_bytes)
+            .ok_or_else(|| {
+                MindfallError::Validation("MongrelKV aggregate decoded byte size overflow".into())
+            })?;
+    }
+    if total_decoded_bytes > max_decoded_bytes {
+        return Err(MindfallError::Validation(format!(
+            "MongrelKV aggregate decoded FP32 size ({total_decoded_bytes} B) exceeds ceiling ({max_decoded_bytes} B)"
+        )));
+    }
 
     if meta.n_layers <= 1 || min_tensor_elems < 65_536 {
         let mut layers_k = vec![Vec::new(); meta.n_layers];
@@ -3989,6 +4008,224 @@ pub fn plan_authorized_kv_injection(
         system_tokens,
         query_tokens,
     )
+}
+
+/// Lightweight filesystem stat fingerprint for a single page artifact file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageFileStatFingerprint {
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Stat snapshot across the three files of a published page (`manifest`, `raw`, `lat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageArtifactStatSnapshot {
+    pub manifest: Option<PageFileStatFingerprint>,
+    pub raw: Option<PageFileStatFingerprint>,
+    pub lat: Option<PageFileStatFingerprint>,
+}
+
+impl PageArtifactStatSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.manifest.is_none() && self.raw.is_none() && self.lat.is_none()
+    }
+
+    pub fn total_payload_bytes(&self) -> u64 {
+        self.raw
+            .map_or(0, |s| s.len)
+            .saturating_add(self.lat.map_or(0, |s| s.len))
+    }
+}
+
+/// Outcome of probing a previously completed page on disk for reuse/deduplication.
+#[derive(Debug)]
+pub enum CompletedPageProbe {
+    /// On-disk artifact verified intact (manifest, headers, and digests/stat-fingerprint valid).
+    Intact {
+        manifest: Box<MemoryPageManifest>,
+        stat: PageArtifactStatSnapshot,
+    },
+    /// On-disk artifact is missing or provably corrupt/incomplete and eligible for safe recovery.
+    CorruptOrIncomplete,
+    /// Non-destructive failure (lowered policy byte cap, rotated/mismatched HMAC key, or
+    /// transient OS/IO error): caller must fail closed WITHOUT deleting files.
+    NonDestructiveError(String),
+}
+
+fn stat_optional_file(path: &Path) -> Result<Option<PageFileStatFingerprint>> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(MindfallError::Runtime(format!(
+                "stat {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Some(PageFileStatFingerprint {
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let (mtime_sec, mtime_nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        Ok(Some(PageFileStatFingerprint {
+            len: meta.len(),
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            dev: 0,
+            ino: 0,
+        }))
+    }
+}
+
+fn read_bounded_optional_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(MindfallError::Runtime(format!(
+                "open {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", path.display())))?;
+    if buf.len() > max_bytes {
+        return Err(MindfallError::Validation(format!(
+            "file {} exceeds size limit {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(Some(buf))
+}
+
+#[derive(Debug)]
+enum OnDiskPageIntegrityError {
+    /// Provably corrupt or incomplete artifact (ONLY variant eligible for quarantine).
+    CorruptOrIncomplete,
+    /// Existing valid file exceeds the currently configured byte cap (NEVER delete!).
+    PolicyCapExceeded(String),
+    /// Manifest HMAC failed verification under the active key (NEVER delete!).
+    AuthMismatch(String),
+    /// Transient OS/IO failure (`EIO`/`EMFILE`/`EACCES`, NEVER delete!).
+    TransientIo(MindfallError),
+}
+
+/// Maximum total payload size for which `enqueue()` runs inline streaming SHA-256 even when
+/// file stat fingerprints are unchanged; larger pages (`> 16 MiB`) with unchanged stat use
+/// O(1)-RAM header/manifest validation on the caller thread.
+const ENQUEUE_INLINE_STREAM_VERIFY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Raw payload ceiling aligned with `load_verified_for_cartridge` (1 GiB).
+const MAX_INTEGRITY_RAW_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn verify_manifest_matches_hybrid_envelope(
+    manifest: &MemoryPageManifest,
+    envelope: &HybridEnvelope,
+    declared_family: HybridFamily,
+    magic_family: HybridFamily,
+) -> Result<()> {
+    if declared_family != magic_family {
+        return Err(MindfallError::Validation(format!(
+            "page {} declares family {} but its .lat magic is {}",
+            manifest.payload_reference,
+            declared_family.as_str(),
+            magic_family.as_str()
+        )));
+    }
+    let _ = envelope.recurrent_quant()?;
+    if let Some(n_pos) = manifest.n_pos {
+        if n_pos != envelope.n_pos {
+            return Err(MindfallError::Validation(format!(
+                "page {} manifest n_pos {n_pos} != page header {}",
+                manifest.payload_reference, envelope.n_pos
+            )));
+        }
+    }
+    if let Some(tmax) = manifest.tmax {
+        if tmax != envelope.tmax {
+            return Err(MindfallError::Validation(format!(
+                "page {} manifest tmax {tmax} != page header {}",
+                manifest.payload_reference, envelope.tmax
+            )));
+        }
+    }
+    if let Some(ref prefix) = manifest.prefix_token_sha256 {
+        let hex = digest_to_hex(&envelope.prefix_token_sha256);
+        if !prefix.eq_ignore_ascii_case(&hex) {
+            return Err(MindfallError::Validation(format!(
+                "page {} manifest prefix_token_sha256 does not match the page header",
+                manifest.payload_reference
+            )));
+        }
+    }
+    let env_model_hex = digest_to_hex(&envelope.model_fingerprint);
+    if !manifest
+        .model_fingerprint
+        .eq_ignore_ascii_case(&env_model_hex)
+    {
+        return Err(MindfallError::Validation(format!(
+            "page {} manifest model_fingerprint '{}' != hybrid envelope '{env_model_hex}'",
+            manifest.payload_reference, manifest.model_fingerprint
+        )));
+    }
+    let env_tok_hex = digest_to_hex(&envelope.tokenizer_fingerprint);
+    if !manifest
+        .tokenizer_fingerprint
+        .eq_ignore_ascii_case(&env_tok_hex)
+    {
+        return Err(MindfallError::Validation(format!(
+            "page {} manifest tokenizer_fingerprint '{}' != hybrid envelope '{env_tok_hex}'",
+            manifest.payload_reference, manifest.tokenizer_fingerprint
+        )));
+    }
+    let env_adapter_hex = digest_to_hex(&envelope.adapter_fingerprint);
+    let env_adapter_zero = envelope.adapter_fingerprint.iter().all(|&b| b == 0);
+    match manifest.adapter_fingerprint.as_deref() {
+        Some(a) => {
+            if !a.eq_ignore_ascii_case(&env_adapter_hex) {
+                return Err(MindfallError::Validation(format!(
+                    "page {} manifest adapter_fingerprint '{a}' != hybrid envelope '{env_adapter_hex}'",
+                    manifest.payload_reference
+                )));
+            }
+        }
+        None => {
+            if !env_adapter_zero {
+                return Err(MindfallError::Validation(format!(
+                    "page {} manifest omits adapter_fingerprint but hybrid envelope carries '{env_adapter_hex}'",
+                    manifest.payload_reference
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
@@ -4552,13 +4789,480 @@ impl MemoryPageStore {
             )));
         }
 
+        let json = serde_json::to_vec_pretty(manifest)?;
+        if json.len() > MAX_MANIFEST_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "page {} serialized manifest ({} bytes) exceeds limit {MAX_MANIFEST_BYTES} bytes",
+                manifest.payload_reference,
+                json.len()
+            )));
+        }
+
         Self::write_atomic(&raw_path, &payload.raw_bytes)?;
         if let Some(ref latent) = payload.latent_blob {
             Self::write_atomic(&lat_path, latent)?;
         }
-        let json = serde_json::to_vec_pretty(manifest)?;
         Self::write_atomic(&man_path, &json)?;
         Ok(())
+    }
+
+    /// Return `true` iff `page_ref` is a valid safe reference whose `.manifest.json` file
+    /// currently exists on disk.
+    pub fn manifest_exists(&self, page_ref: &str) -> bool {
+        if validate_safe_ref(page_ref).is_err() {
+            return false;
+        }
+        self.root
+            .join(format!("{page_ref}.manifest.json"))
+            .is_file()
+    }
+
+    /// Quarantine and remove a newly published artifact whose scope epoch raced stale during
+    /// disk publication before it was registered into any live session or prefix index.
+    pub fn quarantine_raced_page(&self, page_ref: &str) -> Result<()> {
+        validate_safe_ref(page_ref)?;
+        let _lock = self.acquire_page_store_lock()?;
+        for ext in ["manifest.json", "lat", "raw"] {
+            let p = self.root.join(format!("{page_ref}.{ext}"));
+            match fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(MindfallError::Runtime(format!(
+                        "quarantine remove {}: {e}",
+                        p.display()
+                    )));
+                }
+            }
+        }
+        let dir_f = fs::File::open(&self.root).map_err(|e| {
+            MindfallError::Runtime(format!("open page store dir {}: {e}", self.root.display()))
+        })?;
+        dir_f.sync_all().map_err(|e| {
+            MindfallError::Runtime(format!("sync page store dir {}: {e}", self.root.display()))
+        })?;
+        Ok(())
+    }
+
+    /// Capture filesystem stat fingerprints for `{page_ref}.{manifest.json,raw,lat}`.
+    pub fn stat_page_artifact(&self, page_ref: &str) -> Result<PageArtifactStatSnapshot> {
+        validate_safe_ref(page_ref)?;
+        Ok(PageArtifactStatSnapshot {
+            manifest: stat_optional_file(&self.root.join(format!("{page_ref}.manifest.json")))?,
+            raw: stat_optional_file(&self.root.join(format!("{page_ref}.raw")))?,
+            lat: stat_optional_file(&self.root.join(format!("{page_ref}.lat")))?,
+        })
+    }
+
+    fn verify_manifest_and_lat_headers_only(
+        &self,
+        page_ref: &str,
+        stat: &PageArtifactStatSnapshot,
+        hmac_key: Option<&[u8]>,
+    ) -> std::result::Result<(MemoryPageManifest, bool, bool, u64), OnDiskPageIntegrityError> {
+        let Some(man_fp) = stat.manifest else {
+            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+        };
+        if man_fp.len > MAX_MANIFEST_BYTES as u64 {
+            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+        }
+        let man_path = self.root.join(format!("{page_ref}.manifest.json"));
+        let man_bytes = match read_bounded_optional_file(&man_path, MAX_MANIFEST_BYTES) {
+            Ok(Some(b)) => b,
+            Ok(None) | Err(MindfallError::Validation(_)) => {
+                return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+            }
+            Err(err) => return Err(OnDiskPageIntegrityError::TransientIo(err)),
+        };
+        let manifest: MemoryPageManifest = serde_json::from_slice(&man_bytes)
+            .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+        if manifest.payload_reference != page_ref {
+            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+        }
+        if let Some(key) = hmac_key {
+            manifest
+                .verify_hmac(key)
+                .map_err(|e| OnDiskPageIntegrityError::AuthMismatch(e.to_string()))?;
+        }
+
+        let Some(raw_fp) = stat.raw else {
+            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+        };
+        if raw_fp.len > MAX_INTEGRITY_RAW_BYTES {
+            return Err(OnDiskPageIntegrityError::PolicyCapExceeded(format!(
+                "page '{page_ref}' .raw size ({} B) exceeds configured limit ({MAX_INTEGRITY_RAW_BYTES} B)",
+                raw_fp.len
+            )));
+        }
+
+        let is_hybrid = manifest.hybrid_family().is_some();
+        let is_mkkv = manifest.representation_kind == "mongrel_kv";
+        let max_lat_bytes = if is_hybrid {
+            crate::hybrid_state_page::MAX_HYBRID_PAGE_BYTES as u64
+        } else {
+            resolve_max_mongrel_kv_blob_bytes().map_err(OnDiskPageIntegrityError::TransientIo)?
+                as u64
+        };
+
+        if stat.lat.is_some() && !is_hybrid && !is_mkkv {
+            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+        }
+        if (is_hybrid || is_mkkv) && stat.lat.is_none() {
+            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+        }
+
+        if let Some(lat_fp) = stat.lat {
+            if lat_fp.len > max_lat_bytes {
+                return Err(OnDiskPageIntegrityError::PolicyCapExceeded(format!(
+                    "page '{page_ref}' .lat size ({} B) exceeds configured cap ({max_lat_bytes} B)",
+                    lat_fp.len
+                )));
+            }
+            if is_mkkv {
+                let max_lat_usize = usize::try_from(max_lat_bytes).map_err(|_| {
+                    OnDiskPageIntegrityError::PolicyCapExceeded(format!(
+                        "page '{page_ref}' configured .lat cap overflows usize"
+                    ))
+                })?;
+                let (meta, _) =
+                    match self.inspect_latent_metadata_with_len_and_cap(page_ref, max_lat_usize) {
+                        Ok(v) => v,
+                        Err(MindfallError::Runtime(msg)) => {
+                            return Err(OnDiskPageIntegrityError::TransientIo(
+                                MindfallError::Runtime(msg),
+                            ));
+                        }
+                        Err(MindfallError::Validation(msg)) if msg.contains("exceeds limit") => {
+                            return Err(OnDiskPageIntegrityError::PolicyCapExceeded(msg));
+                        }
+                        Err(_) => {
+                            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+                        }
+                    };
+                verify_manifest_matches_mongrel_kv_metadata(&manifest, &meta)
+                    .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+            } else if is_hybrid {
+                manifest
+                    .validate_composite_schema()
+                    .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                let declared = manifest
+                    .hybrid_family()
+                    .ok_or(OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                let lat_path = self.root.join(format!("{page_ref}.lat"));
+                let mut lat_f = match fs::File::open(&lat_path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+                    }
+                    Err(e) => {
+                        return Err(OnDiskPageIntegrityError::TransientIo(
+                            MindfallError::Runtime(format!("open {}: {e}", lat_path.display())),
+                        ));
+                    }
+                };
+                let mut prefix = [0u8; crate::hybrid_state_page::HYBRID_ENVELOPE_BYTES];
+                match lat_f.read_exact(&mut prefix) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+                    }
+                    Err(e) => {
+                        return Err(OnDiskPageIntegrityError::TransientIo(
+                            MindfallError::Runtime(format!("read {}: {e}", lat_path.display())),
+                        ));
+                    }
+                }
+                let magic_family = detect_hybrid_family(&prefix)
+                    .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                let lat_len_usize = usize::try_from(lat_fp.len).map_err(|_| {
+                    OnDiskPageIntegrityError::PolicyCapExceeded(format!(
+                        "page '{page_ref}' .lat length overflows usize"
+                    ))
+                })?;
+                let envelope = HybridEnvelope::decode_prefix(&prefix, lat_len_usize)
+                    .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                verify_manifest_matches_hybrid_envelope(
+                    &manifest,
+                    &envelope,
+                    declared,
+                    magic_family,
+                )
+                .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                // Also validate the fixed-size inner Qwen4/Cascade header (~58–76 bytes) right
+                // after the 152-byte envelope so malformed topology/reserved bytes never pass
+                // header-only validation (strictly O(1) RAM, zero tensor decoding).
+                let inner_hdr_len = (envelope.header_bytes as usize)
+                    .checked_sub(crate::hybrid_state_page::HYBRID_ENVELOPE_BYTES)
+                    .ok_or(OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                if inner_hdr_len > 4096 {
+                    return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+                }
+                let mut inner_hdr = vec![0u8; inner_hdr_len];
+                match lat_f.read_exact(&mut inner_hdr) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+                    }
+                    Err(e) => {
+                        return Err(OnDiskPageIntegrityError::TransientIo(
+                            MindfallError::Runtime(format!("read {}: {e}", lat_path.display())),
+                        ));
+                    }
+                }
+                match magic_family {
+                    HybridFamily::Qwen4 => {
+                        crate::qwen4_state_page::Qwen4Header::decode(&inner_hdr)
+                            .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                    }
+                    HybridFamily::Cascade => {
+                        crate::cascade_state_page::CascadeHeader::decode(&inner_hdr)
+                            .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                    }
+                }
+            }
+        }
+
+        Ok((manifest, is_hybrid, is_mkkv, max_lat_bytes))
+    }
+
+    fn verify_on_disk_page_integrity(
+        &self,
+        page_ref: &str,
+        hmac_key: Option<&[u8]>,
+    ) -> std::result::Result<(MemoryPageManifest, PageArtifactStatSnapshot), OnDiskPageIntegrityError>
+    {
+        validate_safe_ref(page_ref).map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+        let stat = self
+            .stat_page_artifact(page_ref)
+            .map_err(OnDiskPageIntegrityError::TransientIo)?;
+        let (manifest, _is_hybrid, _is_mkkv, max_lat_bytes) =
+            self.verify_manifest_and_lat_headers_only(page_ref, &stat, hmac_key)?;
+
+        // Stream `.raw` and `.lat` using a fixed 64 KiB buffer (O(1) RAM regardless of 1–3 GiB
+        // page size) to verify `content_hash` and `compute_combined_checksum`.
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut raw_hasher = Sha256::new();
+        let mut combined_hasher = Sha256::new();
+
+        let raw_path = self.root.join(format!("{page_ref}.raw"));
+        let mut raw_f = match fs::File::open(&raw_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+            }
+            Err(e) => {
+                return Err(OnDiskPageIntegrityError::TransientIo(
+                    MindfallError::Runtime(format!("open {}: {e}", raw_path.display())),
+                ));
+            }
+        };
+        let mut raw_seen = 0u64;
+        loop {
+            let n = raw_f.read(&mut buf).map_err(|e| {
+                OnDiskPageIntegrityError::TransientIo(MindfallError::Runtime(format!(
+                    "read {}: {e}",
+                    raw_path.display()
+                )))
+            })?;
+            if n == 0 {
+                break;
+            }
+            raw_seen = raw_seen.saturating_add(n as u64);
+            if raw_seen > MAX_INTEGRITY_RAW_BYTES {
+                return Err(OnDiskPageIntegrityError::PolicyCapExceeded(format!(
+                    "page '{page_ref}' .raw grew past configured limit ({MAX_INTEGRITY_RAW_BYTES} B)"
+                )));
+            }
+            raw_hasher.update(&buf[..n]);
+            combined_hasher.update(&buf[..n]);
+        }
+        if digest_to_hex(&raw_hasher.finalize()) != manifest.content_hash {
+            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+        }
+
+        if stat.lat.is_some() {
+            combined_hasher.update([0x01]);
+            let lat_path = self.root.join(format!("{page_ref}.lat"));
+            let mut lat_f = match fs::File::open(&lat_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+                }
+                Err(e) => {
+                    return Err(OnDiskPageIntegrityError::TransientIo(
+                        MindfallError::Runtime(format!("open {}: {e}", lat_path.display())),
+                    ));
+                }
+            };
+            let mut lat_seen = 0u64;
+            loop {
+                let n = lat_f.read(&mut buf).map_err(|e| {
+                    OnDiskPageIntegrityError::TransientIo(MindfallError::Runtime(format!(
+                        "read {}: {e}",
+                        lat_path.display()
+                    )))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                lat_seen = lat_seen.saturating_add(n as u64);
+                if lat_seen > max_lat_bytes {
+                    return Err(OnDiskPageIntegrityError::PolicyCapExceeded(format!(
+                        "page '{page_ref}' .lat grew past configured cap ({max_lat_bytes} B)"
+                    )));
+                }
+                combined_hasher.update(&buf[..n]);
+            }
+        } else {
+            combined_hasher.update([0x00]);
+        }
+
+        if digest_to_hex(&combined_hasher.finalize()) != manifest.checksum {
+            return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+        }
+
+        Ok((manifest, stat))
+    }
+
+    /// Probe a previously completed page on disk for deduplication/reuse with O(1) RAM:
+    /// - For large pages (`> 16 MiB`) whose stat snapshot is unchanged since completion,
+    ///   validates manifest JSON, HMAC, policy caps, and wire headers without synchronously
+    ///   hashing multi-GiB `.lat` files on the caller thread.
+    /// - For small pages (`<= 16 MiB`) or whenever file stat fingerprints changed, streams
+    ///   SHA-256 verification using a fixed 64 KiB buffer.
+    /// - Distinguishes provably corrupt/incomplete files from non-destructive errors
+    ///   (`PolicyCapExceeded`, `AuthMismatch`, `TransientIo`).
+    pub fn verify_completed_page(
+        &self,
+        page_ref: &str,
+        cached_stat: Option<&PageArtifactStatSnapshot>,
+        hmac_key: Option<&[u8]>,
+    ) -> CompletedPageProbe {
+        if let Err(e) = validate_safe_ref(page_ref) {
+            return CompletedPageProbe::NonDestructiveError(e.to_string());
+        }
+        let cur_stat = match self.stat_page_artifact(page_ref) {
+            Ok(s) => s,
+            Err(err) => return CompletedPageProbe::NonDestructiveError(err.to_string()),
+        };
+        if cur_stat.manifest.is_none() || cur_stat.raw.is_none() {
+            return CompletedPageProbe::CorruptOrIncomplete;
+        }
+        let use_fast_header_path = cached_stat == Some(&cur_stat)
+            && cur_stat.total_payload_bytes() > ENQUEUE_INLINE_STREAM_VERIFY_MAX_BYTES;
+        if use_fast_header_path {
+            match self.verify_manifest_and_lat_headers_only(page_ref, &cur_stat, hmac_key) {
+                Ok((manifest, _, _, _)) => CompletedPageProbe::Intact {
+                    manifest: Box::new(manifest),
+                    stat: cur_stat,
+                },
+                Err(OnDiskPageIntegrityError::CorruptOrIncomplete) => {
+                    CompletedPageProbe::CorruptOrIncomplete
+                }
+                Err(
+                    OnDiskPageIntegrityError::PolicyCapExceeded(msg)
+                    | OnDiskPageIntegrityError::AuthMismatch(msg),
+                ) => CompletedPageProbe::NonDestructiveError(msg),
+                Err(OnDiskPageIntegrityError::TransientIo(err)) => {
+                    CompletedPageProbe::NonDestructiveError(err.to_string())
+                }
+            }
+        } else {
+            match self.verify_on_disk_page_integrity(page_ref, hmac_key) {
+                Ok((manifest, stat)) => CompletedPageProbe::Intact {
+                    manifest: Box::new(manifest),
+                    stat,
+                },
+                Err(OnDiskPageIntegrityError::CorruptOrIncomplete) => {
+                    CompletedPageProbe::CorruptOrIncomplete
+                }
+                Err(
+                    OnDiskPageIntegrityError::PolicyCapExceeded(msg)
+                    | OnDiskPageIntegrityError::AuthMismatch(msg),
+                ) => CompletedPageProbe::NonDestructiveError(msg),
+                Err(OnDiskPageIntegrityError::TransientIo(err)) => {
+                    CompletedPageProbe::NonDestructiveError(err.to_string())
+                }
+            }
+        }
+    }
+
+    /// Safely remove ONLY a provably corrupt or incomplete page artifact occupying `page_ref`.
+    ///
+    /// Performs O(1)-RAM streaming integrity verification completely OUTSIDE `_mindfall_pages.lock`
+    /// so verifying large pages never stalls concurrent publishers past the 1s lock timeout, then
+    /// acquires `_mindfall_pages.lock` ONLY to verify the stat snapshot did not race and unlink
+    /// the corrupt files + `sync_all` the parent directory.
+    ///
+    /// Preserves strict immutable-store semantics:
+    /// - Intact pages (even with conflicting policy/identity fields) are NEVER deleted (`Ok(false)`).
+    /// - Lowered policy size caps (`PolicyCapExceeded`), rotated/wrong HMAC keys (`AuthMismatch`),
+    ///   and transient OS/IO errors (`TransientIo`) NEVER delete files and fail closed (`Err`).
+    pub fn quarantine_corrupt_manifest_page(
+        &self,
+        page_ref: &str,
+        hmac_key: Option<&[u8]>,
+    ) -> Result<bool> {
+        validate_safe_ref(page_ref)?;
+        // Phase 1: unlocked stat + streaming integrity verification (O(1) RAM, zero lock hold).
+        let pre_stat = self.stat_page_artifact(page_ref)?;
+        if pre_stat.is_empty() {
+            return Ok(false);
+        }
+        match self.verify_on_disk_page_integrity(page_ref, hmac_key) {
+            // Strict immutability: never touch an intact published page on disk.
+            Ok(_) => return Ok(false),
+            // Never delete authentic pages on lowered byte cap or rotated/wrong HMAC key!
+            Err(
+                OnDiskPageIntegrityError::PolicyCapExceeded(msg)
+                | OnDiskPageIntegrityError::AuthMismatch(msg),
+            ) => return Err(MindfallError::Validation(msg)),
+            // Never delete on transient OS/IO failure (`EIO`, `EMFILE`, permissions).
+            Err(OnDiskPageIntegrityError::TransientIo(err)) => return Err(err),
+            Err(OnDiskPageIntegrityError::CorruptOrIncomplete) => {}
+        }
+
+        // Phase 2: short critical section under `_mindfall_pages.lock` to verify stat unchanged
+        // (guarding against a concurrent atomic publish) and unlink the corrupt files.
+        let _lock = self.acquire_page_store_lock()?;
+        let locked_stat = self.stat_page_artifact(page_ref)?;
+        if locked_stat.is_empty() || locked_stat != pre_stat {
+            return Ok(false);
+        }
+        // On non-Unix targets where `dev`/`ino`/`ctime` are unavailable, re-verify under the
+        // exclusive lock before unlinking to eliminate coarse-mtime TOCTOU completely.
+        #[cfg(not(unix))]
+        match self.verify_on_disk_page_integrity(page_ref, hmac_key) {
+            Ok(_) => return Ok(false),
+            Err(
+                OnDiskPageIntegrityError::PolicyCapExceeded(msg)
+                | OnDiskPageIntegrityError::AuthMismatch(msg),
+            ) => return Err(MindfallError::Validation(msg)),
+            Err(OnDiskPageIntegrityError::TransientIo(err)) => return Err(err),
+            Err(OnDiskPageIntegrityError::CorruptOrIncomplete) => {}
+        }
+        let man_path = self.root.join(format!("{page_ref}.manifest.json"));
+        let raw_path = self.root.join(format!("{page_ref}.raw"));
+        let lat_path = self.root.join(format!("{page_ref}.lat"));
+        for p in [&man_path, &lat_path, &raw_path] {
+            match fs::remove_file(p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(MindfallError::Runtime(format!(
+                        "corrupt page quarantine remove {}: {e}",
+                        p.display()
+                    )));
+                }
+            }
+        }
+        let dir_f = fs::File::open(&self.root).map_err(|e| {
+            MindfallError::Runtime(format!("open page store dir {}: {e}", self.root.display()))
+        })?;
+        dir_f.sync_all().map_err(|e| {
+            MindfallError::Runtime(format!("sync page store dir {}: {e}", self.root.display()))
+        })?;
+        Ok(true)
     }
 
     /// Read and parse only `{page_ref}.manifest.json` without touching payload bytes.
@@ -4584,10 +5288,22 @@ impl MemoryPageStore {
     }
 
     /// Validate and inspect `{page_ref}.lat` header metadata along with its exact serialized length
-    /// using header/descriptor seeks only (never reading multi-MiB K/V payloads from disk).
+    /// using header/descriptor seeks only (never reading multi-MiB K/V payloads from disk),
+    /// honoring the active `MONGRELKV_MAX_BLOB_BYTES` ceiling.
     pub fn inspect_latent_metadata_with_len(
         &self,
         page_ref: &str,
+    ) -> Result<(MongrelKvMetadata, usize)> {
+        let max_blob_bytes = resolve_max_mongrel_kv_blob_bytes()?;
+        self.inspect_latent_metadata_with_len_and_cap(page_ref, max_blob_bytes)
+    }
+
+    /// Validate and inspect `{page_ref}.lat` header metadata along with its exact serialized length
+    /// using header/descriptor seeks only against an explicit `max_blob_bytes` ceiling.
+    pub fn inspect_latent_metadata_with_len_and_cap(
+        &self,
+        page_ref: &str,
+        max_blob_bytes: usize,
     ) -> Result<(MongrelKvMetadata, usize)> {
         validate_safe_ref(page_ref)?;
         let lat_path = self.root.join(format!("{page_ref}.lat"));
@@ -4602,9 +5318,9 @@ impl MemoryPageStore {
                 "MongrelKV blob length {file_len_u64} exceeds platform usize"
             ))
         })?;
-        if file_len > MAX_MONGREL_KV_BLOB_BYTES {
+        if file_len > max_blob_bytes {
             return Err(MindfallError::Validation(format!(
-                "MongrelKV blob length {file_len} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}"
+                "MongrelKV blob length {file_len} exceeds limit {max_blob_bytes}"
             )));
         }
         if file_len < MONGREL_KV_HEADER_BYTES {
@@ -8144,6 +8860,22 @@ impl MongrelKvPageSession {
                 "KV page {page_ref} wire-only cache entry has unexpected position delta ({cached_pos} -> {target_pos})"
             )));
         }
+        // Check aggregate FP32 decoded cache budget BEFORE allocating dequantized tensors.
+        let pre_meta = inspect_mongrel_kv_metadata(&raw_bytes)?;
+        let est_decoded_bytes = pre_meta.estimate_decoded_cache_bytes(raw_bytes.len());
+        if est_decoded_bytes > self.max_decoded_cache_bytes {
+            return Err(MindfallError::Validation(format!(
+                "KV page {page_ref} estimated decoded size ({est_decoded_bytes} B) exceeds session decoded cache cap ({} B)",
+                self.max_decoded_cache_bytes
+            )));
+        }
+        let pre_pinned_other = self.pinned_decoded_cache_bytes(Some(prefix_key));
+        if pre_pinned_other.saturating_add(est_decoded_bytes) > self.max_decoded_cache_bytes {
+            return Err(MindfallError::Protocol(format!(
+                "cannot upgrade KV page {page_ref} ({est_decoded_bytes} B): pinned decoded entries ({pre_pinned_other} B) block decoded cache cap ({} B)",
+                self.max_decoded_cache_bytes
+            )));
+        }
         let t_dec0 = std::time::Instant::now();
         let (_meta_dec, (layers_k_f32, layers_v_f32)) =
             dequantize_mongrel_kv_bytes_to_f32(&raw_bytes)?;
@@ -11552,6 +12284,96 @@ impl MemoryPageManifest {
     }
 }
 
+/// Decoded manifest geometry extracted from a validated `CHSP` or `MHSP` hybrid-state page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridManifestGeometry {
+    pub layer_set: Vec<u16>,
+    pub shape: Vec<usize>,
+    pub dtype: String,
+    pub quantization: String,
+    pub position_contract: String,
+}
+
+fn hybrid_quantization_label(kv_type: u8, recurrent_quant: HybridRecurrentQuant) -> String {
+    match recurrent_quant {
+        HybridRecurrentQuant::Fp32 => {
+            if kv_type == 0 {
+                "none".to_string()
+            } else {
+                "q8_0".to_string()
+            }
+        }
+        other => {
+            let kv_label = if kv_type == 0 { "f16" } else { "q8_0" };
+            format!("{kv_label}+recurrent_{}", other.as_str())
+        }
+    }
+}
+
+fn hybrid_position_contract(recorded: &[u8], n_pos: u32, tmax: u32) -> String {
+    let base = if recorded.is_empty() {
+        "prefix_restore".to_string()
+    } else {
+        String::from_utf8_lossy(recorded).into_owned()
+    };
+    format!("{base}:n_pos={n_pos}:tmax={tmax}")
+}
+
+/// Decode the family header of a validated `CHSP` or `MHSP` page into canonical manifest geometry.
+pub fn hybrid_manifest_geometry(
+    family: HybridFamily,
+    page_bytes: &[u8],
+    n_pos: u32,
+) -> Result<HybridManifestGeometry> {
+    match family {
+        HybridFamily::Cascade => {
+            let decoded = CascadeStatePage::decode(page_bytes)?;
+            let recurrent_quant = decoded.recurrent_quant()?;
+            let header = &decoded.header;
+            let layer_set: Vec<u16> = (0..header.n_mamba.saturating_add(header.n_attn))
+                .filter_map(|id| u16::try_from(id).ok())
+                .collect();
+            Ok(HybridManifestGeometry {
+                layer_set,
+                shape: vec![
+                    n_pos as usize,
+                    header.n_kv_heads as usize,
+                    header.head_dim as usize,
+                ],
+                dtype: header.kv_type.as_str().to_string(),
+                quantization: hybrid_quantization_label(header.kv_type.as_u8(), recurrent_quant),
+                position_contract: hybrid_position_contract(
+                    &header.position_contract,
+                    n_pos,
+                    decoded.envelope.tmax,
+                ),
+            })
+        }
+        HybridFamily::Qwen4 => {
+            let decoded = Qwen4StatePage::decode(page_bytes)?;
+            let recurrent_quant = decoded.recurrent_quant()?;
+            let header = &decoded.header;
+            let mut layer_set: Vec<u16> = decoded
+                .layers
+                .iter()
+                .map(|layer| layer.row.layer_id)
+                .collect();
+            layer_set.sort_unstable();
+            Ok(HybridManifestGeometry {
+                layer_set,
+                shape: vec![
+                    n_pos as usize,
+                    header.n_kv_heads as usize,
+                    header.head_dim as usize,
+                ],
+                dtype: header.kv_type.as_str().to_string(),
+                quantization: hybrid_quantization_label(header.kv_type.as_u8(), recurrent_quant),
+                position_contract: hybrid_position_contract(&[], n_pos, decoded.envelope.tmax),
+            })
+        }
+    }
+}
+
 /// Decode and cross-check a hybrid-state `.lat` blob against its manifest.
 ///
 /// A present `.lat` that is neither `MKKV` nor the manifest's declared family codec fails closed.
@@ -11587,35 +12409,7 @@ pub fn verify_manifest_and_hybrid_blob(
             Qwen4StatePage::decode(latent)?;
         }
     }
-    if let Some(n_pos) = manifest.n_pos {
-        if n_pos != envelope.n_pos {
-            return Err(MindfallError::Validation(format!(
-                "page {} manifest n_pos {n_pos} != page header {}",
-                manifest.payload_reference, envelope.n_pos
-            )));
-        }
-    }
-    if let Some(tmax) = manifest.tmax {
-        if tmax != envelope.tmax {
-            return Err(MindfallError::Validation(format!(
-                "page {} manifest tmax {tmax} != page header {}",
-                manifest.payload_reference, envelope.tmax
-            )));
-        }
-    }
-    if let Some(ref prefix) = manifest.prefix_token_sha256 {
-        let hex = envelope
-            .prefix_token_sha256
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        if !prefix.eq_ignore_ascii_case(&hex) {
-            return Err(MindfallError::Validation(format!(
-                "page {} manifest prefix_token_sha256 does not match the page header",
-                manifest.payload_reference
-            )));
-        }
-    }
+    verify_manifest_matches_hybrid_envelope(manifest, &envelope, declared, magic_family)?;
     Ok(HybridPageSummary {
         family: magic_family,
         wire_version: envelope.version,

@@ -298,7 +298,7 @@ impl CascadeHeader {
         Ok(())
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = HybridReader::new(bytes);
         let mut u32s = [0u32; 13];
         for (idx, slot) in u32s.iter_mut().enumerate() {

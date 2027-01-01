@@ -1538,12 +1538,151 @@ fn compute_prefix_fingerprint(blocks: &[CompiledEvidenceBlock]) -> String {
     sha256_bytes_hex(canonical.as_bytes())
 }
 
+/// Directly enrich an explicit list of candidate `memory_id`s with authorized SCIP
+/// callers/callees/dependents/call paths under the same snapshot and scope — with zero
+/// redundant embedding or full-store search calls.
+fn enrich_candidate_ids_directly(
+    store: &MindfallStore,
+    req: &EvidenceCompileRequest,
+    cand_ids: &[i64],
+    snap: Option<Snapshot>,
+) -> Result<ExploreBundle> {
+    let limit = req.max_entries.clamp(1, MAX_EXPLORE_LIMIT);
+    let max_depth = req.max_call_depth.min(6);
+    let max_blast = req.max_blast_radius.min(64);
+
+    // Enforce fail-closed repo authorization identically to `explore_codebase`.
+    if let (Some(rid), Some(allowed)) = (req.repo_id, req.allowed_repos.as_ref()) {
+        if !allowed.contains(&rid) {
+            return Ok(ExploreBundle {
+                query: req.query.clone(),
+                entries: Vec::new(),
+                total_blast_radius_nodes: 0,
+            });
+        }
+    }
+
+    let mut unique_ids = Vec::with_capacity(cand_ids.len());
+    let mut seen_req = HashSet::with_capacity(cand_ids.len());
+    for &id in cand_ids {
+        if id > 0 && seen_req.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(ExploreBundle {
+            query: req.query.clone(),
+            entries: Vec::new(),
+            total_blast_radius_nodes: 0,
+        });
+    }
+
+    let fetched = store.get_memories_at(&unique_ids, snap)?;
+    let slug_by_repo: HashMap<i64, String> = store
+        .list_repos_at(req.tenant_id, snap)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.repo_id, r.slug))
+        .collect();
+
+    let mut ranked: Vec<MemoryRecord> = Vec::with_capacity(unique_ids.len().min(limit));
+    for id in unique_ids {
+        if ranked.len() >= limit {
+            break;
+        }
+        let Some(rec) = fetched.get(&id) else {
+            continue;
+        };
+        if rec.tenant_id != req.tenant_id {
+            continue;
+        }
+        if let Some(rid) = req.repo_id {
+            if rec.repo_id != rid {
+                continue;
+            }
+        } else if let Some(ref allowed) = req.allowed_repos {
+            if !allowed.contains(&rec.repo_id) {
+                continue;
+            }
+        }
+        if let Some(ts) = req.as_of_ts {
+            if rec.valid_from_ts > ts || rec.valid_to_ts < ts {
+                continue;
+            }
+        } else if rec.state != "active"
+            || rec.valid_from_ts > req.now_ns
+            || rec.valid_to_ts < req.now_ns
+        {
+            continue;
+        }
+        if let Some(ref pfx) = req.prefix {
+            if !rec.symbol_path.starts_with(pfx.as_str()) {
+                continue;
+            }
+        }
+        ranked.push(rec.clone());
+    }
+
+    if ranked.is_empty() {
+        return Ok(ExploreBundle {
+            query: req.query.clone(),
+            entries: Vec::new(),
+            total_blast_radius_nodes: 0,
+        });
+    }
+
+    let seed_ids: Vec<i64> = ranked.iter().map(|rec| rec.id).collect();
+    let graph = AuthorizedTypedGraph::load_for_explore(
+        store,
+        req.tenant_id,
+        req.repo_id,
+        req.allowed_repos.as_ref(),
+        req.now_ns,
+        req.as_of_ts,
+        snap,
+        &seed_ids,
+        max_depth,
+    )?;
+
+    let mut blast_union: HashSet<i64> = HashSet::new();
+    let mut entries = Vec::with_capacity(ranked.len());
+    for (idx, rec) in ranked.into_iter().enumerate() {
+        let info = summarize_hit_graph(&graph, rec.id, max_depth, max_blast);
+        for d in &info.dependents {
+            blast_union.insert(d.memory_id);
+        }
+        entries.push(ExploreEntry {
+            memory_id: rec.id,
+            repo_id: rec.repo_id,
+            repo_slug: slug_by_repo.get(&rec.repo_id).cloned(),
+            memory_kind: rec.memory_kind,
+            symbol_path: rec.symbol_path,
+            valid_from_ts: rec.valid_from_ts,
+            score: 1.0 / ((idx + 1) as f64),
+            content: rec.content,
+            callers: info.callers,
+            callees: info.callees,
+            dependents: info.dependents,
+            call_paths: info.call_paths,
+        });
+    }
+
+    Ok(ExploreBundle {
+        query: req.query.clone(),
+        entries,
+        total_blast_radius_nodes: blast_union.len(),
+    })
+}
+
 /// Compile a snapshot-pinned, authorized, SCIP-guided compact evidence bundle
 /// in deterministic stable order for exact-prefix KV reuse.
 ///
 /// Each retained block contains the symbol's declaration, sorted callers/callees
 /// (rendered as `id=<N>(<edge>:<symbol>)`, never `[mem:<N>]`), governing revision
 /// timestamp, and content-hash provenance, bounded to `req.token_budget`.
+///
+/// When `req.candidate_ids` is `Some`, enriches those exact authorized candidate IDs
+/// directly under the pinned snapshot and scope without re-embedding or re-searching.
 pub fn compile_evidence_bundle(
     store: &MindfallStore,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
@@ -1558,28 +1697,26 @@ pub fn compile_evidence_bundle(
         .read_snapshot
         .or_else(|| owned_snap.as_ref().map(|s| s.snapshot()));
 
-    let explore_req = ExploreRequest {
-        query: req.query.clone(),
-        symbols: req.symbols.clone(),
-        tenant_id: req.tenant_id,
-        allowed_repos: req.allowed_repos.clone(),
-        repo_id: req.repo_id,
-        prefix: req.prefix.clone(),
-        as_of_ts: req.as_of_ts,
-        now_ns: req.now_ns,
-        limit: req.max_entries.clamp(1, MAX_EXPLORE_LIMIT),
-        max_call_depth: req.max_call_depth,
-        max_blast_radius: req.max_blast_radius,
-        read_snapshot: snap,
-        use_bm25: req.use_bm25,
+    let mut bundle = if let Some(ref cand_ids) = req.candidate_ids {
+        enrich_candidate_ids_directly(store, req, cand_ids, snap)?
+    } else {
+        let explore_req = ExploreRequest {
+            query: req.query.clone(),
+            symbols: req.symbols.clone(),
+            tenant_id: req.tenant_id,
+            allowed_repos: req.allowed_repos.clone(),
+            repo_id: req.repo_id,
+            prefix: req.prefix.clone(),
+            as_of_ts: req.as_of_ts,
+            now_ns: req.now_ns,
+            limit: req.max_entries.clamp(1, MAX_EXPLORE_LIMIT),
+            max_call_depth: req.max_call_depth,
+            max_blast_radius: req.max_blast_radius,
+            read_snapshot: snap,
+            use_bm25: req.use_bm25,
+        };
+        explore_codebase(store, embedder, &explore_req)?
     };
-    let mut bundle = explore_codebase(store, embedder, &explore_req)?;
-    if let Some(ref allowed) = req.candidate_ids {
-        let allowed_set: HashSet<i64> = allowed.iter().copied().collect();
-        bundle
-            .entries
-            .retain(|e| allowed_set.contains(&e.memory_id));
-    }
 
     let original_tokens: usize = bundle
         .entries
@@ -1587,14 +1724,19 @@ pub fn compile_evidence_bundle(
         .map(|e| estimate_tokens(&e.content))
         .sum();
 
-    // Canonical deterministic order for stable prefix caching across repeated queries.
-    bundle.entries.sort_by(|a, b| {
-        a.repo_id
-            .cmp(&b.repo_id)
-            .then_with(|| a.symbol_path.cmp(&b.symbol_path))
-            .then_with(|| a.valid_from_ts.cmp(&b.valid_from_ts))
-            .then_with(|| a.memory_id.cmp(&b.memory_id))
-    });
+    // Canonical deterministic order for stable prefix caching on standalone explore runs.
+    // When `req.candidate_ids` is `Some` (reranked runtime hits), preserve caller rank
+    // through budget admission so tight budgets retain the highest-ranked winners instead of
+    // dropping them in favor of lexically earlier lower-ranked candidates.
+    if req.candidate_ids.is_none() {
+        bundle.entries.sort_by(|a, b| {
+            a.repo_id
+                .cmp(&b.repo_id)
+                .then_with(|| a.symbol_path.cmp(&b.symbol_path))
+                .then_with(|| a.valid_from_ts.cmp(&b.valid_from_ts))
+                .then_with(|| a.memory_id.cmp(&b.memory_id))
+        });
+    }
 
     let budget_bytes = req.token_budget.saturating_mul(CHARS_PER_TOKEN_ESTIMATE);
     let envelope_overhead = "<mindfall_compiled_evidence count=\"999\" prefix=\"0000000000000000\">\n</mindfall_compiled_evidence>".len();

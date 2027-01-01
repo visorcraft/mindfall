@@ -838,6 +838,7 @@ fn p7_mcp_stdio_protocol_and_write_gating() {
             allow_retire: false,
             now_ns: Some(500),
             guarded_supersede: false,
+            ..Default::default()
         },
     };
     serve_mcp_stdio(
@@ -913,6 +914,7 @@ fn p7_mcp_stdio_protocol_and_write_gating() {
                 allow_retire: false,
                 now_ns: Some(500),
                 guarded_supersede: false,
+                ..Default::default()
             },
         };
         serve_mcp_stdio(
@@ -964,6 +966,7 @@ fn p7_mcp_stdio_protocol_and_write_gating() {
             allow_retire: false,
             now_ns: Some(600),
             guarded_supersede: false,
+            ..Default::default()
         },
     };
     serve_mcp_stdio(
@@ -1420,6 +1423,7 @@ fn p7_r9_regression_suite_legacy_repo_scip_guards_explore_budget_and_mcp() {
             allow_retire: false,
             now_ns: Some(3000),
             guarded_supersede: false,
+            ..Default::default()
         },
     };
     serve_mcp_stdio(
@@ -1704,6 +1708,7 @@ fn p7_r10a_security_and_scip_guards() {
             allow_retire: false,
             now_ns: Some(5000),
             guarded_supersede: false,
+            ..Default::default()
         },
     };
     serve_mcp_stdio(

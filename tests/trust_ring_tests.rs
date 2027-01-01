@@ -576,6 +576,7 @@ fn mcp_mindfall_write_cannot_overwrite_user_asserted_rule() {
             allow_retire: true,
             now_ns: Some(250),
             guarded_supersede: false,
+            ..Default::default()
         },
     };
     serve_mcp_stdio(

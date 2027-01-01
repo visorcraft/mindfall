@@ -366,6 +366,7 @@ fn phase2_unix_socket_mcp_concurrent_bridges_shared_ledger_and_duplicate_jsonrpc
         allow_retire: false,
         now_ns: Some(2_000),
         guarded_supersede: false,
+        ..Default::default()
     };
     let sock_cfg = McpSocketConfig {
         socket_path: sock_path.clone(),

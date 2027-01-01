@@ -439,6 +439,135 @@ fn fix5_zero_critical_path_blocking_on_turn0_and_warm_hydrated_hit_on_turn1() {
     scheduler.shutdown();
 }
 
+fn epoch_request(epoch: u64) -> AsyncPageCompileRequest {
+    let rec = make_test_record(42, 1, 1, "fact", "config::color", "color is blue", 100);
+    AsyncPageCompileRequest::from_evidence_records(
+        1,
+        1,
+        epoch,
+        1,
+        &[rec],
+        Some(TEST_MODEL_FP.into()),
+        Some(TEST_TOK_FP.into()),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn fresh_epoch_survives_queued_duplicate_and_full_queue() {
+    use AsyncCompileEnqueueOutcome::{Deduped, Enqueued};
+
+    for cap in [1, 4] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let scheduler = AsyncPageCompileScheduler::new(
+            AsyncPageCompileConfig {
+                enabled: true,
+                max_queue_len: cap,
+                ..Default::default()
+            },
+            Arc::new(DelayedMockCompiler {
+                delay: Duration::ZERO,
+                decoding_active: Arc::new(AtomicBool::new(false)),
+                compile_calls: Arc::clone(&calls),
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                peak_inflight: Arc::new(AtomicUsize::new(0)),
+                saw_concurrent_decode: Arc::new(AtomicBool::new(false)),
+                blob_bytes: make_valid_mongrel_kv_v2_blob(2),
+            }),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let guard = scheduler.enter_turn();
+        let old = epoch_request(scheduler.scope_epoch(1, 1));
+        assert_eq!(scheduler.enqueue(old.clone()), Enqueued);
+        let fresh = epoch_request(scheduler.bump_scope_epoch(1, 1));
+        assert_eq!(old.prefix_key, fresh.prefix_key);
+        assert_ne!(old.scope_epoch, fresh.scope_epoch);
+        assert_eq!(scheduler.enqueue(fresh.clone()), Enqueued);
+        assert_eq!(scheduler.enqueue(fresh), Deduped);
+        drop(guard);
+        assert!(scheduler.wait_for_idle(Duration::from_secs(5)));
+        let stats = scheduler.telemetry();
+        assert_eq!(stats.completed, 1);
+        assert_eq!(stats.discarded_stale_epoch, 1);
+        assert_eq!(stats.dropped_queue_full, 0);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+}
+
+#[test]
+fn fresh_epoch_survives_inflight_duplicate() {
+    use std::sync::mpsc;
+    use AsyncCompileEnqueueOutcome::{Deduped, Enqueued};
+
+    struct PausedFirstJob {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        blob: Vec<u8>,
+    }
+
+    impl PageCompiler for PausedFirstJob {
+        fn compile_page(
+            &self,
+            request: &AsyncPageCompileRequest,
+        ) -> mindfall::Result<CompiledPageArtifact> {
+            if request.scope_epoch == 1 {
+                self.started.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            CompiledPageArtifact::from_mongrel_kv_v2(
+                request,
+                format!("epoch_{}", request.scope_epoch),
+                self.blob.clone(),
+                TEST_TOK_FP,
+                TEST_MODEL_FP,
+                None,
+                "zero_based_v1",
+                None,
+            )
+        }
+    }
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let scheduler = AsyncPageCompileScheduler::new(
+        AsyncPageCompileConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        Arc::new(PausedFirstJob {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+            blob: make_valid_mongrel_kv_v2_blob(2),
+        }),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(scheduler.scope_epoch(1, 1), 1);
+    assert_eq!(scheduler.enqueue(epoch_request(1)), Enqueued);
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let fresh = epoch_request(scheduler.bump_scope_epoch(1, 1));
+    let first = scheduler.enqueue(fresh.clone());
+    let second = scheduler.enqueue(fresh);
+    release_tx.send(()).unwrap();
+    assert_eq!(first, Enqueued);
+    assert_eq!(second, Deduped);
+    assert!(scheduler.wait_for_idle(Duration::from_secs(5)));
+    let stats = scheduler.telemetry();
+    assert_eq!(stats.discarded_stale_epoch, 1);
+    assert_eq!(stats.completed, 1);
+    assert_eq!(stats.failed, 0);
+}
+
 #[test]
 fn fix5_deduplicates_concurrent_burst_identical_evidence_keys() {
     let page_dir = tempfile::tempdir().unwrap();

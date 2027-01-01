@@ -316,8 +316,15 @@ pub trait LlamaBackend: Send {
     }
     /// For backends that stage `MongrelKV` v2 pages and inject them asynchronously during generation
     /// (e.g. `TriPiBackend` over HTTP), returns `Some(true)` only after the backend confirms
-    /// genuine latent injection in the current turn. Eager backends keep the default `None`.
+    /// genuine latent injection in the current turn, `Some(false)` when denied/not injected,
+    /// and `None` when the backend does not report confirmation (`BackendInjectionConfirmation::Unknown`).
     fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+        None
+    }
+    /// For hybrid-state (`MHSP`/`CHSP`) backends, returns `Some(true)` when the backend
+    /// explicitly confirmed hybrid state restore, `Some(false)` when explicitly denied, or
+    /// `None` when confirmation was omitted (`BackendInjectionConfirmation::Unknown`).
+    fn confirmed_hybrid_state_restore(&self) -> Option<bool> {
         None
     }
     /// Clear any unconsumed staged `MongrelKV` v2 page and prior-turn injection confirmation
@@ -348,6 +355,26 @@ pub trait LlamaBackend: Send {
     fn last_kv_turn_telemetry(&self) -> Option<KvTurnTelemetry> {
         None
     }
+}
+
+/// Explicit backend confirmation status for latent KV (`MKKV`) or hybrid-state (`MHSP`/`CHSP`)
+/// page injection on a turn.
+///
+/// Never infers confirmation from local staging when a backend omits explicit confirmation.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendInjectionConfirmation {
+    /// No latent KV or hybrid-state page was staged/restored on this turn.
+    #[default]
+    NotAttempted,
+    /// Backend explicitly confirmed genuine latent injection / hybrid state restore.
+    Confirmed,
+    /// Backend explicitly reported that injection / restore did not occur.
+    Denied,
+    /// Page was staged/loaded, but the backend omitted confirmation.
+    Unknown,
 }
 
 /// Per-phase latency and server telemetry captured on `TriPiBackend` HTTP turns.
@@ -786,6 +813,8 @@ pub struct TriPiBackend {
     pending_hybrid_tenant: Option<String>,
     /// Set when the server rejected the hybrid restore request (HTTP 400) before generation.
     pending_hybrid_fallback_occurred: bool,
+    /// Explicit server confirmation from hybrid-state restore response (`Some(true)`/`Some(false)`/`None`).
+    confirmed_hybrid_state_restored: Option<bool>,
     max_hybrid_page_bytes: usize,
     /// Adapter fingerprint every hybrid page envelope must carry; `None` means
     /// "no request-time adapter loaded", which requires an all-zero envelope field.
@@ -893,6 +922,7 @@ impl TriPiBackend {
             pending_hybrid_messages: None,
             pending_hybrid_tenant: None,
             pending_hybrid_fallback_occurred: false,
+            confirmed_hybrid_state_restored: None,
             max_hybrid_page_bytes: MAX_HYBRID_PAGE_BYTES,
             expected_hybrid_adapter_fp: None,
         }
@@ -3073,6 +3103,10 @@ impl LlamaBackend for TriPiBackend {
         Some(self.confirmed_mongrel_kv_injected)
     }
 
+    fn confirmed_hybrid_state_restore(&self) -> Option<bool> {
+        self.confirmed_hybrid_state_restored
+    }
+
     fn clear_pending_mongrel_kv_state(&mut self) {
         self.pending_mongrel_kv_v2_raw = None;
         self.pending_mongrel_kv_page_handle = None;
@@ -3170,6 +3204,7 @@ impl LlamaBackend for TriPiBackend {
         self.pending_hybrid_tenant = Some(tenant_id.to_string());
         self.pending_hybrid_messages = Some(messages);
         self.pending_hybrid_fallback_occurred = false;
+        self.confirmed_hybrid_state_restored = None;
         Ok(())
     }
 
@@ -3853,6 +3888,20 @@ pub struct RuntimeTurnOutput {
     pub kv_attn_sculpt: Option<KvAttnSculptTurnReport>,
     /// Optional post-turn async page compilation telemetry snapshot when a scheduler is attached.
     pub async_page_compile: Option<crate::async_page_compile::AsyncCompileTelemetry>,
+    /// Explicit backend confirmation status for latent KV / hybrid-state injection
+    /// (`not_attempted`, `confirmed`, `denied`, `unknown`).
+    pub backend_injection_confirmation: BackendInjectionConfirmation,
+    /// Published page reference staged or restored on this turn, if any.
+    pub injected_page_ref: Option<String>,
+    /// Wire format label of the staged/restored page (`"mkkv_v2"`, `"mhsp"`, `"chsp"`), if any.
+    pub injected_page_format: Option<String>,
+    /// Ranked evidence IDs desired by automatic resolution on this turn (empty for explicit/text-only).
+    pub desired_evidence_ids: Vec<i64>,
+    /// Constituent evidence IDs actually carried by the staged/restored page on this turn.
+    pub selected_evidence_ids: Vec<i64>,
+    /// True when automatic MKKV resolution staged a partial bundle instead of the exact desired
+    /// ordered bundle (post-turn async compilation is NOT suppressed for partial hits).
+    pub partial_page_hit: bool,
     /// Backend completion finish reason for the final step of this turn (`"stop"`, `"length"`, etc.).
     pub finish_reason: String,
 }
@@ -4305,11 +4354,29 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         prepared_page: Option<&crate::memory_page::PreparedKvPage>,
         literal_hints: Option<&[String]>,
     ) -> Result<RuntimeTurnOutput> {
+        self.run_turn_with_kv_page_and_hints_with_hybrid_miss(
+            prompt,
+            latent_signals,
+            prepared_page,
+            literal_hints,
+            None,
+        )
+    }
+
+    fn run_turn_with_kv_page_and_hints_with_hybrid_miss(
+        &mut self,
+        prompt: &str,
+        latent_signals: Option<(f64, f64)>,
+        prepared_page: Option<&crate::memory_page::PreparedKvPage>,
+        literal_hints: Option<&[String]>,
+        hybrid_miss_ctx: Option<HybridMissCompileContext>,
+    ) -> Result<RuntimeTurnOutput> {
         let res = self.run_turn_with_kv_page_and_hints_inner(
             prompt,
             latent_signals,
             prepared_page,
             literal_hints,
+            hybrid_miss_ctx,
         );
         // Guarantee pending MongrelKV state and literal hints are cleared on EVERY turn exit,
         // including early validation/protocol/generation errors (Codex P1-01).
@@ -4544,7 +4611,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         session_arc: &Arc<std::sync::Mutex<crate::memory_page::MongrelKvPageSession>>,
         snapshot: mongreldb_core::Snapshot,
         frozen_read_ts: i64,
-    ) -> Result<Option<crate::memory_page::PreparedKvPage>> {
+    ) -> Result<Option<ResolvedKvPage>> {
         if self.config.strict_kv_fingerprints
             && (self.kv_expected_model_fp.is_none() || self.kv_expected_tokenizer_fp.is_none())
         {
@@ -4566,6 +4633,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         }
 
         let retrieval_query = extract_last_user_query_for_retrieval(prompt);
+        let mut desired_memory_ids: Vec<i64> = Vec::new();
+        let mut desired_records: Vec<crate::store::MemoryRecord> = Vec::new();
+        let mut inactive_hit_ids: HashSet<i64> = HashSet::new();
         let rank_by_memory_id: Option<std::collections::HashMap<i64, usize>> =
             if self.kv_page_ref.is_some() {
                 None
@@ -4598,6 +4668,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     retrieval_query,
                     &[],
                 )?;
+                let desired_limit = self.config.default_query_limit.clamp(1, 15);
                 let req = MindfallSearch {
                     tenant_id: self.config.tenant_id,
                     repo_id: repo_filter,
@@ -4616,7 +4687,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     rerank_metric: VectorMetric::Cosine,
                     rerank_weight: 1.0,
                     fusion_constant: 60,
-                    limit: 15,
+                    limit: desired_limit,
                     candidate_k: self.config.candidate_k.max(32),
                 };
                 let hits =
@@ -4635,16 +4706,114 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     if !repo_ok {
                         continue;
                     }
-                    if let std::collections::hash_map::Entry::Vacant(e) = rank_map.entry(rec.id) {
-                        e.insert(rank_idx);
-                        rank_idx += 1;
+                    if rec.state == "active"
+                        && frozen_read_ts >= rec.valid_from_ts
+                        && frozen_read_ts <= rec.valid_to_ts
+                    {
+                        if let std::collections::hash_map::Entry::Vacant(e) = rank_map.entry(rec.id)
+                        {
+                            e.insert(rank_idx);
+                            rank_idx += 1;
+                            desired_memory_ids.push(rec.id);
+                            desired_records.push(rec);
+                        }
+                    } else {
+                        inactive_hit_ids.insert(rec.id);
                     }
                 }
-                if rank_map.is_empty() {
+                if rank_map.is_empty() && inactive_hit_ids.is_empty() {
                     return Ok(None);
                 }
                 Some(rank_map)
             };
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct CandidateCoverageScore {
+            exact_ordered_match: bool,
+            weighted_coverage: u64,
+            matched_count: usize,
+            unwanted_count: usize,
+            exact_prefix_match: bool,
+            ordered_prefix_len: usize,
+            primary_rank: usize,
+        }
+
+        let score_candidate = |manifest: &crate::memory_page::MemoryPageManifest,
+                               constituents: &[i64]|
+         -> Option<CandidateCoverageScore> {
+            let Some(ref rank_map) = rank_by_memory_id else {
+                return Some(CandidateCoverageScore {
+                    exact_ordered_match: true,
+                    weighted_coverage: u64::MAX,
+                    matched_count: constituents.len(),
+                    unwanted_count: 0,
+                    exact_prefix_match: true,
+                    ordered_prefix_len: constituents.len(),
+                    primary_rank: 0,
+                });
+            };
+            // Deduplicate constituent IDs so repeated IDs (e.g. `[1, 1, 2]`) cannot inflate
+            // weighted coverage or match count.
+            let mut seen_ids = HashSet::with_capacity(constituents.len());
+            let mut matched_count = 0usize;
+            let mut weighted_coverage = 0u64;
+            let mut hits_inactive = false;
+            for &cid in constituents {
+                if seen_ids.insert(cid) {
+                    if let Some(&rank) = rank_map.get(&cid) {
+                        matched_count = matched_count.saturating_add(1);
+                        weighted_coverage = weighted_coverage
+                            .saturating_add(1_000_000u64 / ((rank as u64).saturating_add(1)));
+                    } else if inactive_hit_ids.contains(&cid) {
+                        hits_inactive = true;
+                    }
+                }
+            }
+            if matched_count == 0 {
+                if hits_inactive {
+                    // Retain inactive/superseded candidates at strictly lowest score so
+                    // downstream snapshot validation still fails closed when no active page
+                    // exists, without ever skewing or outranking active candidates.
+                    return Some(CandidateCoverageScore {
+                        exact_ordered_match: false,
+                        weighted_coverage: 0,
+                        matched_count: 0,
+                        unwanted_count: constituents.len(),
+                        exact_prefix_match: false,
+                        ordered_prefix_len: 0,
+                        primary_rank: usize::MAX,
+                    });
+                }
+                return None;
+            }
+            let unwanted_count = constituents.len().saturating_sub(matched_count);
+            let ordered_prefix_len = constituents
+                .iter()
+                .zip(desired_memory_ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let exact_ordered_match = !desired_memory_ids.is_empty()
+                && constituents == desired_memory_ids.as_slice()
+                && desired_records
+                    .first()
+                    .is_none_or(|r| manifest.valid_from_ts == r.valid_from_ts);
+            let exact_prefix_match = !constituents.is_empty()
+                && constituents.len() <= desired_memory_ids.len()
+                && ordered_prefix_len == constituents.len();
+            let primary_rank = rank_map
+                .get(&manifest.memory_id)
+                .copied()
+                .unwrap_or(usize::MAX);
+            Some(CandidateCoverageScore {
+                exact_ordered_match,
+                weighted_coverage,
+                matched_count,
+                unwanted_count,
+                exact_prefix_match,
+                ordered_prefix_len,
+                primary_rank,
+            })
+        };
 
         let mut candidates = Vec::new();
         for page_ref in refs {
@@ -4652,26 +4821,27 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             if manifest.representation_kind != "mongrel_kv" || manifest.quantization != "mixed_v2" {
                 continue;
             }
-            if let Some(ref rank_map) = rank_by_memory_id {
-                if !rank_map.contains_key(&manifest.memory_id) {
-                    continue;
-                }
-            }
-            candidates.push((page_ref, manifest));
+            let constituents = match manifest.resolve_constituent_memory_ids(&[], &[]) {
+                Ok(ids) => ids,
+                Err(_) => continue,
+            };
+            let Some(cov) = score_candidate(&manifest, &constituents) else {
+                continue;
+            };
+            candidates.push((page_ref, manifest, cov));
         }
         if candidates.is_empty() {
             return Ok(None);
         }
         candidates.sort_by(|a, b| {
-            let rank_cmp = match rank_by_memory_id.as_ref() {
-                Some(rank_map) => rank_map
-                    .get(&a.1.memory_id)
-                    .copied()
-                    .unwrap_or(usize::MAX)
-                    .cmp(&rank_map.get(&b.1.memory_id).copied().unwrap_or(usize::MAX)),
-                None => std::cmp::Ordering::Equal,
-            };
-            rank_cmp
+            b.2.exact_ordered_match
+                .cmp(&a.2.exact_ordered_match)
+                .then_with(|| b.2.weighted_coverage.cmp(&a.2.weighted_coverage))
+                .then_with(|| b.2.matched_count.cmp(&a.2.matched_count))
+                .then_with(|| a.2.unwanted_count.cmp(&b.2.unwanted_count))
+                .then_with(|| b.2.exact_prefix_match.cmp(&a.2.exact_prefix_match))
+                .then_with(|| b.2.ordered_prefix_len.cmp(&a.2.ordered_prefix_len))
+                .then_with(|| a.2.primary_rank.cmp(&b.2.primary_rank))
                 .then_with(|| b.1.policy_generation.cmp(&a.1.policy_generation))
                 .then_with(|| b.1.revision_id.cmp(&a.1.revision_id))
                 .then_with(|| b.1.valid_from_ts.cmp(&a.1.valid_from_ts))
@@ -4726,7 +4896,25 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .map(|(_, mid)| mid)
             .collect();
 
-        for (page_ref, manifest) in candidates {
+        let explicit_mode = self.kv_page_ref.is_some();
+        let finish_resolved = |page: crate::memory_page::PreparedKvPage,
+                               selected_ids: Vec<i64>,
+                               expected_selected_ids: &[i64],
+                               desired_ids: Vec<i64>,
+                               desired_recs: Vec<crate::store::MemoryRecord>|
+         -> ResolvedKvPage {
+            let is_exact_bundle_hit = explicit_mode
+                || (!expected_selected_ids.is_empty() && selected_ids == expected_selected_ids);
+            ResolvedKvPage {
+                page,
+                desired_memory_ids: desired_ids,
+                desired_records: desired_recs,
+                selected_memory_ids: selected_ids,
+                is_exact_bundle_hit,
+            }
+        };
+
+        for (page_ref, manifest, _cov) in candidates {
             if selected.len() >= max_pages {
                 break;
             }
@@ -4932,9 +5120,18 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     match self.verify_kv_page_against_snapshot(&page, snapshot, frozen_read_ts) {
                         Ok(_) => {
                             if single_page_mode {
-                                return Ok(Some(
-                                    self.rebase_singleton_kv_page_if_needed(session_arc, page)?,
-                                ));
+                                let sel_ids =
+                                    ordered_selected_memory_ids(std::slice::from_ref(&page));
+                                let rebased =
+                                    self.rebase_singleton_kv_page_if_needed(session_arc, page)?;
+                                let expected = desired_memory_ids.clone();
+                                return Ok(Some(finish_resolved(
+                                    rebased,
+                                    sel_ids,
+                                    &expected,
+                                    desired_memory_ids,
+                                    desired_records,
+                                )));
                             }
                             if let Some(first) = selected.first() {
                                 if page.scope != first.scope
@@ -5004,9 +5201,18 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 if page.scope.has_local_layers() {
                                     // Local sliding-window scopes stay single-page; fail closed if
                                     // `captured_token_origin > 0` because local SWA layers cannot be rebased.
-                                    return Ok(Some(
-                                        self.rebase_singleton_kv_page_if_needed(session_arc, page)?,
-                                    ));
+                                    let sel_ids =
+                                        ordered_selected_memory_ids(std::slice::from_ref(&page));
+                                    let rebased =
+                                        self.rebase_singleton_kv_page_if_needed(session_arc, page)?;
+                                    let expected = desired_memory_ids.clone();
+                                    return Ok(Some(finish_resolved(
+                                        rebased,
+                                        sel_ids,
+                                        &expected,
+                                        desired_memory_ids,
+                                        desired_records,
+                                    )));
                                 }
                                 let Ok(meta_hdr) = crate::memory_page::inspect_mongrel_kv_metadata(
                                     page.raw_mongrel_kv_bytes(),
@@ -5044,6 +5250,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             }
                         }
                         Err(e) => {
+                            if let Some(ref sched) = self.async_page_compiler {
+                                sched.invalidate_completed_page_ref(&page_ref);
+                            }
                             if first_err.is_none() {
                                 first_err = Some(e);
                             }
@@ -5058,6 +5267,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     continue;
                 }
                 Err(e) => {
+                    if let Some(ref sched) = self.async_page_compiler {
+                        sched.invalidate_completed_page_ref(&page_ref);
+                    }
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -5071,10 +5283,17 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             return Ok(None);
         }
         if selected.len() == 1 {
-            return Ok(Some(self.rebase_singleton_kv_page_if_needed(
-                session_arc,
-                selected.remove(0),
-            )?));
+            let page = selected.remove(0);
+            let sel_ids = ordered_selected_memory_ids(std::slice::from_ref(&page));
+            let rebased = self.rebase_singleton_kv_page_if_needed(session_arc, page)?;
+            let expected = desired_memory_ids.clone();
+            return Ok(Some(finish_resolved(
+                rebased,
+                sel_ids,
+                &expected,
+                desired_memory_ids,
+                desired_records,
+            )));
         }
         let rank0_chunk_id = selected[0].resolved_rank0_id();
         let eff_order =
@@ -5089,7 +5308,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         match compose_res {
             Ok(superpage) => {
                 let tagged = superpage.with_rank0_chunk_id(rank0_chunk_id)?;
-                Ok(Some(tagged))
+                // Derive reported IDs strictly from the actual composed backend order after
+                // `reorder_hits()` so telemetry and exact-bundle classification match the
+                // physical page layout sent to the server.
+                let composed_selected_ids = ordered_selected_memory_ids(&ordered);
+                let expected_composed_ids =
+                    crate::protocol::reorder_hits(&desired_memory_ids, eff_order);
+                Ok(Some(finish_resolved(
+                    tagged,
+                    composed_selected_ids,
+                    &expected_composed_ids,
+                    desired_memory_ids,
+                    desired_records,
+                )))
             }
             Err(MindfallError::Validation(msg))
                 if msg.contains("exceeds session decoded cache cap") =>
@@ -5097,10 +5328,17 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 eprintln!(
                     "[mindfall] warning: KV superpage exceeds session decoded cache cap; falling back to top-1 page: {msg}"
                 );
-                Ok(Some(self.rebase_singleton_kv_page_if_needed(
-                    session_arc,
-                    selected.remove(0),
-                )?))
+                let top1 = selected.remove(0);
+                let sel_ids = ordered_selected_memory_ids(std::slice::from_ref(&top1));
+                let rebased = self.rebase_singleton_kv_page_if_needed(session_arc, top1)?;
+                let expected = desired_memory_ids.clone();
+                Ok(Some(finish_resolved(
+                    rebased,
+                    sel_ids,
+                    &expected,
+                    desired_memory_ids,
+                    desired_records,
+                )))
             }
             Err(e) => Err(e),
         }
@@ -5112,6 +5350,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         latent_signals: Option<(f64, f64)>,
         prepared_page: Option<&crate::memory_page::PreparedKvPage>,
         literal_hints: Option<&[String]>,
+        hybrid_miss_ctx: Option<HybridMissCompileContext>,
     ) -> Result<RuntimeTurnOutput> {
         // Launch speculative read-only prompt prefetch (IDs only) with cooperative cancellation
         // on turn exit and non-blocking result consumption.
@@ -5259,15 +5498,23 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             self.backend
                 .set_tenant_id(format!("mf_t{}", self.config.tenant_id));
         }
+        let mut attempted_latent_kv = false;
         let mut injected_latent_kv = false;
         let mut injected_kv_records: Vec<crate::store::MemoryRecord> = Vec::new();
         let mut staged_page_for_sculpt: Option<crate::memory_page::PreparedKvPage> = None;
+        let mut injected_page_ref: Option<String> = None;
+        let mut injected_page_format: Option<String> = None;
+        let mut desired_evidence_ids: Vec<i64> = Vec::new();
+        let mut selected_evidence_ids: Vec<i64> = Vec::new();
+        let mut resolved_desired_records: Vec<crate::store::MemoryRecord> = Vec::new();
+        let mut partial_page_hit = false;
         if let Some(session_arc) = self.kv_page_session.clone() {
             // Discover capabilities lazily before checking MongrelKV support so a fresh
             // TriPiBackend injects on Turn 1 without manual pre-discovery (Codex R21-P2-01).
             self.backend.ensure_capabilities_discovered();
             if self.backend.supports_mongrel_kv_v2() {
                 if let Some(page) = prepared_page {
+                    attempted_latent_kv = true;
                     let recs = self.authorize_and_stage_kv_page(
                         page,
                         &session_arc,
@@ -5276,10 +5523,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     )?;
                     if !recs.is_empty() {
                         injected_latent_kv = true;
+                        injected_page_ref = Some(page.page_ref.clone());
+                        injected_page_format = Some("mkkv_v2".to_string());
+                        selected_evidence_ids =
+                            ordered_selected_memory_ids(std::slice::from_ref(page));
                         injected_kv_records = recs;
                         staged_page_for_sculpt = Some(page.clone());
                     }
                 } else if let Some(page) = self.active_kv_page.clone() {
+                    attempted_latent_kv = true;
                     let recs = self.authorize_and_stage_kv_page(
                         &page,
                         &session_arc,
@@ -5288,6 +5540,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     )?;
                     if !recs.is_empty() {
                         injected_latent_kv = true;
+                        injected_page_ref = Some(page.page_ref.clone());
+                        injected_page_format = Some("mkkv_v2".to_string());
+                        selected_evidence_ids =
+                            ordered_selected_memory_ids(std::slice::from_ref(&page));
                         injected_kv_records = recs;
                         staged_page_for_sculpt = Some(page);
                     }
@@ -5299,17 +5555,24 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         turn_snapshot.snapshot(),
                         frozen_read_ts,
                     ) {
-                        Ok(Some(page)) => {
+                        Ok(Some(resolved)) => {
+                            attempted_latent_kv = true;
                             let recs = self.authorize_and_stage_kv_page(
-                                &page,
+                                &resolved.page,
                                 &session_arc,
                                 turn_snapshot.snapshot(),
                                 frozen_read_ts,
                             )?;
                             if !recs.is_empty() {
                                 injected_latent_kv = true;
+                                injected_page_ref = Some(resolved.page.page_ref.clone());
+                                injected_page_format = Some("mkkv_v2".to_string());
+                                desired_evidence_ids = resolved.desired_memory_ids;
+                                selected_evidence_ids = resolved.selected_memory_ids;
+                                resolved_desired_records = resolved.desired_records;
+                                partial_page_hit = !resolved.is_exact_bundle_hit;
                                 injected_kv_records = recs;
-                                staged_page_for_sculpt = Some(page);
+                                staged_page_for_sculpt = Some(resolved.page);
                             }
                         }
                         Ok(None) => {}
@@ -6192,10 +6455,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if !pending.is_empty() {
             final_answer.push_str(&pending);
         }
-        let latent_kv_confirmed = self
-            .backend
-            .confirmed_mongrel_kv_injection()
-            .unwrap_or(injected_latent_kv);
+        let backend_injection_confirmation = if !attempted_latent_kv {
+            BackendInjectionConfirmation::NotAttempted
+        } else if !injected_latent_kv {
+            BackendInjectionConfirmation::Denied
+        } else {
+            match self.backend.confirmed_mongrel_kv_injection() {
+                Some(true) => BackendInjectionConfirmation::Confirmed,
+                Some(false) => BackendInjectionConfirmation::Denied,
+                None => BackendInjectionConfirmation::Unknown,
+            }
+        };
+        let latent_kv_confirmed =
+            backend_injection_confirmation == BackendInjectionConfirmation::Confirmed;
         let mut final_answer = if injected_latent_kv && latent_kv_confirmed {
             let (sanitized, _hygiene) =
                 crate::literal_handoff::sanitize_kv_turn_output(&final_answer);
@@ -6317,63 +6589,217 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         // Release active-turn guard BEFORE enqueueing post-turn async compilation (A1a pattern:
         // zero Turn-0 blocking, zero same-GPU decode/compile contention).
         let _ = active_turn_guard.take();
+        if desired_evidence_ids.is_empty() {
+            if let Some(ref hctx) = hybrid_miss_ctx {
+                desired_evidence_ids = hctx
+                    .packed
+                    .ordered_revisions
+                    .iter()
+                    .map(|r| r.memory_id)
+                    .collect();
+            } else if !evidence_map.is_empty() {
+                desired_evidence_ids = evidence_map.entries().map(|e| e.memory_id).collect();
+            }
+        }
         let async_page_compile = if let Some(ref sched) = self.async_page_compiler {
+            let should_compile_hybrid =
+                !injected_latent_kv && hybrid_miss_ctx.is_some() && self.config.tenant_id > 0;
+            let should_compile_partial = injected_latent_kv
+                && partial_page_hit
+                && !resolved_desired_records.is_empty()
+                && self.config.tenant_id > 0;
+            let should_compile_miss =
+                !injected_latent_kv && !evidence_map.is_empty() && self.config.tenant_id > 0;
             if self.config.async_compile_pages
                 && sched.is_enabled()
-                && !injected_latent_kv
-                && !evidence_map.is_empty()
-                && self.config.tenant_id > 0
+                && (should_compile_hybrid || should_compile_partial || should_compile_miss)
             {
-                let mut compile_records: Vec<crate::store::MemoryRecord> = Vec::new();
-                let mut seen_ids = HashSet::new();
-                for entry in evidence_map.entries() {
-                    if !seen_ids.insert(entry.memory_id) {
-                        continue;
-                    }
-                    if let Ok(Some(rec)) = self
+                if let Some(ref hctx) = hybrid_miss_ctx.filter(|_| should_compile_hybrid) {
+                    // Fail closed: require exact, ordered, complete revalidation of EVERY
+                    // constituent in `hctx.packed.ordered_revisions` (single-repo consistent,
+                    // active, authorized, temporally valid, unchanged content/bounds, and no
+                    // pending invalidations). Never drop a retired/revoked record or mask an
+                    // invalidation lookup error as empty!
+                    let pending_inv: Option<HashSet<i64>> = match self
                         .store
-                        .get_memory_at(entry.memory_id, Some(turn_snapshot.snapshot()))
+                        .pending_kv_invalidation_receipts(self.config.tenant_id)
                     {
-                        let repo_ok = match self.config.allowed_repos.as_ref() {
-                            Some(set) => set.contains(&rec.repo_id),
-                            None => rec.repo_id == self.config.default_repo_id,
-                        };
-                        if rec.state == "active"
-                            && rec.tenant_id == self.config.tenant_id
-                            && repo_ok
-                            && frozen_read_ts >= rec.valid_from_ts
-                            && frozen_read_ts <= rec.valid_to_ts
+                        Ok(receipts) => Some(receipts.into_iter().map(|(_, mid)| mid).collect()),
+                        Err(err) => {
+                            sched.record_enqueue_rejection(format!(
+                                "hybrid post-turn compile skipped: invalidation lookup failed: {err}"
+                            ));
+                            None
+                        }
+                    };
+                    if let Some(pending_inv) = pending_inv {
+                        let mut compile_records: Vec<crate::store::MemoryRecord> =
+                            Vec::with_capacity(hctx.packed.ordered_revisions.len());
+                        let mut seen_ids =
+                            HashSet::with_capacity(hctx.packed.ordered_revisions.len());
+                        let target_repo_opt =
+                            hctx.packed.ordered_revisions.first().map(|r| r.repo_id);
+                        let mut all_revisions_valid = !hctx.packed.ordered_revisions.is_empty();
+                        for rev in &hctx.packed.ordered_revisions {
+                            if !seen_ids.insert(rev.memory_id)
+                                || pending_inv.contains(&rev.memory_id)
+                            {
+                                all_revisions_valid = false;
+                                break;
+                            }
+                            let Some(target_repo) = target_repo_opt else {
+                                all_revisions_valid = false;
+                                break;
+                            };
+                            match self
+                                .store
+                                .get_memory_at(rev.memory_id, Some(turn_snapshot.snapshot()))
+                            {
+                                Ok(Some(rec)) => {
+                                    let repo_ok = match self.config.allowed_repos.as_ref() {
+                                        Some(set) => set.contains(&rec.repo_id),
+                                        None => rec.repo_id == self.config.default_repo_id,
+                                    };
+                                    let exact_match = rec.state == "active"
+                                        && rec.tenant_id == self.config.tenant_id
+                                        && repo_ok
+                                        && rec.repo_id == rev.repo_id
+                                        && rec.repo_id == target_repo
+                                        && frozen_read_ts >= rec.valid_from_ts
+                                        && frozen_read_ts <= rec.valid_to_ts
+                                        && rec.valid_from_ts == rev.valid_from_ts
+                                        && rec.valid_to_ts == rev.valid_to_ts
+                                        && crate::memory_page::sha256_bytes_hex(
+                                            rec.content.as_bytes(),
+                                        ) == rev.content_hash;
+                                    if exact_match {
+                                        compile_records.push(rec);
+                                    } else {
+                                        all_revisions_valid = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    all_revisions_valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_revisions_valid
+                            && compile_records.len() == hctx.packed.ordered_revisions.len()
                         {
-                            compile_records.push(rec);
+                            let target_repo = compile_records[0].repo_id;
+                            let req_epoch = if target_repo == self.config.default_repo_id {
+                                compile_scope_epoch.unwrap_or_else(|| {
+                                    sched.scope_epoch(self.config.tenant_id, target_repo)
+                                })
+                            } else {
+                                sched.scope_epoch(self.config.tenant_id, target_repo)
+                            };
+                            if let Ok(base_req) =
+                                crate::async_page_compile::AsyncPageCompileRequest::from_evidence_records(
+                                    self.config.tenant_id,
+                                    target_repo,
+                                    req_epoch,
+                                    self.config.min_policy_generation.max(1),
+                                    &compile_records,
+                                    Some(hctx.model_fingerprint.clone()),
+                                    Some(hctx.tokenizer_fingerprint.clone()),
+                                    hctx.adapter_fingerprint.clone(),
+                                )
+                            {
+                                if let Ok(req) = base_req.with_hybrid_context(
+                                    hctx.family,
+                                    hctx.packed.system_prompt.clone(),
+                                    hctx.packed.system_prompt_sha256.clone(),
+                                    hctx.packed.separator.clone(),
+                                    Some(hctx.packed.question.clone()),
+                                    Some(hctx.packed.question_sha256.clone()),
+                                    Some(hctx.packed.packed_evidence.clone()),
+                                    Some(hctx.tmax),
+                                ) {
+                                    let _ = sched.enqueue(req);
+                                }
+                            }
                         }
                     }
-                }
-                if !compile_records.is_empty() {
-                    let target_repo = compile_records[0].repo_id;
-                    let single_repo_records: Vec<crate::store::MemoryRecord> = compile_records
-                        .into_iter()
-                        .filter(|r| r.repo_id == target_repo)
-                        .collect();
-                    let req_epoch = if target_repo == self.config.default_repo_id {
-                        compile_scope_epoch.unwrap_or_else(|| {
-                            sched.scope_epoch(self.config.tenant_id, target_repo)
-                        })
+                } else {
+                    let mut compile_records: Vec<crate::store::MemoryRecord> = Vec::new();
+                    let mut seen_ids = HashSet::new();
+                    if should_compile_partial {
+                        for rec in &resolved_desired_records {
+                            if !seen_ids.insert(rec.id) {
+                                continue;
+                            }
+                            if let Ok(Some(live)) = self
+                                .store
+                                .get_memory_at(rec.id, Some(turn_snapshot.snapshot()))
+                            {
+                                let repo_ok = match self.config.allowed_repos.as_ref() {
+                                    Some(set) => set.contains(&live.repo_id),
+                                    None => live.repo_id == self.config.default_repo_id,
+                                };
+                                if live.state == "active"
+                                    && live.tenant_id == self.config.tenant_id
+                                    && repo_ok
+                                    && frozen_read_ts >= live.valid_from_ts
+                                    && frozen_read_ts <= live.valid_to_ts
+                                {
+                                    compile_records.push(live);
+                                }
+                            }
+                        }
                     } else {
-                        sched.scope_epoch(self.config.tenant_id, target_repo)
-                    };
-                    if let Ok(req) =
-                        crate::async_page_compile::AsyncPageCompileRequest::from_evidence_records(
-                            self.config.tenant_id,
-                            target_repo,
-                            req_epoch,
-                            self.config.min_policy_generation.max(1),
-                            &single_repo_records,
-                            self.kv_expected_model_fp.clone(),
-                            self.kv_expected_tokenizer_fp.clone(),
-                            self.kv_expected_adapter_fp.clone(),
-                        )
-                    {
-                        let _ = sched.enqueue(req);
+                        for entry in evidence_map.entries() {
+                            if !seen_ids.insert(entry.memory_id) {
+                                continue;
+                            }
+                            if let Ok(Some(rec)) = self
+                                .store
+                                .get_memory_at(entry.memory_id, Some(turn_snapshot.snapshot()))
+                            {
+                                let repo_ok = match self.config.allowed_repos.as_ref() {
+                                    Some(set) => set.contains(&rec.repo_id),
+                                    None => rec.repo_id == self.config.default_repo_id,
+                                };
+                                if rec.state == "active"
+                                    && rec.tenant_id == self.config.tenant_id
+                                    && repo_ok
+                                    && frozen_read_ts >= rec.valid_from_ts
+                                    && frozen_read_ts <= rec.valid_to_ts
+                                {
+                                    compile_records.push(rec);
+                                }
+                            }
+                        }
+                    }
+                    if !compile_records.is_empty() {
+                        let target_repo = compile_records[0].repo_id;
+                        let single_repo_records: Vec<crate::store::MemoryRecord> = compile_records
+                            .into_iter()
+                            .filter(|r| r.repo_id == target_repo)
+                            .collect();
+                        let req_epoch = if target_repo == self.config.default_repo_id {
+                            compile_scope_epoch.unwrap_or_else(|| {
+                                sched.scope_epoch(self.config.tenant_id, target_repo)
+                            })
+                        } else {
+                            sched.scope_epoch(self.config.tenant_id, target_repo)
+                        };
+                        if let Ok(req) =
+                            crate::async_page_compile::AsyncPageCompileRequest::from_evidence_records(
+                                self.config.tenant_id,
+                                target_repo,
+                                req_epoch,
+                                self.config.min_policy_generation.max(1),
+                                &single_repo_records,
+                                self.kv_expected_model_fp.clone(),
+                                self.kv_expected_tokenizer_fp.clone(),
+                                self.kv_expected_adapter_fp.clone(),
+                            )
+                        {
+                            let _ = sched.enqueue(req);
+                        }
                     }
                 }
             }
@@ -6399,9 +6825,49 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             kv_telemetry,
             kv_attn_sculpt,
             async_page_compile,
+            backend_injection_confirmation,
+            injected_page_ref,
+            injected_page_format,
+            desired_evidence_ids,
+            selected_evidence_ids,
+            partial_page_hit,
             finish_reason,
         })
     }
+}
+
+struct ResolvedKvPage {
+    page: crate::memory_page::PreparedKvPage,
+    desired_memory_ids: Vec<i64>,
+    desired_records: Vec<crate::store::MemoryRecord>,
+    selected_memory_ids: Vec<i64>,
+    is_exact_bundle_hit: bool,
+}
+
+struct HybridMissCompileContext {
+    family: HybridFamily,
+    packed: PackedHybridPrefix,
+    model_fingerprint: String,
+    tokenizer_fingerprint: String,
+    adapter_fingerprint: Option<String>,
+    tmax: u32,
+}
+
+fn ordered_selected_memory_ids(pages: &[crate::memory_page::PreparedKvPage]) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for p in pages {
+        let primary = p.memory_id();
+        if primary > 0 && seen.insert(primary) {
+            out.push(primary);
+        }
+        for &cid in p.constituent_memory_ids() {
+            if cid > 0 && seen.insert(cid) {
+                out.push(cid);
+            }
+        }
+    }
+    out
 }
 
 fn render_scip_block_presented_body(block: &crate::explore::CompiledEvidenceBlock) -> String {
@@ -7999,6 +8465,7 @@ impl TriPiBackend {
         self.pending_hybrid_messages = None;
         self.pending_hybrid_tenant = None;
         self.pending_hybrid_fallback_occurred = false;
+        self.confirmed_hybrid_state_restored = None;
     }
 
     fn hybrid_family(&self) -> Result<HybridFamily> {
@@ -8336,6 +8803,14 @@ impl TriPiBackend {
         }
         let parsed: serde_json::Value = serde_json::from_slice(&body_bytes)?;
         let ts_stats = parsed.get("tripi_stats");
+        self.confirmed_hybrid_state_restored = parsed
+            .get("hybrid_state_restored")
+            .and_then(|v| v.as_bool())
+            .or_else(|| {
+                ts_stats
+                    .and_then(|t| t.get("hybrid_state_restored"))
+                    .and_then(|v| v.as_bool())
+            });
         self.last_renderer_digest = ts_stats
             .and_then(|t| t.get("renderer_digest"))
             .and_then(|v| v.as_str())
@@ -8611,99 +9086,6 @@ pub enum HybridCaptureOutcome {
     NoHits,
 }
 
-/// S3.1.6 manifest geometry decoded from one captured hybrid-state page.
-struct HybridManifestGeometry {
-    layer_set: Vec<u16>,
-    shape: Vec<usize>,
-    dtype: String,
-    quantization: String,
-    position_contract: String,
-}
-
-/// Manifest `quantization` label: v1 FP16 pages are `"none"` and v1 Q8_0 pages are `"q8_0"`,
-/// while v2 disk-quantized recurrent pages append `+recurrent_<quant>`.
-fn hybrid_quantization_label(kv_type: u8, recurrent_quant: HybridRecurrentQuant) -> String {
-    match recurrent_quant {
-        HybridRecurrentQuant::Fp32 => {
-            if kv_type == 0 {
-                "none".to_string()
-            } else {
-                "q8_0".to_string()
-            }
-        }
-        other => {
-            let kv_label = if kv_type == 0 { "f16" } else { "q8_0" };
-            format!("{kv_label}+recurrent_{}", other.as_str())
-        }
-    }
-}
-
-/// Manifest `position_contract` label: the recorded CHSP contract bytes (when present) bound to
-/// the envelope `n_pos` / `tmax`.
-fn hybrid_position_contract(recorded: &[u8], n_pos: u32, tmax: u32) -> String {
-    let base = if recorded.is_empty() {
-        "prefix_restore".to_string()
-    } else {
-        String::from_utf8_lossy(recorded).into_owned()
-    };
-    format!("{base}:n_pos={n_pos}:tmax={tmax}")
-}
-
-/// Decode the family header of one captured page into its S3.1.6 manifest geometry.
-fn hybrid_manifest_geometry(
-    family: HybridFamily,
-    page_bytes: &[u8],
-    n_pos: u32,
-) -> Result<HybridManifestGeometry> {
-    match family {
-        HybridFamily::Cascade => {
-            let decoded = crate::cascade_state_page::CascadeStatePage::decode(page_bytes)?;
-            let recurrent_quant = decoded.recurrent_quant()?;
-            let header = &decoded.header;
-            let layer_set: Vec<u16> = (0..header.n_mamba.saturating_add(header.n_attn))
-                .filter_map(|id| u16::try_from(id).ok())
-                .collect();
-            Ok(HybridManifestGeometry {
-                layer_set,
-                shape: vec![
-                    n_pos as usize,
-                    header.n_kv_heads as usize,
-                    header.head_dim as usize,
-                ],
-                dtype: header.kv_type.as_str().to_string(),
-                quantization: hybrid_quantization_label(header.kv_type.as_u8(), recurrent_quant),
-                position_contract: hybrid_position_contract(
-                    &header.position_contract,
-                    n_pos,
-                    decoded.envelope.tmax,
-                ),
-            })
-        }
-        HybridFamily::Qwen4 => {
-            let decoded = crate::qwen4_state_page::Qwen4StatePage::decode(page_bytes)?;
-            let recurrent_quant = decoded.recurrent_quant()?;
-            let header = &decoded.header;
-            let mut layer_set: Vec<u16> = decoded
-                .layers
-                .iter()
-                .map(|layer| layer.row.layer_id)
-                .collect();
-            layer_set.sort_unstable();
-            Ok(HybridManifestGeometry {
-                layer_set,
-                shape: vec![
-                    n_pos as usize,
-                    header.n_kv_heads as usize,
-                    header.head_dim as usize,
-                ],
-                dtype: header.kv_type.as_str().to_string(),
-                quantization: hybrid_quantization_label(header.kv_type.as_u8(), recurrent_quant),
-                position_contract: hybrid_position_contract(&[], n_pos, decoded.envelope.tmax),
-            })
-        }
-    }
-}
-
 impl<B: LlamaBackend> MindfallRuntime<B> {
     /// Adapter fingerprint every hybrid page envelope must carry: the loaded adapter's SHA-256,
     /// or all-zero when no request-time adapter is loaded.
@@ -8851,6 +9233,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 Some(format!(
                     "page {page_ref} system_prompt_sha256 does not match this turn"
                 ))
+            } else if manifest.separator.as_deref() != Some(packed.separator.as_str()) {
+                Some(format!(
+                    "page {page_ref} separator {:?} does not match serving separator '{}'",
+                    manifest.separator, packed.separator
+                ))
+            } else if manifest.enable_thinking != Some(false) {
+                Some(format!(
+                    "page {page_ref} enable_thinking {:?} does not match hybrid non-thinking contract",
+                    manifest.enable_thinking
+                ))
             } else if manifest.ordered_revisions.len() != packed.ordered_revisions.len()
                 || !manifest
                     .ordered_revisions
@@ -8887,13 +9279,34 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         };
         let hmac_key = self.config.page_hmac_key.as_ref().map(|key| key.as_bytes());
         let (manifest, raw_bytes, latent) =
-            page_store.load_verified_for_cartridge(&page_ref, hmac_key)?;
-        let latent_bytes = latent.ok_or_else(|| {
-            MindfallError::Validation(format!(
-                "page {page_ref} is missing its .lat hybrid-state blob"
-            ))
-        })?;
-        crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent_bytes)?;
+            match page_store.load_verified_for_cartridge(&page_ref, hmac_key) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(ref sched) = self.async_page_compiler {
+                        sched.invalidate_completed_page_ref(&page_ref);
+                    }
+                    return Err(e);
+                }
+            };
+        let latent_bytes = match latent {
+            Some(b) => b,
+            None => {
+                if let Some(ref sched) = self.async_page_compiler {
+                    sched.invalidate_completed_page_ref(&page_ref);
+                }
+                return Err(MindfallError::Validation(format!(
+                    "page {page_ref} is missing its .lat hybrid-state blob"
+                )));
+            }
+        };
+        if let Err(e) =
+            crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent_bytes)
+        {
+            if let Some(ref sched) = self.async_page_compiler {
+                sched.invalidate_completed_page_ref(&page_ref);
+            }
+            return Err(e);
+        }
         if manifest.hybrid_family() != Some(family) {
             return Err(MindfallError::Validation(format!(
                 "page {page_ref} is not a '{}' hybrid-state page",
@@ -9094,9 +9507,37 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         else {
             return self.run_turn_with_kv_page_and_hints(question, None, None, None);
         };
-        let Some(selection) = self.select_hybrid_page(family, &packed, &page_store)? else {
-            return self.run_turn_with_kv_page_and_hints(question, None, None, None);
+        let make_hybrid_miss_ctx = |packed_ref: &PackedHybridPrefix| -> HybridMissCompileContext {
+            let adapter_fp = self
+                .expected_hybrid_adapter_fp()
+                .ok()
+                .map(|b| hex_encode(&b));
+            let tmax = self
+                .backend
+                .effective_context_window()
+                .and_then(|c| u32::try_from(c).ok())
+                .filter(|&c| c > 0)
+                .unwrap_or(8192);
+            HybridMissCompileContext {
+                family,
+                packed: packed_ref.clone(),
+                model_fingerprint: contract.model_fingerprint.clone(),
+                tokenizer_fingerprint: contract.tokenizer_fingerprint.clone(),
+                adapter_fingerprint: adapter_fp,
+                tmax,
+            }
         };
+        let Some(selection) = self.select_hybrid_page(family, &packed, &page_store)? else {
+            let hctx = make_hybrid_miss_ctx(&packed);
+            return self.run_turn_with_kv_page_and_hints_with_hybrid_miss(
+                question,
+                None,
+                None,
+                None,
+                Some(hctx),
+            );
+        };
+        let _active_turn_guard = self.async_page_compiler.as_ref().map(|s| s.enter_turn());
         self.authorize_hybrid_page(&selection, snap.snapshot(), frozen_read_ts)?;
         let expected_adapter = self.expected_hybrid_adapter_fp()?;
         let page_adapter = match selection.manifest.adapter_fingerprint.as_deref() {
@@ -9128,6 +9569,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         {
             HybridLoadOutcome::Stored { .. } => {}
             HybridLoadOutcome::CacheFull => {
+                drop(_active_turn_guard);
                 self.backend.clear_hybrid_state();
                 return self.run_turn_with_kv_page_and_hints(question, None, None, None);
             }
@@ -9173,6 +9615,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             }
         }
         if failure.is_some() && self.backend.hybrid_restore_fallback_occurred() {
+            drop(_active_turn_guard);
             self.backend
                 .set_max_tokens_per_step(prev_max_tokens_override);
             self.backend.clear_hybrid_state();
@@ -9188,6 +9631,29 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .map(|(_, completion)| completion)
             .unwrap_or(sampled_steps);
 
+        let backend_injection_confirmation = match self.backend.confirmed_hybrid_state_restore() {
+            Some(true) => BackendInjectionConfirmation::Confirmed,
+            Some(false) => BackendInjectionConfirmation::Denied,
+            None => BackendInjectionConfirmation::Unknown,
+        };
+        let execution_route =
+            if backend_injection_confirmation == BackendInjectionConfirmation::Confirmed {
+                Some(ExecutionRoute::LatentKvInjection)
+            } else {
+                None
+            };
+        let desired_evidence_ids: Vec<i64> = packed
+            .ordered_revisions
+            .iter()
+            .map(|r| r.memory_id)
+            .collect();
+        let selected_evidence_ids: Vec<i64> = selection
+            .manifest
+            .ordered_revisions
+            .iter()
+            .map(|r| r.memory_id)
+            .collect();
+
         self.advance_session_hybrid_branch_turn();
         Ok(RuntimeTurnOutput {
             full_transcript: answer.clone(),
@@ -9198,7 +9664,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             final_kv_position: self.backend.kv_position(),
             verification: None,
             citation_trie_audit: None,
-            execution_route: None,
+            execution_route,
             recommended_route: None,
             attribution_audit: None,
             pipeline_overlap: None,
@@ -9206,6 +9672,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             kv_telemetry: self.backend.last_kv_turn_telemetry(),
             kv_attn_sculpt: None,
             async_page_compile: self.async_page_compiler.as_ref().map(|s| s.telemetry()),
+            backend_injection_confirmation,
+            injected_page_ref: Some(selection.page_ref),
+            injected_page_format: Some(
+                crate::async_page_compile::CompiledPageFormat::from_hybrid_family(family)
+                    .as_str()
+                    .to_string(),
+            ),
+            desired_evidence_ids,
+            selected_evidence_ids,
+            partial_page_hit: false,
             finish_reason: self
                 .backend
                 .last_finish_reason()
@@ -9333,7 +9809,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let raw = packed.raw_bytes.clone();
         let lat_sha = hex_encode(&sha256_bytes(&latent));
         let page_ref = format!("hs_{}_{}", family.as_str(), &lat_sha[..32]);
-        let geometry = hybrid_manifest_geometry(family, &latent, page.n_pos)?;
+        let geometry = crate::memory_page::hybrid_manifest_geometry(family, &latent, page.n_pos)?;
         let representation_kind = match family {
             HybridFamily::Cascade => "cascade_hybrid_state".to_string(),
             HybridFamily::Qwen4 => "qwen4_hybrid_state".to_string(),

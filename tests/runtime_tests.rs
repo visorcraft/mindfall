@@ -1693,6 +1693,13 @@ fn test_audit_sanitize_final_answer_tag_boundary_and_provenance_budget() {
         kv_telemetry: None,
         kv_attn_sculpt: None,
         async_page_compile: None,
+        backend_injection_confirmation:
+            mindfall::runtime::BackendInjectionConfirmation::NotAttempted,
+        injected_page_ref: None,
+        injected_page_format: None,
+        desired_evidence_ids: Vec::new(),
+        selected_evidence_ids: Vec::new(),
+        partial_page_hit: false,
         finish_reason: "stop".into(),
     };
     let prov = format_turn_provenance(&fake_out).expect("provenance");
@@ -3365,6 +3372,9 @@ fn tier1_scip_compact_evidence_and_mongrel_kv_v2_backend_hook() {
         fn inject_mongrel_kv_page(&mut self, _page: &PreparedKvPage) -> mindfall::Result<bool> {
             self.inject_calls += 1;
             Ok(self.inject_returns)
+        }
+        fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+            Some(self.inject_calls > 0 && self.inject_returns)
         }
     }
     let page_dir = TempDir::new().unwrap();
@@ -6447,6 +6457,9 @@ fn latent_kv_turn_applies_output_hygiene_without_touching_explicit_audit_path() 
             self.inject_calls += 1;
             Ok(self.inject_returns)
         }
+        fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+            Some(self.inject_calls > 0 && self.inject_returns)
+        }
     }
 
     let dir = TempDir::new().unwrap();
@@ -6820,6 +6833,9 @@ fn run_turn_resolves_kv_page_from_store_and_fails_closed() {
             self.inject_calls += 1;
             Ok(true)
         }
+        fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+            Some(self.inject_calls > 0)
+        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -7189,6 +7205,9 @@ fn run_turn_query_driven_selects_matching_page_over_newer_unrelated_page() {
         ) -> mindfall::Result<bool> {
             self.injected_refs.push(page.page_ref.clone());
             Ok(true)
+        }
+        fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+            Some(!self.injected_refs.is_empty())
         }
     }
 
@@ -7680,6 +7699,9 @@ fn resolve_kv_page_from_store_composes_multipages_with_pack_order_and_registers_
             self.inject_calls += 1;
             Ok(true)
         }
+        fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+            Some(self.inject_calls > 0)
+        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -7992,6 +8014,9 @@ fn strict_kv_fingerprints_fails_closed_without_explicit_expected_fps() {
         ) -> mindfall::Result<bool> {
             self.inject_calls += 1;
             Ok(true)
+        }
+        fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+            Some(self.inject_calls > 0)
         }
     }
 
@@ -14257,6 +14282,7 @@ fn increment_b2_cmi_trust_ring_dominance_and_exact_mem_load_and_mcp_get() {
             allow_retire: false,
             now_ns: Some(300),
             guarded_supersede: false,
+            ..Default::default()
         },
     };
     serve_mcp_stdio(
@@ -16156,6 +16182,9 @@ fn resolve_kv_page_from_store_rebases_singleton_page_with_nonzero_captured_origi
             self.last_wire = page.raw_mongrel_kv_bytes().to_vec();
             self.inject_calls += 1;
             Ok(true)
+        }
+        fn confirmed_mongrel_kv_injection(&self) -> Option<bool> {
+            Some(self.inject_calls > 0)
         }
     }
 

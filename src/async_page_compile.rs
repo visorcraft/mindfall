@@ -24,11 +24,16 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MindfallError, Result};
+use crate::hybrid_state_page::{
+    detect_hybrid_family, HybridEnvelope, HybridFamily, MAX_HYBRID_PAGE_BYTES,
+};
 use crate::memory_page::{
-    compute_combined_checksum, decode_mongrel_kv_blob, sha256_bytes_hex,
-    verify_manifest_and_mongrel_kv_blob, MemoryPageManifest, MemoryPageStore, MongrelKvPageSession,
-    MongrelKvPrefixKeyInput, PagePayload, PageTransport, PrefixKvCacheIndex,
-    PrefixObservationClass, MAX_MONGREL_KV_BLOB_BYTES, MONGREL_KV_VERSION_V2,
+    compute_combined_checksum, decode_mongrel_kv_blob, hybrid_manifest_geometry,
+    resolve_max_mongrel_kv_blob_bytes, sha256_bytes_hex, verify_manifest_and_hybrid_blob,
+    verify_manifest_and_mongrel_kv_blob, CompletedPageProbe, MemoryPageManifest, MemoryPageStore,
+    MongrelKvPageSession, MongrelKvPrefixKeyInput, OrderedRevision, PageArtifactStatSnapshot,
+    PagePayload, PageTransport, PrefixKvCacheIndex, PrefixObservationClass,
+    COMPOSITE_MANIFEST_SCHEMA, MAX_MANIFEST_BYTES, MONGREL_KV_VERSION_V2,
 };
 use crate::runtime::PageHmacKey;
 use crate::store::{MemoryRecord, MindfallStore};
@@ -104,6 +109,8 @@ pub struct AsyncCompileEvidenceItem {
     pub repo_id: i64,
     pub revision_ts: i64,
     pub valid_to_ts: i64,
+    #[serde(default)]
+    pub lineage_id: i64,
     pub symbol_path: String,
     pub memory_kind: String,
     pub content: String,
@@ -124,6 +131,34 @@ pub struct AsyncPageCompileRequest {
     pub model_fingerprint: Option<String>,
     pub tokenizer_fingerprint: Option<String>,
     pub adapter_fingerprint: Option<String>,
+    /// Optional hybrid-state family (`"qwen4"` or `"cascade"`) when compiling an MHSP/CHSP page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_family: Option<String>,
+    /// Optional system prompt text for hybrid-state compilation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_system_prompt: Option<String>,
+    /// Optional SHA-256 of the system prompt (or empty string) bound in schema-2 hybrid manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_system_prompt_sha256: Option<String>,
+    /// Optional evidence/question separator bound in schema-2 hybrid manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_separator: Option<String>,
+    /// Optional question text for hybrid-state capture endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_question: Option<String>,
+    /// Optional audit-only SHA-256 of the continuation question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_question_sha256: Option<String>,
+    /// Optional ordered `<mem_result mode="hybrid_prefix">` block for hybrid capture endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_packed_evidence: Option<String>,
+    /// Optional served `tmax` ceiling forwarded to hybrid capture endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_tmax: Option<u32>,
+    /// Optional exact expected `HybridEnvelope::prefix_token_sha256` hex digest when known
+    /// upfront by the caller (e.g. from local tokenizer pre-check or contract).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_expected_prefix_sha256: Option<String>,
 }
 
 impl AsyncPageCompileRequest {
@@ -190,6 +225,7 @@ impl AsyncPageCompileRequest {
                 repo_id: rec.repo_id,
                 revision_ts: rec.valid_from_ts,
                 valid_to_ts: rec.valid_to_ts,
+                lineage_id: rec.origin_lineage_id,
                 symbol_path: rec.symbol_path.clone(),
                 memory_kind: rec.memory_kind.clone(),
                 content: rec.content.clone(),
@@ -232,7 +268,104 @@ impl AsyncPageCompileRequest {
             model_fingerprint,
             tokenizer_fingerprint,
             adapter_fingerprint,
+            hybrid_family: None,
+            hybrid_system_prompt: None,
+            hybrid_system_prompt_sha256: None,
+            hybrid_separator: None,
+            hybrid_question: None,
+            hybrid_question_sha256: None,
+            hybrid_packed_evidence: None,
+            hybrid_tmax: None,
+            hybrid_expected_prefix_sha256: None,
         })
+    }
+
+    /// Bind an explicit expected `HybridEnvelope::prefix_token_sha256` (64-char hex) to this
+    /// compile request; `CompiledPageArtifact::from_hybrid_state` fails closed if the returned
+    /// hybrid envelope carries a different prefix digest.
+    pub fn with_expected_hybrid_prefix_sha256(
+        mut self,
+        expected_prefix_sha256: Option<String>,
+    ) -> Result<Self> {
+        if let Some(ref s) = expected_prefix_sha256 {
+            if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(MindfallError::Validation(format!(
+                    "hybrid_expected_prefix_sha256 must be a 64-character hex digest (got '{s}')"
+                )));
+            }
+        }
+        self.hybrid_expected_prefix_sha256 = expected_prefix_sha256;
+        Ok(self)
+    }
+
+    /// Canonical SHA-256 commitment for the question-independent reusable document prefix
+    /// (`family`, `system_prompt_sha256`, `separator`, packed evidence body, and ordered
+    /// revisions) used to bind HTTP hybrid compiler responses to the requested prefix.
+    pub fn reusable_hybrid_prefix_sha256(&self) -> String {
+        let payload = serde_json::json!({
+            "v": 1u32,
+            "hybrid_family": self.hybrid_family.as_deref().unwrap_or(""),
+            "system_prompt_sha256": self.hybrid_system_prompt_sha256.as_deref().unwrap_or(""),
+            "separator": self.hybrid_separator.as_deref().unwrap_or(""),
+            "evidence_sha256": self
+                .hybrid_packed_evidence
+                .as_deref()
+                .map(|s| sha256_bytes_hex(s.as_bytes()))
+                .unwrap_or_else(|| self.evidence_sha256.clone()),
+            "revisions": self
+                .evidence_items
+                .iter()
+                .map(|i| (i.memory_id, i.repo_id, i.revision_ts, i.valid_to_ts, &i.content_hash))
+                .collect::<Vec<_>>(),
+        });
+        sha256_bytes_hex(&serde_json::to_vec(&payload).unwrap_or_default())
+    }
+
+    /// Attach Approach 2 hybrid-state (`MHSP`/`CHSP`) capture/manifest framing metadata and
+    /// fold the hybrid contract fields into `prefix_key` so distinct families or system prompts
+    /// never collide in scheduler deduplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hybrid_context(
+        mut self,
+        family: HybridFamily,
+        system_prompt: Option<String>,
+        system_prompt_sha256: String,
+        separator: String,
+        question: Option<String>,
+        question_sha256: Option<String>,
+        packed_evidence: Option<String>,
+        tmax: Option<u32>,
+    ) -> Result<Self> {
+        self.hybrid_family = Some(family.as_str().to_string());
+        self.hybrid_system_prompt = system_prompt;
+        self.hybrid_system_prompt_sha256 = Some(system_prompt_sha256);
+        self.hybrid_separator = Some(separator);
+        self.hybrid_question = question;
+        self.hybrid_question_sha256 = question_sha256;
+        self.hybrid_packed_evidence = packed_evidence;
+        self.hybrid_tmax = tmax;
+        let reusable_prefix_sha256 = self.reusable_hybrid_prefix_sha256();
+        let key_payload = serde_json::json!({
+            "v": 2u32,
+            "tenant_id": self.tenant_id,
+            "repo_id": self.repo_id,
+            "policy_generation": self.policy_generation,
+            "evidence_sha256": &self.evidence_sha256,
+            "reusable_prefix_sha256": &reusable_prefix_sha256,
+            "revisions": self.evidence_items
+                .iter()
+                .map(|i| (i.memory_id, i.repo_id, i.revision_ts, i.valid_to_ts, &i.content_hash))
+                .collect::<Vec<_>>(),
+            "model_fingerprint": &self.model_fingerprint,
+            "tokenizer_fingerprint": &self.tokenizer_fingerprint,
+            "adapter_fingerprint": &self.adapter_fingerprint,
+            "hybrid_family": &self.hybrid_family,
+            "hybrid_system_prompt_sha256": &self.hybrid_system_prompt_sha256,
+            "hybrid_separator": &self.hybrid_separator,
+            "hybrid_tmax": self.hybrid_tmax,
+        });
+        self.prefix_key = sha256_bytes_hex(&serde_json::to_vec(&key_payload)?);
+        Ok(self)
     }
 
     /// Canonical deduplication key `(tenant_id, repo_id, prefix_key)`.
@@ -241,13 +374,51 @@ impl AsyncPageCompileRequest {
     }
 }
 
+/// Wire format of a verified [`CompiledPageArtifact`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompiledPageFormat {
+    /// `MKKV` v2 mixed-precision KV cache page.
+    MongrelKvV2,
+    /// `MHSP` v1/v2 Qwen4 hybrid-state page.
+    Mhsp,
+    /// `CHSP` v1/v2 Cascade 3 hybrid-state page.
+    Chsp,
+}
+
+impl CompiledPageFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MongrelKvV2 => "mkkv_v2",
+            Self::Mhsp => "mhsp",
+            Self::Chsp => "chsp",
+        }
+    }
+
+    pub const fn from_hybrid_family(family: HybridFamily) -> Self {
+        match family {
+            HybridFamily::Qwen4 => Self::Mhsp,
+            HybridFamily::Cascade => Self::Chsp,
+        }
+    }
+
+    pub const fn hybrid_family(self) -> Option<HybridFamily> {
+        match self {
+            Self::MongrelKvV2 => None,
+            Self::Mhsp => Some(HybridFamily::Qwen4),
+            Self::Chsp => Some(HybridFamily::Cascade),
+        }
+    }
+}
+
 /// Verified compiled page artifact returned by a [`PageCompiler`].
 #[derive(Debug, Clone)]
 pub struct CompiledPageArtifact {
+    pub format: CompiledPageFormat,
     pub page_ref: String,
     pub manifest: MemoryPageManifest,
     pub payload: PagePayload,
-    pub prefix_key_input: MongrelKvPrefixKeyInput,
+    pub prefix_key_input: Option<MongrelKvPrefixKeyInput>,
     pub n_tokens: u32,
     pub blob_bytes: usize,
     pub observation_class: PrefixObservationClass,
@@ -273,6 +444,11 @@ impl CompiledPageArtifact {
             return Err(MindfallError::Authorization(format!(
                 "invalid scope ({}, {}) for compiled page artifact",
                 request.tenant_id, request.repo_id
+            )));
+        }
+        if let Some(ref req_fam) = request.hybrid_family {
+            return Err(MindfallError::Validation(format!(
+                "received MongrelKV v2 (MKKV) artifact for hybrid-state ('{req_fam}') compile request"
             )));
         }
         let primary = request.evidence_items.first().ok_or_else(|| {
@@ -392,14 +568,279 @@ impl CompiledPageArtifact {
         };
 
         Ok(Self {
+            format: CompiledPageFormat::MongrelKvV2,
             page_ref,
             manifest,
             payload,
-            prefix_key_input,
+            prefix_key_input: Some(prefix_key_input),
             n_tokens,
             blob_bytes,
             observation_class: PrefixObservationClass::PersistentWorkspace,
         })
+    }
+
+    /// Construct a fully validated `MHSP` (Qwen4) or `CHSP` (Cascade 3) schema-2 composite
+    /// hybrid-state page artifact bound to `request`.
+    ///
+    /// Validates the magic, common 152-byte envelope, full family header & tensor layout
+    /// (`Qwen4StatePage::decode` / `CascadeStatePage::decode`), expected serving fingerprints
+    /// (when provided), schema-2 composite invariants, and combined checksum.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hybrid_state(
+        request: &AsyncPageCompileRequest,
+        page_ref: impl Into<String>,
+        hybrid_bytes: Vec<u8>,
+        expected_tokenizer_fingerprint: Option<&str>,
+        expected_model_fingerprint: Option<&str>,
+        expected_adapter_fingerprint: Option<&str>,
+        hmac_key: Option<&PageHmacKey>,
+    ) -> Result<Self> {
+        if request.tenant_id <= 0 || request.repo_id <= 0 {
+            return Err(MindfallError::Authorization(format!(
+                "invalid scope ({}, {}) for compiled hybrid page artifact",
+                request.tenant_id, request.repo_id
+            )));
+        }
+        let primary = request.evidence_items.first().ok_or_else(|| {
+            MindfallError::Validation("compiled hybrid page request has no evidence items".into())
+        })?;
+        let family = detect_hybrid_family(&hybrid_bytes)?;
+        if let Some(ref req_fam) = request.hybrid_family {
+            if !req_fam.eq_ignore_ascii_case(family.as_str()) {
+                return Err(MindfallError::Validation(format!(
+                    "compiled hybrid page magic family '{}' != requested hybrid_family '{req_fam}'",
+                    family.as_str()
+                )));
+            }
+        }
+        let env = HybridEnvelope::decode(&hybrid_bytes)?;
+        let _quant = env.recurrent_quant()?;
+        if env.n_pos == 0 || env.tmax == 0 {
+            return Err(MindfallError::Validation(format!(
+                "compiled hybrid page has invalid zero envelope bounds (n_pos={}, tmax={})",
+                env.n_pos, env.tmax
+            )));
+        }
+        if env.prefix_token_sha256 == [0u8; 32] {
+            return Err(MindfallError::Validation(
+                "compiled hybrid page carries an all-zero prefix_token_sha256".into(),
+            ));
+        }
+        let geometry = hybrid_manifest_geometry(family, &hybrid_bytes, env.n_pos)?;
+
+        let hex32 = |bytes: &[u8; 32]| -> String {
+            let mut s = String::with_capacity(64);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+            }
+            s
+        };
+        let env_model_fp = hex32(&env.model_fingerprint);
+        let env_tok_fp = hex32(&env.tokenizer_fingerprint);
+        let env_adapter_fp = hex32(&env.adapter_fingerprint);
+        let env_prefix_sha = hex32(&env.prefix_token_sha256);
+
+        if let Some(ref exp_prefix) = request.hybrid_expected_prefix_sha256 {
+            if !env_prefix_sha.eq_ignore_ascii_case(exp_prefix) {
+                return Err(MindfallError::Validation(format!(
+                    "compiled hybrid page prefix_token_sha256 '{env_prefix_sha}' != expected '{exp_prefix}'"
+                )));
+            }
+        }
+        if family == HybridFamily::Cascade && env.adapter_fingerprint != [0u8; 32] {
+            return Err(MindfallError::Authorization(
+                "Cascade hybrid-state page must carry an all-zero adapter fingerprint".into(),
+            ));
+        }
+        let exp_model = expected_model_fingerprint
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MindfallError::Validation(
+                    "compiled hybrid page requires explicit expected model_fingerprint".into(),
+                )
+            })?;
+        if !env_model_fp.eq_ignore_ascii_case(exp_model) {
+            return Err(MindfallError::Validation(format!(
+                "compiled hybrid page model_fingerprint '{env_model_fp}' != expected '{exp_model}'"
+            )));
+        }
+        let exp_tok = expected_tokenizer_fingerprint
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MindfallError::Validation(
+                    "compiled hybrid page requires explicit expected tokenizer_fingerprint".into(),
+                )
+            })?;
+        if !env_tok_fp.eq_ignore_ascii_case(exp_tok) {
+            return Err(MindfallError::Validation(format!(
+                "compiled hybrid page tokenizer_fingerprint '{env_tok_fp}' != expected '{exp_tok}'"
+            )));
+        }
+        if let Some(exp_adapter) = expected_adapter_fingerprint.filter(|s| !s.is_empty()) {
+            if !env_adapter_fp.eq_ignore_ascii_case(exp_adapter) {
+                return Err(MindfallError::Validation(format!(
+                    "compiled hybrid page adapter_fingerprint '{env_adapter_fp}' != expected '{exp_adapter}'"
+                )));
+            }
+        } else if env.adapter_fingerprint != [0u8; 32] {
+            return Err(MindfallError::Authorization(format!(
+                "compiled hybrid page carries unexpected non-zero adapter_fingerprint '{env_adapter_fp}' when no adapter was expected"
+            )));
+        }
+
+        let page_ref = page_ref.into();
+        let raw_bytes = match (
+            request.hybrid_packed_evidence.as_deref(),
+            request.hybrid_separator.as_deref(),
+            request.hybrid_question.as_deref(),
+        ) {
+            (Some(packed), Some(sep), Some(q)) => format!("{packed}{sep}{q}").into_bytes(),
+            (Some(packed), _, _) => packed.as_bytes().to_vec(),
+            _ => request.evidence_text.as_bytes().to_vec(),
+        };
+        let content_hash = sha256_bytes_hex(&raw_bytes);
+        let checksum = compute_combined_checksum(&raw_bytes, Some(&hybrid_bytes));
+
+        let ordered_revisions: Vec<OrderedRevision> = request
+            .evidence_items
+            .iter()
+            .map(|item| OrderedRevision {
+                memory_id: item.memory_id,
+                revision_id: item.memory_id,
+                lineage_id: if item.lineage_id > 0 {
+                    item.lineage_id
+                } else {
+                    item.memory_id
+                },
+                content_hash: item.content_hash.clone(),
+                valid_from_ts: item.revision_ts,
+                valid_to_ts: item.valid_to_ts,
+                repo_id: item.repo_id,
+            })
+            .collect();
+        let first_rev = &ordered_revisions[0];
+        let system_prompt_sha256 = request
+            .hybrid_system_prompt_sha256
+            .clone()
+            .unwrap_or_else(|| sha256_bytes_hex(b""));
+        let separator = request
+            .hybrid_separator
+            .clone()
+            .unwrap_or_else(|| "\n\n".to_string());
+
+        let mut manifest = MemoryPageManifest {
+            memory_id: first_rev.memory_id,
+            revision_id: first_rev.revision_id,
+            parent_id: None,
+            lineage_id: first_rev.lineage_id,
+            principal_scope: (request.tenant_id, primary.repo_id),
+            policy_generation: request.policy_generation.max(1),
+            transaction_generation: request.scope_epoch.max(1),
+            valid_from_ts: first_rev.valid_from_ts,
+            valid_to_ts: first_rev.valid_to_ts,
+            content_hash,
+            source_byte_ranges: vec![(0, raw_bytes.len())],
+            tokenizer_fingerprint: env_tok_fp,
+            token_ids: Vec::new(),
+            byte_token_map: Vec::new(),
+            embedder_fingerprint: String::new(),
+            representation_kind: family.representation_kind().to_string(),
+            model_fingerprint: env_model_fp,
+            adapter_fingerprint: Some(env_adapter_fp),
+            layer_set: geometry.layer_set,
+            shape: geometry.shape,
+            dtype: geometry.dtype,
+            quantization: geometry.quantization,
+            position_contract: geometry.position_contract,
+            payload_reference: page_ref.clone(),
+            checksum,
+            manifest_hmac_hex: None,
+            manifest_schema: Some(COMPOSITE_MANIFEST_SCHEMA),
+            ordered_revisions,
+            prefix_token_sha256: Some(env_prefix_sha),
+            n_pos: Some(env.n_pos),
+            tmax: Some(env.tmax),
+            enable_thinking: Some(false),
+            separator: Some(separator),
+            family: Some(family.as_str().to_string()),
+            question_sha256: request.hybrid_question_sha256.clone(),
+            system_prompt_sha256: Some(system_prompt_sha256),
+            chunk_spans: Vec::new(),
+            rank0_chunk_id: None,
+            chunk_layout_unknown: false,
+            constituent_memory_ids: Vec::new(),
+            captured_token_origin: None,
+        };
+        manifest.validate_composite_schema()?;
+        verify_manifest_and_hybrid_blob(&manifest, &hybrid_bytes)?;
+        if let Some(key) = hmac_key {
+            manifest.sign_hmac(key.as_bytes())?;
+        }
+
+        let blob_bytes = hybrid_bytes.len();
+        let n_tokens = env.n_pos;
+        let payload = PagePayload {
+            raw_bytes,
+            latent_blob: Some(hybrid_bytes),
+        };
+        Ok(Self {
+            format: CompiledPageFormat::from_hybrid_family(family),
+            page_ref,
+            manifest,
+            payload,
+            prefix_key_input: None,
+            n_tokens,
+            blob_bytes,
+            observation_class: PrefixObservationClass::PersistentWorkspace,
+        })
+    }
+
+    /// Detect the compiled page wire format from its first 4 magic bytes (`MKKV`, `MHSP`, `CHSP`)
+    /// and dispatch through the corresponding strict decoder, manifest builder, and validator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_wire_bytes(
+        request: &AsyncPageCompileRequest,
+        page_ref: impl Into<String>,
+        wire_bytes: Vec<u8>,
+        mkkv_tokenizer_fp: impl Into<String>,
+        mkkv_model_fp: impl Into<String>,
+        expected_hybrid_tokenizer_fp: Option<&str>,
+        expected_hybrid_model_fp: Option<&str>,
+        adapter_fingerprint: Option<String>,
+        position_contract: impl Into<String>,
+        hmac_key: Option<&PageHmacKey>,
+    ) -> Result<Self> {
+        let Some(magic) = wire_bytes.get(0..4) else {
+            return Err(MindfallError::Validation(
+                "compiled page payload shorter than 4-byte wire magic".into(),
+            ));
+        };
+        match magic {
+            b"MKKV" => Self::from_mongrel_kv_v2(
+                request,
+                page_ref,
+                wire_bytes,
+                mkkv_tokenizer_fp,
+                mkkv_model_fp,
+                adapter_fingerprint,
+                position_contract,
+                hmac_key,
+            ),
+            b"MHSP" | b"CHSP" => Self::from_hybrid_state(
+                request,
+                page_ref,
+                wire_bytes,
+                expected_hybrid_tokenizer_fp,
+                expected_hybrid_model_fp,
+                adapter_fingerprint.as_deref(),
+                hmac_key,
+            ),
+            other => Err(MindfallError::Validation(format!(
+                "unsupported compiled page wire magic {:02x?} (expected MKKV, MHSP, or CHSP)",
+                other
+            ))),
+        }
     }
 }
 
@@ -502,20 +943,43 @@ impl HttpPageCompiler {
 
 impl PageCompiler for HttpPageCompiler {
     fn compile_page(&self, request: &AsyncPageCompileRequest) -> Result<CompiledPageArtifact> {
-        let body = serde_json::json!({
+        let reusable_prefix_sha256 = request.reusable_hybrid_prefix_sha256();
+        let mut body_val = serde_json::json!({
             "tenant_id": request.tenant_id,
             "repo_id": request.repo_id,
             "scope_epoch": request.scope_epoch,
             "policy_generation": request.policy_generation,
             "prefix_key": request.prefix_key,
             "evidence_sha256": request.evidence_sha256,
+            "reusable_prefix_sha256": reusable_prefix_sha256,
             "evidence_text": request.evidence_text,
             "memory_ids": request.evidence_items.iter().map(|i| i.memory_id).collect::<Vec<_>>(),
             "model_fingerprint": request.model_fingerprint,
             "tokenizer_fingerprint": request.tokenizer_fingerprint,
             "adapter_fingerprint": request.adapter_fingerprint,
-        })
-        .to_string();
+        });
+        if let Some(ref fam) = request.hybrid_family {
+            body_val["hybrid_family"] = serde_json::Value::String(fam.clone());
+        }
+        if let Some(ref sys) = request.hybrid_system_prompt {
+            body_val["system_prompt"] = serde_json::Value::String(sys.clone());
+        }
+        if let Some(ref sep) = request.hybrid_separator {
+            body_val["separator"] = serde_json::Value::String(sep.clone());
+        }
+        if let Some(ref packed) = request.hybrid_packed_evidence {
+            body_val["packed_evidence"] = serde_json::Value::String(packed.clone());
+        }
+        if let Some(ref q) = request.hybrid_question {
+            body_val["question"] = serde_json::Value::String(q.clone());
+        }
+        if let Some(tmax) = request.hybrid_tmax {
+            body_val["tmax"] = serde_json::json!(tmax);
+        }
+        if let Some(ref exp_pfx) = request.hybrid_expected_prefix_sha256 {
+            body_val["expected_prefix_sha256"] = serde_json::Value::String(exp_pfx.clone());
+        }
+        let body = body_val.to_string();
 
         let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
@@ -559,142 +1023,826 @@ impl PageCompiler for HttpPageCompiler {
             .flush()
             .map_err(|e| MindfallError::Runtime(format!("async compile HTTP flush failed: {e}")))?;
 
-        // Bound response read to 256 MiB + 1 MiB header/base64 headroom (base64 expands 4/3).
-        let max_resp_bytes = (MAX_MONGREL_KV_BLOB_BYTES / 3 * 4) + 1024 * 1024;
-        let mut resp = Vec::new();
-        let mut limited = stream.take((max_resp_bytes as u64).saturating_add(1));
-        limited
-            .read_to_end(&mut resp)
-            .map_err(|e| MindfallError::Runtime(format!("async compile HTTP read failed: {e}")))?;
-        if resp.len() > max_resp_bytes {
-            return Err(MindfallError::Validation(
-                "async compile HTTP response exceeded maximum allowed size".into(),
-            ));
-        }
+        // Apply format-specific response bounds upfront and read HTTP headers BEFORE buffering
+        // the response body so binary responses stay within `max_blob` (never 1.33 GiB base64
+        // ceiling) and hybrid requests never allocate beyond `MAX_HYBRID_PAGE_BYTES`.
+        const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+        let max_blob = if request.hybrid_family.is_some() {
+            MAX_HYBRID_PAGE_BYTES
+        } else {
+            resolve_max_mongrel_kv_blob_bytes()?
+        };
+        let max_json_body = (max_blob / 3).saturating_mul(4).saturating_add(1024 * 1024);
 
-        let sep = resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| {
-                MindfallError::Runtime("malformed HTTP response from async compile endpoint".into())
+        let mut head_buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 4096];
+        let sep = loop {
+            if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if head_buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(MindfallError::Validation(
+                    "async compile HTTP response headers exceeded 64 KiB limit".into(),
+                ));
+            }
+            let n = stream.read(&mut chunk).map_err(|e| {
+                MindfallError::Runtime(format!("async compile HTTP header read failed: {e}"))
             })?;
-        let head = std::str::from_utf8(&resp[..sep]).map_err(|_| {
-            MindfallError::Runtime("non-UTF8 HTTP header from async compile endpoint".into())
-        })?;
+            if n == 0 {
+                return Err(MindfallError::Runtime(
+                    "malformed HTTP response from async compile endpoint (truncated headers)"
+                        .into(),
+                ));
+            }
+            head_buf.extend_from_slice(&chunk[..n]);
+        };
+
+        let head = std::str::from_utf8(&head_buf[..sep])
+            .map_err(|_| {
+                MindfallError::Runtime("non-UTF8 HTTP header from async compile endpoint".into())
+            })?
+            .to_string();
         let status_line = head.lines().next().unwrap_or_default();
         let status_code: u16 = status_line
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let resp_body = &resp[sep + 4..];
+
+        let mut is_binary = false;
+        let mut saw_content_type_binary: Option<bool> = None;
+        let mut hdr_content_length: Option<usize> = None;
+        let mut hdr_page_ref: Option<String> = None;
+        let mut hdr_hybrid_family: Option<String> = None;
+        let mut hdr_hybrid_sha256: Option<String> = None;
+        let mut hdr_hybrid_n_pos: Option<u32> = None;
+        let mut hdr_hybrid_prefix_sha: Option<String> = None;
+        let mut hdr_prefix_key: Option<String> = None;
+        let mut hdr_reusable_prefix_sha: Option<String> = None;
+        let mut hdr_evidence_sha: Option<String> = None;
+        let set_unique_str_hdr = |slot: &mut Option<String>, name: &str, val: &str| -> Result<()> {
+            if val.is_empty() {
+                return Err(MindfallError::Validation(format!(
+                    "async compile HTTP header '{name}' must not be empty"
+                )));
+            }
+            if let Some(prev) = slot.as_deref() {
+                if prev != val {
+                    return Err(MindfallError::Validation(format!(
+                        "conflicting duplicate HTTP header '{name}': '{prev}' vs '{val}'"
+                    )));
+                }
+                return Ok(());
+            }
+            *slot = Some(val.to_string());
+            Ok(())
+        };
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vt = v.trim();
+                match kl.as_str() {
+                    "content-type" => {
+                        if vt.is_empty() {
+                            return Err(MindfallError::Validation(
+                                "async compile HTTP header 'Content-Type' must not be empty".into(),
+                            ));
+                        }
+                        let ct_bin = vt
+                            .to_ascii_lowercase()
+                            .starts_with("application/octet-stream");
+                        if let Some(prev_bin) = saw_content_type_binary {
+                            if prev_bin != ct_bin {
+                                return Err(MindfallError::Validation(
+                                    "conflicting duplicate HTTP header 'Content-Type'".into(),
+                                ));
+                            }
+                        } else {
+                            saw_content_type_binary = Some(ct_bin);
+                        }
+                        is_binary = ct_bin;
+                    }
+                    "content-length" => {
+                        if vt.is_empty() {
+                            return Err(MindfallError::Validation(
+                                "async compile HTTP header 'Content-Length' must not be empty"
+                                    .into(),
+                            ));
+                        }
+                        let parsed_len = vt.parse::<usize>().map_err(|_| {
+                            MindfallError::Validation(format!(
+                                "invalid Content-Length header '{vt}' from async compile endpoint"
+                            ))
+                        })?;
+                        if let Some(prev_len) = hdr_content_length {
+                            if prev_len != parsed_len {
+                                return Err(MindfallError::Validation(format!(
+                                    "conflicting duplicate HTTP header 'Content-Length': {prev_len} vs {parsed_len}"
+                                )));
+                            }
+                        } else {
+                            hdr_content_length = Some(parsed_len);
+                        }
+                    }
+                    "x-mindfall-page-ref" => {
+                        set_unique_str_hdr(&mut hdr_page_ref, "X-Mindfall-Page-Ref", vt)?;
+                    }
+                    "x-tripi-hybrid-family" => {
+                        set_unique_str_hdr(&mut hdr_hybrid_family, "X-TriPi-Hybrid-Family", vt)?;
+                    }
+                    "x-tripi-hybrid-sha256" => {
+                        set_unique_str_hdr(&mut hdr_hybrid_sha256, "X-TriPi-Hybrid-Sha256", vt)?;
+                    }
+                    "x-tripi-hybrid-n-pos" => {
+                        if vt.is_empty() {
+                            return Err(MindfallError::Validation(
+                                "async compile HTTP header 'X-TriPi-Hybrid-N-Pos' must not be empty"
+                                    .into(),
+                            ));
+                        }
+                        let parsed_n = vt.parse::<u32>().map_err(|_| {
+                            MindfallError::Validation(format!(
+                                "invalid X-TriPi-Hybrid-N-Pos header '{vt}'"
+                            ))
+                        })?;
+                        if let Some(prev_n) = hdr_hybrid_n_pos {
+                            if prev_n != parsed_n {
+                                return Err(MindfallError::Validation(format!(
+                                    "conflicting duplicate HTTP header 'X-TriPi-Hybrid-N-Pos': {prev_n} vs {parsed_n}"
+                                )));
+                            }
+                        } else {
+                            hdr_hybrid_n_pos = Some(parsed_n);
+                        }
+                    }
+                    "x-tripi-hybrid-prefix-sha256" => {
+                        set_unique_str_hdr(
+                            &mut hdr_hybrid_prefix_sha,
+                            "X-TriPi-Hybrid-Prefix-Sha256",
+                            vt,
+                        )?;
+                    }
+                    "x-mindfall-prefix-key" => {
+                        set_unique_str_hdr(&mut hdr_prefix_key, "X-Mindfall-Prefix-Key", vt)?;
+                    }
+                    "x-mindfall-reusable-prefix-sha256" => {
+                        set_unique_str_hdr(
+                            &mut hdr_reusable_prefix_sha,
+                            "X-Mindfall-Reusable-Prefix-Sha256",
+                            vt,
+                        )?;
+                    }
+                    "x-mindfall-evidence-sha256" => {
+                        set_unique_str_hdr(
+                            &mut hdr_evidence_sha,
+                            "X-Mindfall-Evidence-Sha256",
+                            vt,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let max_body_bytes = if is_binary { max_blob } else { max_json_body };
+        if let Some(decl_len) = hdr_content_length {
+            if decl_len > max_body_bytes {
+                return Err(MindfallError::Validation(format!(
+                    "async compile HTTP Content-Length ({decl_len} B) exceeds allowed limit ({max_body_bytes} B)"
+                )));
+            }
+        }
+
+        let mut resp_body = head_buf.split_off(sep + 4);
+        if resp_body.len() > max_body_bytes {
+            return Err(MindfallError::Validation(
+                "async compile HTTP response exceeded maximum allowed size".into(),
+            ));
+        }
+        let remaining_cap = max_body_bytes.saturating_sub(resp_body.len());
+        let mut limited = stream.take((remaining_cap as u64).saturating_add(1));
+        limited
+            .read_to_end(&mut resp_body)
+            .map_err(|e| MindfallError::Runtime(format!("async compile HTTP read failed: {e}")))?;
+        if resp_body.len() > max_body_bytes {
+            return Err(MindfallError::Validation(
+                "async compile HTTP response exceeded maximum allowed size".into(),
+            ));
+        }
         if !(200..300).contains(&status_code) {
             let preview = String::from_utf8_lossy(&resp_body[..resp_body.len().min(256)]);
             return Err(MindfallError::Runtime(format!(
                 "async compile HTTP error {status_code}: {preview}"
             )));
         }
+        if let Some(decl_len) = hdr_content_length {
+            if decl_len != resp_body.len() {
+                return Err(MindfallError::Validation(format!(
+                    "async compile HTTP Content-Length {decl_len} disagrees with actual {} byte body",
+                    resp_body.len()
+                )));
+            }
+        }
 
-        let mut is_binary = false;
-        let mut hdr_page_ref: Option<String> = None;
-        for line in head.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                let kl = k.trim().to_ascii_lowercase();
-                let vt = v.trim();
-                if kl == "content-type"
-                    && vt
-                        .to_ascii_lowercase()
-                        .starts_with("application/octet-stream")
+        let is_hex_sha256 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let caller_mkkv_tok = request
+            .tokenizer_fingerprint
+            .as_deref()
+            .unwrap_or(self.default_tokenizer_fp.as_str());
+        let caller_mkkv_model = request
+            .model_fingerprint
+            .as_deref()
+            .unwrap_or(self.default_model_fp.as_str());
+        let caller_adapter = request
+            .adapter_fingerprint
+            .as_deref()
+            .or(self.default_adapter_fp.as_deref());
+        let expected_hybrid_tok = request.tokenizer_fingerprint.as_deref().or_else(|| {
+            is_hex_sha256(&self.default_tokenizer_fp).then_some(self.default_tokenizer_fp.as_str())
+        });
+        let expected_hybrid_model = request.model_fingerprint.as_deref().or_else(|| {
+            is_hex_sha256(&self.default_model_fp).then_some(self.default_model_fp.as_str())
+        });
+
+        // Scope default hybrid page_refs by principal + policy + prefix_key + blob digest so
+        // identical payload bytes from different authorization/revision contexts never collide.
+        let default_ref_for = |raw_blob: &[u8]| -> String {
+            match raw_blob.get(0..4) {
+                Some(b"MHSP") | Some(b"CHSP") => {
+                    let fam_tag = if raw_blob.starts_with(b"MHSP") {
+                        "qwen4"
+                    } else {
+                        "cascade"
+                    };
+                    let blob_sha = sha256_bytes_hex(raw_blob);
+                    let scoped = format!(
+                        "hs:{fam_tag}:{}:{}:{}:{}:{blob_sha}",
+                        request.tenant_id,
+                        request.repo_id,
+                        request.policy_generation,
+                        request.prefix_key
+                    );
+                    let scoped_sha = sha256_bytes_hex(scoped.as_bytes());
+                    format!("hs_{fam_tag}_{}", &scoped_sha[..32])
+                }
+                _ => format!(
+                    "async_t{}_r{}_{}",
+                    request.tenant_id,
+                    request.repo_id,
+                    &request.prefix_key[..request.prefix_key.len().min(16)]
+                ),
+            }
+        };
+
+        let verify_hybrid_prefix_binding = |env_prefix_sha: &str,
+                                            json_prefix_key: Option<&str>,
+                                            hdr_prefix_key: Option<&str>,
+                                            json_reusable_sha: Option<&str>,
+                                            hdr_reusable_sha: Option<&str>,
+                                            json_evidence_sha: Option<&str>,
+                                            hdr_evidence_sha: Option<&str>|
+         -> Result<()> {
+            let mut bound = false;
+            for (src, val) in [
+                ("JSON prefix_key", json_prefix_key),
+                ("X-Mindfall-Prefix-Key", hdr_prefix_key),
+            ] {
+                if let Some(pk) = val {
+                    if !pk.eq_ignore_ascii_case(&request.prefix_key) {
+                        return Err(MindfallError::Validation(format!(
+                            "compiled hybrid response {src} '{pk}' != requested '{}'",
+                            request.prefix_key
+                        )));
+                    }
+                    bound = true;
+                }
+            }
+            for (src, val) in [
+                ("JSON reusable_prefix_sha256", json_reusable_sha),
+                ("X-Mindfall-Reusable-Prefix-Sha256", hdr_reusable_sha),
+            ] {
+                if let Some(rsha) = val {
+                    if !rsha.eq_ignore_ascii_case(&reusable_prefix_sha256) {
+                        return Err(MindfallError::Validation(format!(
+                            "compiled hybrid response {src} '{rsha}' != requested '{reusable_prefix_sha256}'"
+                        )));
+                    }
+                    bound = true;
+                }
+            }
+            // Validate evidence_sha256 whenever supplied, but NEVER treat evidence_sha256 alone
+            // as sufficient reusable-prefix binding (it omits system_prompt, separator, and
+            // packed_evidence framing).
+            for (src, val) in [
+                ("JSON evidence_sha256", json_evidence_sha),
+                ("X-Mindfall-Evidence-Sha256", hdr_evidence_sha),
+            ] {
+                if let Some(esha) = val {
+                    if !esha.eq_ignore_ascii_case(&request.evidence_sha256) {
+                        return Err(MindfallError::Validation(format!(
+                            "compiled hybrid response {src} '{esha}' != requested '{}'",
+                            request.evidence_sha256
+                        )));
+                    }
+                }
+            }
+            if let Some(ref exp_pfx) = request.hybrid_expected_prefix_sha256 {
+                if !env_prefix_sha.eq_ignore_ascii_case(exp_pfx) {
+                    return Err(MindfallError::Validation(format!(
+                        "compiled hybrid envelope prefix_token_sha256 '{env_prefix_sha}' != expected '{exp_pfx}'"
+                    )));
+                }
+                bound = true;
+            }
+            if env_prefix_sha.eq_ignore_ascii_case(&reusable_prefix_sha256) {
+                bound = true;
+            }
+            if !bound {
+                return Err(MindfallError::Validation(
+                    "compiled hybrid HTTP response is not cryptographically bound to the requested reusable prefix (missing matching prefix_key, reusable_prefix_sha256, or expected prefix_token_sha256)".into(),
+                ));
+            }
+            Ok(())
+        };
+
+        if is_binary {
+            let is_hybrid_magic = resp_body.starts_with(b"MHSP") || resp_body.starts_with(b"CHSP");
+            if is_hybrid_magic && resp_body.len() > MAX_HYBRID_PAGE_BYTES {
+                return Err(MindfallError::Validation(format!(
+                    "compiled hybrid binary response ({} B) exceeds MAX_HYBRID_PAGE_BYTES ({MAX_HYBRID_PAGE_BYTES} B)",
+                    resp_body.len()
+                )));
+            }
+            let body_sha = is_hybrid_magic.then(|| sha256_bytes_hex(&resp_body));
+            let page_ref = hdr_page_ref.unwrap_or_else(|| default_ref_for(&resp_body));
+            let artifact = CompiledPageArtifact::from_wire_bytes(
+                request,
+                page_ref,
+                resp_body,
+                caller_mkkv_tok.to_string(),
+                caller_mkkv_model.to_string(),
+                expected_hybrid_tok,
+                expected_hybrid_model,
+                caller_adapter.map(ToString::to_string),
+                "zero_based_v1",
+                self.hmac_key.as_ref(),
+            )?;
+            if let Some(family) = artifact.format.hybrid_family() {
+                if hdr_content_length.is_none() {
+                    return Err(MindfallError::Validation(
+                        "binary hybrid compile response missing required Content-Length header"
+                            .into(),
+                    ));
+                }
+                let fam_hdr = hdr_hybrid_family.as_deref().ok_or_else(|| {
+                    MindfallError::Validation(
+                        "binary hybrid compile response missing required X-TriPi-Hybrid-Family header"
+                            .into(),
+                    )
+                })?;
+                if !fam_hdr.eq_ignore_ascii_case(family.route_segment())
+                    && !fam_hdr.eq_ignore_ascii_case(family.as_str())
                 {
-                    is_binary = true;
-                } else if kl == "x-mindfall-page-ref" && !vt.is_empty() {
-                    hdr_page_ref = Some(vt.to_string());
+                    return Err(MindfallError::Validation(format!(
+                        "X-TriPi-Hybrid-Family '{fam_hdr}' does not match compiled family '{}'",
+                        family.as_str()
+                    )));
+                }
+                let sha_hdr = hdr_hybrid_sha256.as_deref().ok_or_else(|| {
+                    MindfallError::Validation(
+                        "binary hybrid compile response missing required X-TriPi-Hybrid-Sha256 header"
+                            .into(),
+                    )
+                })?;
+                let computed_body_sha = body_sha.as_deref().unwrap_or("");
+                if !sha_hdr.eq_ignore_ascii_case(computed_body_sha) {
+                    return Err(MindfallError::Validation(format!(
+                        "X-TriPi-Hybrid-Sha256 '{sha_hdr}' disagrees with body digest '{computed_body_sha}'"
+                    )));
+                }
+                let n_pos = hdr_hybrid_n_pos.ok_or_else(|| {
+                    MindfallError::Validation(
+                        "binary hybrid compile response missing required X-TriPi-Hybrid-N-Pos header"
+                            .into(),
+                    )
+                })?;
+                if artifact.manifest.n_pos != Some(n_pos) {
+                    return Err(MindfallError::Validation(format!(
+                        "X-TriPi-Hybrid-N-Pos {n_pos} != compiled hybrid envelope n_pos {:?}",
+                        artifact.manifest.n_pos
+                    )));
+                }
+                let psha = hdr_hybrid_prefix_sha.as_deref().ok_or_else(|| {
+                    MindfallError::Validation(
+                        "binary hybrid compile response missing required X-TriPi-Hybrid-Prefix-Sha256 header"
+                            .into(),
+                    )
+                })?;
+                if !is_hex_sha256(psha) {
+                    return Err(MindfallError::Validation(format!(
+                        "X-TriPi-Hybrid-Prefix-Sha256 '{psha}' is not a 64-character hex digest"
+                    )));
+                }
+                let env_psha = artifact
+                    .manifest
+                    .prefix_token_sha256
+                    .as_deref()
+                    .unwrap_or("");
+                if !env_psha.eq_ignore_ascii_case(psha) {
+                    return Err(MindfallError::Validation(
+                        "X-TriPi-Hybrid-Prefix-Sha256 does not match compiled hybrid envelope"
+                            .into(),
+                    ));
+                }
+                verify_hybrid_prefix_binding(
+                    env_psha,
+                    None,
+                    hdr_prefix_key.as_deref(),
+                    None,
+                    hdr_reusable_prefix_sha.as_deref(),
+                    None,
+                    hdr_evidence_sha.as_deref(),
+                )?;
+            }
+            return Ok(artifact);
+        }
+
+        let parsed: serde_json::Value = serde_json::from_slice(&resp_body)?;
+        let obj = parsed.as_object().ok_or_else(|| {
+            MindfallError::Validation("async compile JSON response must be a JSON object".into())
+        })?;
+        // Require EXACTLY ONE recognized payload field (reject contradictory multiple fields
+        // or non-string / empty values fail-closed).
+        const PAYLOAD_KEYS: [&str; 5] = [
+            "mongrel_kv_v2_b64",
+            "hybrid_state_b64",
+            "mhsp_b64",
+            "chsp_b64",
+            "page_b64",
+        ];
+        let mut present_payloads: Vec<(&str, &serde_json::Value)> = Vec::new();
+        for key in PAYLOAD_KEYS {
+            if let Some(val) = obj.get(key) {
+                present_payloads.push((key, val));
+            }
+        }
+        if present_payloads.is_empty() {
+            return Err(MindfallError::Validation(
+                "async compile JSON response missing payload field ('mongrel_kv_v2_b64', 'hybrid_state_b64', 'mhsp_b64', 'chsp_b64', or 'page_b64')".into(),
+            ));
+        }
+        if present_payloads.len() > 1 {
+            let names: Vec<&str> = present_payloads.iter().map(|(k, _)| *k).collect();
+            return Err(MindfallError::Validation(format!(
+                "async compile JSON response contains contradictory payload fields: {names:?}"
+            )));
+        }
+        let (field_name, payload_val) = present_payloads[0];
+        let b64 = payload_val
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MindfallError::Validation(format!(
+                    "async compile JSON payload field '{field_name}' must be a non-empty string"
+                ))
+            })?;
+        let field_max_blob = match field_name {
+            "hybrid_state_b64" | "mhsp_b64" | "chsp_b64" => MAX_HYBRID_PAGE_BYTES.min(max_blob),
+            _ => max_blob,
+        };
+        let raw_blob = decode_base64_rfc4648_bounded(b64, field_max_blob)?;
+        let magic = raw_blob.get(0..4).ok_or_else(|| {
+            MindfallError::Validation("decoded async compile payload shorter than 4 bytes".into())
+        })?;
+        let field_magic_ok = match field_name {
+            "mongrel_kv_v2_b64" => magic == b"MKKV",
+            "hybrid_state_b64" => magic == b"MHSP" || magic == b"CHSP",
+            "mhsp_b64" => magic == b"MHSP",
+            "chsp_b64" => magic == b"CHSP",
+            "page_b64" => magic == b"MKKV" || magic == b"MHSP" || magic == b"CHSP",
+            _ => false,
+        };
+        if !field_magic_ok {
+            return Err(MindfallError::Validation(format!(
+                "async compile JSON field '{field_name}' decoded to incompatible wire magic {:02x?}",
+                magic
+            )));
+        }
+        if (magic == b"MHSP" || magic == b"CHSP") && raw_blob.len() > MAX_HYBRID_PAGE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "decoded hybrid payload ({} B) exceeds MAX_HYBRID_PAGE_BYTES ({MAX_HYBRID_PAGE_BYTES} B)",
+                raw_blob.len()
+            )));
+        }
+        if let Some(fmt_val) = obj.get("format") {
+            let fmt = fmt_val.as_str().ok_or_else(|| {
+                MindfallError::Validation(
+                    "async compile JSON 'format' field must be a string".into(),
+                )
+            })?;
+            let fmt_ok = match fmt.trim().to_ascii_lowercase().as_str() {
+                "mkkv" | "mkkv_v2" | "mongrel_kv" | "mongrel_kv_v2" => magic == b"MKKV",
+                "mhsp" | "qwen4_hybrid_state" => magic == b"MHSP",
+                "chsp" | "cascade_hybrid_state" => magic == b"CHSP",
+                other => {
+                    return Err(MindfallError::Validation(format!(
+                        "unsupported async compile JSON format '{other}'"
+                    )));
+                }
+            };
+            if !fmt_ok {
+                return Err(MindfallError::Validation(format!(
+                    "async compile JSON format '{fmt}' disagrees with decoded wire magic {:02x?}",
+                    magic
+                )));
+            }
+        }
+
+        let is_hybrid_blob = magic == b"MHSP" || magic == b"CHSP";
+
+        // Distinguish absent JSON fields from explicit `null`, empty/whitespace strings, or
+        // non-string values. Hybrid metadata and prefix-binding fields ALWAYS reject explicit
+        // `null`; optional MKKV-only response fields tolerate explicit `null` as absent while
+        // still rejecting empty/whitespace strings and non-string types.
+        let opt_strict_json_str = |key: &str| -> Result<Option<&str>> {
+            match obj.get(key) {
+                None => Ok(None),
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.as_str())),
+                Some(_) => Err(MindfallError::Validation(format!(
+                    "async compile JSON field '{key}' must be a non-empty string"
+                ))),
+            }
+        };
+        let opt_optional_mkkv_json_str = |key: &str| -> Result<Option<&str>> {
+            if is_hybrid_blob {
+                return opt_strict_json_str(key);
+            }
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.as_str())),
+                Some(_) => Err(MindfallError::Validation(format!(
+                    "async compile JSON field '{key}' must be a non-empty string"
+                ))),
+            }
+        };
+
+        let json_page_ref = opt_optional_mkkv_json_str("page_ref")?;
+        let json_tok_fp = opt_optional_mkkv_json_str("tokenizer_fingerprint")?;
+        let json_model_fp = opt_optional_mkkv_json_str("model_fingerprint")?;
+        let json_adapter_fp = match obj.get("adapter_fingerprint") {
+            None => None,
+            Some(serde_json::Value::Null) => {
+                if caller_adapter.is_some() {
+                    return Err(MindfallError::Validation(
+                        "async compile JSON adapter_fingerprint is null but caller expected an adapter"
+                            .into(),
+                    ));
+                }
+                None
+            }
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(_) => {
+                return Err(MindfallError::Validation(
+                    "async compile JSON field 'adapter_fingerprint' must be a non-empty string"
+                        .into(),
+                ));
+            }
+        };
+        let json_pos_contract = opt_optional_mkkv_json_str("position_contract")?;
+        let json_prefix_key = opt_strict_json_str("prefix_key")?;
+        let json_reusable_sha = opt_strict_json_str("reusable_prefix_sha256")?;
+        let json_evidence_sha = opt_strict_json_str("evidence_sha256")?;
+        let json_blob_sha = opt_strict_json_str("sha256")?;
+        let json_prefix_token_sha = opt_strict_json_str("prefix_token_sha256")?;
+        let json_family = opt_strict_json_str("family")?;
+
+        // NEVER allow response JSON metadata to override caller-expected fingerprints.
+        if is_hybrid_blob {
+            let exp_tok = expected_hybrid_tok.ok_or_else(|| {
+                MindfallError::Validation(
+                    "hybrid compile requires caller-expected tokenizer_fingerprint".into(),
+                )
+            })?;
+            let exp_model = expected_hybrid_model.ok_or_else(|| {
+                MindfallError::Validation(
+                    "hybrid compile requires caller-expected model_fingerprint".into(),
+                )
+            })?;
+            if let Some(gt) = json_tok_fp {
+                if !gt.eq_ignore_ascii_case(exp_tok) {
+                    return Err(MindfallError::Validation(format!(
+                        "async compile JSON tokenizer_fingerprint '{gt}' != caller expected '{exp_tok}'"
+                    )));
+                }
+            }
+            if let Some(gm) = json_model_fp {
+                if !gm.eq_ignore_ascii_case(exp_model) {
+                    return Err(MindfallError::Validation(format!(
+                        "async compile JSON model_fingerprint '{gm}' != caller expected '{exp_model}'"
+                    )));
+                }
+            }
+            if let Some(ga) = json_adapter_fp {
+                match caller_adapter {
+                    Some(exp_a) => {
+                        if !ga.eq_ignore_ascii_case(exp_a) {
+                            return Err(MindfallError::Validation(format!(
+                                "async compile JSON adapter_fingerprint '{ga}' != caller expected '{exp_a}'"
+                            )));
+                        }
+                    }
+                    None => {
+                        let is_all_zero = ga.len() == 64 && ga.bytes().all(|b| b == b'0');
+                        if !is_all_zero {
+                            return Err(MindfallError::Validation(format!(
+                                "async compile JSON adapter_fingerprint '{ga}' conflicts with caller expectation (no adapter)"
+                            )));
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some(gt) = json_tok_fp {
+                if gt != caller_mkkv_tok {
+                    return Err(MindfallError::Validation(format!(
+                        "async compile JSON tokenizer_fingerprint '{gt}' != caller expected '{caller_mkkv_tok}'"
+                    )));
+                }
+            }
+            if let Some(gm) = json_model_fp {
+                if gm != caller_mkkv_model {
+                    return Err(MindfallError::Validation(format!(
+                        "async compile JSON model_fingerprint '{gm}' != caller expected '{caller_mkkv_model}'"
+                    )));
+                }
+            }
+            if let Some(ga) = json_adapter_fp {
+                match caller_adapter {
+                    Some(exp_a) if ga == exp_a => {}
+                    Some(exp_a) => {
+                        return Err(MindfallError::Validation(format!(
+                            "async compile JSON adapter_fingerprint '{ga}' != caller expected '{exp_a}'"
+                        )));
+                    }
+                    None => {
+                        return Err(MindfallError::Validation(format!(
+                            "async compile JSON adapter_fingerprint '{ga}' conflicts with caller expectation (none)"
+                        )));
+                    }
                 }
             }
         }
 
-        let default_ref = format!(
-            "async_t{}_r{}_{}",
-            request.tenant_id,
-            request.repo_id,
-            &request.prefix_key[..request.prefix_key.len().min(16)]
-        );
-        if is_binary {
-            let tok_fp = request
-                .tokenizer_fingerprint
-                .clone()
-                .unwrap_or_else(|| self.default_tokenizer_fp.clone());
-            let model_fp = request
-                .model_fingerprint
-                .clone()
-                .unwrap_or_else(|| self.default_model_fp.clone());
-            let adapter_fp = request
-                .adapter_fingerprint
-                .clone()
-                .or_else(|| self.default_adapter_fp.clone());
-            return CompiledPageArtifact::from_mongrel_kv_v2(
-                request,
-                hdr_page_ref.unwrap_or(default_ref),
-                resp_body.to_vec(),
-                tok_fp,
-                model_fp,
-                adapter_fp,
-                "zero_based_v1",
-                self.hmac_key.as_ref(),
-            );
+        let computed_blob_sha =
+            (is_hybrid_blob || json_blob_sha.is_some() || hdr_hybrid_sha256.is_some())
+                .then(|| sha256_bytes_hex(&raw_blob));
+        if let (Some(decl_sha), Some(actual_sha)) = (json_blob_sha, computed_blob_sha.as_deref()) {
+            if !is_hex_sha256(decl_sha) || !decl_sha.eq_ignore_ascii_case(actual_sha) {
+                return Err(MindfallError::Validation(format!(
+                    "async compile JSON sha256 '{decl_sha}' disagrees with decoded payload digest '{actual_sha}'"
+                )));
+            }
+        }
+        if let (Some(hdr_sha), Some(actual_sha)) =
+            (hdr_hybrid_sha256.as_deref(), computed_blob_sha.as_deref())
+        {
+            if !is_hex_sha256(hdr_sha) || !hdr_sha.eq_ignore_ascii_case(actual_sha) {
+                return Err(MindfallError::Validation(format!(
+                    "X-TriPi-Hybrid-Sha256 '{hdr_sha}' disagrees with decoded payload digest '{actual_sha}'"
+                )));
+            }
         }
 
-        let parsed: serde_json::Value = serde_json::from_slice(resp_body)?;
-        let b64 = parsed
-            .get("mongrel_kv_v2_b64")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                MindfallError::Validation(
-                    "async compile JSON response missing 'mongrel_kv_v2_b64'".into(),
-                )
-            })?;
-        let raw_blob = decode_base64_rfc4648(b64)?;
-        let page_ref = parsed
-            .get("page_ref")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        if let (Some(jp), Some(hp)) = (json_page_ref, hdr_page_ref.as_deref()) {
+            if jp != hp {
+                return Err(MindfallError::Validation(format!(
+                    "async compile JSON page_ref '{jp}' disagrees with X-Mindfall-Page-Ref '{hp}'"
+                )));
+            }
+        }
+        let page_ref = json_page_ref
             .map(ToString::to_string)
             .or(hdr_page_ref)
-            .unwrap_or(default_ref);
-        let tok_fp = parsed
-            .get("tokenizer_fingerprint")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| request.tokenizer_fingerprint.clone())
-            .unwrap_or_else(|| self.default_tokenizer_fp.clone());
-        let model_fp = parsed
-            .get("model_fingerprint")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| request.model_fingerprint.clone())
-            .unwrap_or_else(|| self.default_model_fp.clone());
-        let adapter_fp = parsed
-            .get("adapter_fingerprint")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| request.adapter_fingerprint.clone())
-            .or_else(|| self.default_adapter_fp.clone());
-        let pos_contract = parsed
-            .get("position_contract")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("zero_based_v1");
+            .unwrap_or_else(|| default_ref_for(&raw_blob));
+        let pos_contract = json_pos_contract.unwrap_or("zero_based_v1");
 
-        CompiledPageArtifact::from_mongrel_kv_v2(
+        let artifact = CompiledPageArtifact::from_wire_bytes(
             request,
             page_ref,
             raw_blob,
-            tok_fp,
-            model_fp,
-            adapter_fp,
+            caller_mkkv_tok.to_string(),
+            caller_mkkv_model.to_string(),
+            expected_hybrid_tok,
+            expected_hybrid_model,
+            caller_adapter.map(ToString::to_string),
             pos_contract,
             self.hmac_key.as_ref(),
-        )
+        )?;
+
+        if let Some(family) = artifact.format.hybrid_family() {
+            // Enforce the exact same required hybrid metadata contract on JSON responses as
+            // binary responses: family, full payload sha256, n_pos, prefix_token_sha256, and
+            // request-prefix binding (each may be supplied in JSON or X-TriPi-Hybrid-* header,
+            // and if both are supplied both must match).
+            let mut saw_family = false;
+            for (src, val) in [
+                ("JSON family", json_family),
+                ("X-TriPi-Hybrid-Family", hdr_hybrid_family.as_deref()),
+            ] {
+                if let Some(gf) = val {
+                    if !gf.eq_ignore_ascii_case(family.as_str())
+                        && !gf.eq_ignore_ascii_case(family.route_segment())
+                    {
+                        return Err(MindfallError::Validation(format!(
+                            "async compile {src} '{gf}' != compiled family '{}'",
+                            family.as_str()
+                        )));
+                    }
+                    saw_family = true;
+                }
+            }
+            if !saw_family {
+                return Err(MindfallError::Validation(
+                    "async compile JSON hybrid response missing required 'family' (or X-TriPi-Hybrid-Family)".into(),
+                ));
+            }
+            if json_blob_sha.is_none() && hdr_hybrid_sha256.is_none() {
+                return Err(MindfallError::Validation(
+                    "async compile JSON hybrid response missing required 'sha256' (or X-TriPi-Hybrid-Sha256)".into(),
+                ));
+            }
+            let json_n_pos = match obj.get("n_pos") {
+                None => None,
+                Some(n_pos_val) => Some(
+                    n_pos_val
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            MindfallError::Validation(
+                                "async compile JSON 'n_pos' field must be a u32".into(),
+                            )
+                        })?,
+                ),
+            };
+            let mut saw_n_pos = false;
+            for (src, val) in [
+                ("JSON n_pos", json_n_pos),
+                ("X-TriPi-Hybrid-N-Pos", hdr_hybrid_n_pos),
+            ] {
+                if let Some(n_pos) = val {
+                    if artifact.manifest.n_pos != Some(n_pos) {
+                        return Err(MindfallError::Validation(format!(
+                            "async compile {src} {n_pos} != compiled hybrid envelope n_pos {:?}",
+                            artifact.manifest.n_pos
+                        )));
+                    }
+                    saw_n_pos = true;
+                }
+            }
+            if !saw_n_pos {
+                return Err(MindfallError::Validation(
+                    "async compile JSON hybrid response missing required 'n_pos' (or X-TriPi-Hybrid-N-Pos)".into(),
+                ));
+            }
+            let env_psha = artifact
+                .manifest
+                .prefix_token_sha256
+                .as_deref()
+                .unwrap_or("");
+            let mut saw_prefix_sha = false;
+            for (src, val) in [
+                ("JSON prefix_token_sha256", json_prefix_token_sha),
+                (
+                    "X-TriPi-Hybrid-Prefix-Sha256",
+                    hdr_hybrid_prefix_sha.as_deref(),
+                ),
+            ] {
+                if let Some(gp) = val {
+                    if !is_hex_sha256(gp) || !gp.eq_ignore_ascii_case(env_psha) {
+                        return Err(MindfallError::Validation(format!(
+                            "async compile {src} disagrees with compiled hybrid envelope"
+                        )));
+                    }
+                    saw_prefix_sha = true;
+                }
+            }
+            if !saw_prefix_sha {
+                return Err(MindfallError::Validation(
+                    "async compile JSON hybrid response missing required 'prefix_token_sha256' (or X-TriPi-Hybrid-Prefix-Sha256)".into(),
+                ));
+            }
+            verify_hybrid_prefix_binding(
+                env_psha,
+                json_prefix_key,
+                hdr_prefix_key.as_deref(),
+                json_reusable_sha,
+                hdr_reusable_prefix_sha.as_deref(),
+                json_evidence_sha,
+                hdr_evidence_sha.as_deref(),
+            )?;
+        }
+
+        Ok(artifact)
     }
 }
 
@@ -714,7 +1862,15 @@ pub struct AsyncCompileTelemetry {
     pub enqueued: u64,
     pub deduped: u64,
     pub completed: u64,
+    #[serde(default)]
+    pub completed_mkkv: u64,
+    #[serde(default)]
+    pub completed_mhsp: u64,
+    #[serde(default)]
+    pub completed_chsp: u64,
     pub discarded_stale_epoch: u64,
+    #[serde(default)]
+    pub quarantine_failures: u64,
     pub failed: u64,
     pub dropped_queue_full: u64,
     pub pending_queue_len: usize,
@@ -722,11 +1878,152 @@ pub struct AsyncCompileTelemetry {
     pub current_scope_epoch: u64,
 }
 
+// Work with identical evidence in different scope epochs cannot share a
+// result. Keep this identity private to the queue and the active worker.
+type CompileJobKey = ((i64, i64, String), u64);
+
+fn compile_job_key(req: &AsyncPageCompileRequest) -> CompileJobKey {
+    (req.dedup_key(), req.scope_epoch)
+}
+
+#[derive(Debug, Clone)]
+struct CompletedPageEntry {
+    page_ref: String,
+    stat_snapshot: Option<PageArtifactStatSnapshot>,
+}
+
+fn manifest_matches_compile_request(
+    manifest: &MemoryPageManifest,
+    req: &AsyncPageCompileRequest,
+) -> bool {
+    if manifest.principal_scope != (req.tenant_id, req.repo_id)
+        || manifest.policy_generation != req.policy_generation.max(1)
+    {
+        return false;
+    }
+    if let Some(ref req_fam) = req.hybrid_family {
+        let Some(man_fam) = manifest.hybrid_family() else {
+            return false;
+        };
+        if !man_fam.as_str().eq_ignore_ascii_case(req_fam) {
+            return false;
+        }
+        // Require every serving-critical composite/hybrid manifest field checked by
+        // `select_hybrid_page` so tampered/stripped unsigned manifests never stay Deduped.
+        if manifest.manifest_schema != Some(COMPOSITE_MANIFEST_SCHEMA)
+            || !manifest.is_composite()
+            || manifest.enable_thinking != Some(false)
+        {
+            return false;
+        }
+        if !manifest.family.as_deref().is_some_and(|f| {
+            f.eq_ignore_ascii_case(req_fam) || f.eq_ignore_ascii_case(man_fam.route_segment())
+        }) {
+            return false;
+        }
+        if let Some(req_tmax) = req.hybrid_tmax {
+            if manifest.tmax != Some(req_tmax) {
+                return false;
+            }
+        }
+        if manifest.system_prompt_sha256 != req.hybrid_system_prompt_sha256
+            || manifest.separator != req.hybrid_separator
+        {
+            return false;
+        }
+        let is_zero_hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b == b'0');
+        let adapter_ok = match (
+            manifest.adapter_fingerprint.as_deref(),
+            req.adapter_fingerprint.as_deref(),
+        ) {
+            (Some(m), Some(r)) => m.eq_ignore_ascii_case(r),
+            (None, None) => true,
+            (Some(m), None) => is_zero_hex(m),
+            (None, Some(r)) => is_zero_hex(r),
+        };
+        if !adapter_ok {
+            return false;
+        }
+        if manifest.ordered_revisions.len() != req.evidence_items.len() {
+            return false;
+        }
+        for (rev, item) in manifest
+            .ordered_revisions
+            .iter()
+            .zip(req.evidence_items.iter())
+        {
+            if rev.memory_id != item.memory_id
+                || rev.repo_id != item.repo_id
+                || rev.valid_from_ts != item.revision_ts
+                || rev.valid_to_ts != item.valid_to_ts
+                || rev.content_hash != item.content_hash
+            {
+                return false;
+            }
+        }
+        if let Some(ref tok) = req.tokenizer_fingerprint {
+            if !manifest.tokenizer_fingerprint.eq_ignore_ascii_case(tok) {
+                return false;
+            }
+        }
+        if let Some(ref model) = req.model_fingerprint {
+            if !manifest.model_fingerprint.eq_ignore_ascii_case(model) {
+                return false;
+            }
+        }
+        if let Some(ref exp_pfx) = req.hybrid_expected_prefix_sha256 {
+            if !manifest
+                .prefix_token_sha256
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(exp_pfx))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // MKKV v2 request compatibility checks.
+    if manifest.representation_kind != "mongrel_kv" || manifest.quantization != "mixed_v2" {
+        return false;
+    }
+    let Some(primary) = req.evidence_items.first() else {
+        return false;
+    };
+    if manifest.memory_id != primary.memory_id
+        || manifest.content_hash != req.evidence_sha256
+        || manifest.adapter_fingerprint != req.adapter_fingerprint
+    {
+        return false;
+    }
+    if let Some(ref tok) = req.tokenizer_fingerprint {
+        if manifest.tokenizer_fingerprint != *tok {
+            return false;
+        }
+    }
+    if let Some(ref model) = req.model_fingerprint {
+        if manifest.model_fingerprint != *model {
+            return false;
+        }
+    }
+    if req.evidence_items.len() > 1 {
+        let expected_ids: Vec<i64> = req.evidence_items.iter().map(|i| i.memory_id).collect();
+        if manifest.constituent_memory_ids != expected_ids {
+            return false;
+        }
+    } else if !manifest.constituent_memory_ids.is_empty() {
+        return false;
+    }
+    true
+}
+
 #[derive(Debug)]
 struct SchedulerState {
     queue: VecDeque<AsyncPageCompileRequest>,
-    queued_keys: HashSet<(i64, i64, String)>,
-    in_flight_key: Option<(i64, i64, String)>,
+    queued_keys: HashSet<CompileJobKey>,
+    in_flight_key: Option<CompileJobKey>,
+    completed_keys: HashMap<CompileJobKey, CompletedPageEntry>,
+    completed_order: VecDeque<CompileJobKey>,
     shutdown: bool,
     epoch_seq: u64,
     global_epoch: u64,
@@ -735,18 +2032,28 @@ struct SchedulerState {
     enqueued: u64,
     deduped: u64,
     completed: u64,
+    completed_mkkv: u64,
+    completed_mhsp: u64,
+    completed_chsp: u64,
     discarded_stale_epoch: u64,
+    quarantine_failures: u64,
     failed: u64,
     dropped_queue_full: u64,
     last_error: Option<String>,
+    last_published_page_ref: Option<String>,
+    last_compiled_format: Option<CompiledPageFormat>,
 }
 
 impl SchedulerState {
+    const MAX_COMPLETED_KEYS: usize = 4096;
+
     fn new() -> Self {
         Self {
             queue: VecDeque::new(),
             queued_keys: HashSet::new(),
             in_flight_key: None,
+            completed_keys: HashMap::new(),
+            completed_order: VecDeque::new(),
             shutdown: false,
             epoch_seq: 1,
             global_epoch: 1,
@@ -755,10 +2062,16 @@ impl SchedulerState {
             enqueued: 0,
             deduped: 0,
             completed: 0,
+            completed_mkkv: 0,
+            completed_mhsp: 0,
+            completed_chsp: 0,
             discarded_stale_epoch: 0,
+            quarantine_failures: 0,
             failed: 0,
             dropped_queue_full: 0,
             last_error: None,
+            last_published_page_ref: None,
+            last_compiled_format: None,
         }
     }
 
@@ -777,28 +2090,111 @@ impl SchedulerState {
         self.epoch_seq
     }
 
+    fn prune_stale_completed(&mut self) {
+        let global = self.global_epoch;
+        let tenant_epochs = &self.tenant_epochs;
+        let scope_epochs = &self.scope_epochs;
+        self.completed_keys.retain(|((tid, rid, _), ep), _| {
+            let t_ep = tenant_epochs.get(tid).copied().unwrap_or(1);
+            let s_ep = scope_epochs.get(&(*tid, *rid)).copied().unwrap_or(1);
+            *ep == global.max(t_ep).max(s_ep)
+        });
+        self.completed_order
+            .retain(|k| self.completed_keys.contains_key(k));
+    }
+
+    fn record_completed(
+        &mut self,
+        key: CompileJobKey,
+        page_ref: String,
+        stat_snapshot: Option<PageArtifactStatSnapshot>,
+    ) {
+        let entry = CompletedPageEntry {
+            page_ref,
+            stat_snapshot,
+        };
+        if let Some(existing) = self.completed_keys.get_mut(&key) {
+            *existing = entry;
+            return;
+        }
+        if self.completed_keys.len() >= Self::MAX_COMPLETED_KEYS {
+            self.prune_stale_completed();
+            while self.completed_keys.len() >= Self::MAX_COMPLETED_KEYS {
+                let Some(oldest) = self.completed_order.pop_front() else {
+                    break;
+                };
+                self.completed_keys.remove(&oldest);
+            }
+        }
+        self.completed_keys.insert(key.clone(), entry);
+        self.completed_order.push_back(key);
+    }
+
+    fn invalidate_completed_key(&mut self, key: &CompileJobKey) -> bool {
+        if self.completed_keys.remove(key).is_some() {
+            self.completed_order.retain(|k| k != key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn invalidate_completed_page_ref(&mut self, page_ref: &str) -> usize {
+        let before = self.completed_keys.len();
+        self.completed_keys.retain(|_, e| e.page_ref != page_ref);
+        let removed = before.saturating_sub(self.completed_keys.len());
+        if removed > 0 {
+            self.completed_order
+                .retain(|k| self.completed_keys.contains_key(k));
+        }
+        removed
+    }
+
     fn bump_scope(&mut self, tenant_id: i64, repo_id: i64) -> u64 {
         let next = self.next_epoch();
         self.scope_epochs.insert((tenant_id, repo_id), next);
+        self.prune_stale_completed();
         next
     }
 
     fn bump_tenant(&mut self, tenant_id: i64) -> u64 {
         let next = self.next_epoch();
         self.tenant_epochs.insert(tenant_id, next);
+        self.prune_stale_completed();
         next
     }
 
     fn bump_global(&mut self) -> u64 {
         let next = self.next_epoch();
         self.global_epoch = next;
+        self.completed_keys.clear();
+        self.completed_order.clear();
         next
+    }
+
+    // Reclaim stale slots before applying backpressure. A full rotation keeps
+    // the relative order of live jobs without growing the bounded queue.
+    fn reclaim_stale_slots(&mut self) {
+        for _ in 0..self.queue.len() {
+            let Some(job) = self.queue.pop_front() else {
+                break;
+            };
+            if job.scope_epoch == self.effective_scope_epoch(job.tenant_id, job.repo_id) {
+                self.queue.push_back(job);
+            } else {
+                self.queued_keys.remove(&compile_job_key(&job));
+                self.discarded_stale_epoch = self.discarded_stale_epoch.saturating_add(1);
+            }
+        }
     }
 
     fn is_idle(&self) -> bool {
         self.queue.is_empty() && self.in_flight_key.is_none()
     }
 }
+
+#[doc(hidden)]
+pub type AfterPublishHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct SchedulerInner {
     config: AsyncPageCompileConfig,
@@ -807,6 +2203,7 @@ struct SchedulerInner {
     page_store: Option<Arc<MemoryPageStore>>,
     kv_page_session: Option<Arc<Mutex<MongrelKvPageSession>>>,
     standalone_prefix_index: Option<Arc<Mutex<PrefixKvCacheIndex>>>,
+    after_publish_hook: Mutex<Option<AfterPublishHook>>,
     state: Mutex<SchedulerState>,
     work_cv: Condvar,
     idle_cv: Condvar,
@@ -825,17 +2222,6 @@ impl SchedulerInner {
                 artifact.manifest.principal_scope, req.tenant_id, req.repo_id
             )));
         }
-        if artifact.prefix_key_input.tenant_id != req.tenant_id
-            || artifact.prefix_key_input.repo_id != req.repo_id
-        {
-            return Err(CompileRejectReason::Failed(format!(
-                "compiled prefix_key_input scope ({}, {}) != request ({}, {})",
-                artifact.prefix_key_input.tenant_id,
-                artifact.prefix_key_input.repo_id,
-                req.tenant_id,
-                req.repo_id
-            )));
-        }
         if artifact.manifest.payload_reference != artifact.page_ref {
             return Err(CompileRejectReason::Failed(format!(
                 "compiled manifest payload_reference '{}' != page_ref '{}'",
@@ -843,16 +2229,85 @@ impl SchedulerInner {
             )));
         }
 
-        // Verify every declared constituent belongs to the authorized request items.
+        // Verify format-specific metadata and constituent binding against authorized request items.
         let allowed_ids: HashSet<i64> = req.evidence_items.iter().map(|i| i.memory_id).collect();
-        let declared_ids = artifact
-            .manifest
-            .resolve_constituent_memory_ids(&[], &[])
-            .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
-        if declared_ids.is_empty() || declared_ids.iter().any(|id| !allowed_ids.contains(id)) {
-            return Err(CompileRejectReason::Failed(
-                "compiled page constituent_memory_ids do not match authorized request items".into(),
-            ));
+        match artifact.format {
+            CompiledPageFormat::MongrelKvV2 => {
+                let Some(ref pki) = artifact.prefix_key_input else {
+                    return Err(CompileRejectReason::Failed(
+                        "compiled MongrelKV v2 artifact missing prefix_key_input".into(),
+                    ));
+                };
+                if pki.tenant_id != req.tenant_id || pki.repo_id != req.repo_id {
+                    return Err(CompileRejectReason::Failed(format!(
+                        "compiled prefix_key_input scope ({}, {}) != request ({}, {})",
+                        pki.tenant_id, pki.repo_id, req.tenant_id, req.repo_id
+                    )));
+                }
+                let declared_ids = artifact
+                    .manifest
+                    .resolve_constituent_memory_ids(&[], &[])
+                    .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+                if declared_ids.is_empty()
+                    || declared_ids.iter().any(|id| !allowed_ids.contains(id))
+                {
+                    return Err(CompileRejectReason::Failed(
+                        "compiled page constituent_memory_ids do not match authorized request items"
+                            .into(),
+                    ));
+                }
+            }
+            CompiledPageFormat::Mhsp | CompiledPageFormat::Chsp => {
+                let expected_family = artifact
+                    .format
+                    .hybrid_family()
+                    .expect("hybrid format always maps to HybridFamily");
+                if !artifact.manifest.is_composite() {
+                    return Err(CompileRejectReason::Failed(
+                        "compiled hybrid-state artifact must be a schema-2 composite manifest"
+                            .into(),
+                    ));
+                }
+                if artifact.manifest.hybrid_family() != Some(expected_family) {
+                    return Err(CompileRejectReason::Failed(format!(
+                        "compiled hybrid-state manifest family {:?} != {:?}",
+                        artifact.manifest.hybrid_family(),
+                        expected_family
+                    )));
+                }
+                artifact
+                    .manifest
+                    .validate_composite_schema()
+                    .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+                let req_by_id: HashMap<i64, &AsyncCompileEvidenceItem> = req
+                    .evidence_items
+                    .iter()
+                    .map(|i| (i.memory_id, i))
+                    .collect();
+                if artifact.manifest.ordered_revisions.is_empty() {
+                    return Err(CompileRejectReason::Failed(
+                        "compiled hybrid-state manifest has empty ordered_revisions".into(),
+                    ));
+                }
+                for rev in &artifact.manifest.ordered_revisions {
+                    let Some(item) = req_by_id.get(&rev.memory_id) else {
+                        return Err(CompileRejectReason::Failed(format!(
+                            "compiled hybrid-state ordered_revision memory_id={} is not in authorized request items",
+                            rev.memory_id
+                        )));
+                    };
+                    if rev.repo_id != item.repo_id
+                        || rev.valid_from_ts != item.revision_ts
+                        || rev.valid_to_ts != item.valid_to_ts
+                        || rev.content_hash != item.content_hash
+                    {
+                        return Err(CompileRejectReason::Failed(format!(
+                            "compiled hybrid-state ordered_revision memory_id={} metadata disagrees with request",
+                            rev.memory_id
+                        )));
+                    }
+                }
+            }
         }
 
         // Optionally sign manifest with configured HMAC key before verification/publish.
@@ -870,7 +2325,19 @@ impl SchedulerInner {
             }
         }
 
-        // Verify raw content_hash, combined checksum, and MongrelKV wire validity.
+        // Enforce MAX_MANIFEST_BYTES upfront so compiler-controlled metadata can never
+        // publish an unreadable manifest into the shared store.
+        let serialized_manifest_len = serde_json::to_vec_pretty(&artifact.manifest)
+            .map_err(|e| CompileRejectReason::Failed(e.to_string()))?
+            .len();
+        if serialized_manifest_len > MAX_MANIFEST_BYTES {
+            return Err(CompileRejectReason::Failed(format!(
+                "compiled manifest for '{}' ({serialized_manifest_len} B) exceeds MAX_MANIFEST_BYTES ({MAX_MANIFEST_BYTES} B)",
+                artifact.page_ref
+            )));
+        }
+
+        // Verify raw content_hash, combined checksum, and format-specific latent wire validity.
         let raw_hash = sha256_bytes_hex(&artifact.payload.raw_bytes);
         if raw_hash != artifact.manifest.content_hash {
             return Err(CompileRejectReason::Failed(
@@ -886,11 +2353,24 @@ impl SchedulerInner {
                 "compiled page combined checksum mismatch".into(),
             ));
         }
-        verify_manifest_and_mongrel_kv_blob(
-            &artifact.manifest,
-            artifact.payload.latent_blob.as_deref(),
-        )
-        .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+        match artifact.format {
+            CompiledPageFormat::MongrelKvV2 => {
+                verify_manifest_and_mongrel_kv_blob(
+                    &artifact.manifest,
+                    artifact.payload.latent_blob.as_deref(),
+                )
+                .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+            }
+            CompiledPageFormat::Mhsp | CompiledPageFormat::Chsp => {
+                let latent = artifact.payload.latent_blob.as_deref().ok_or_else(|| {
+                    CompileRejectReason::Failed(
+                        "compiled hybrid-state artifact missing latent_blob".into(),
+                    )
+                })?;
+                verify_manifest_and_hybrid_blob(&artifact.manifest, latent)
+                    .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+            }
+        }
 
         // Check scope_epoch freshness BEFORE touching store or disk.
         {
@@ -940,7 +2420,7 @@ impl SchedulerInner {
         &self,
         req: &AsyncPageCompileRequest,
         mut artifact: CompiledPageArtifact,
-    ) -> std::result::Result<(), CompileRejectReason> {
+    ) -> std::result::Result<(CompiledPageFormat, String), CompileRejectReason> {
         self.validate_artifact_and_store(req, &mut artifact)?;
 
         // Final epoch check immediately before disk publish.
@@ -954,118 +2434,210 @@ impl SchedulerInner {
             }
         }
 
-        // Publish immutable artifact atomically into MemoryPageStore (idempotent if identical ref exists).
+        // Publish immutable artifact atomically into MemoryPageStore (idempotent ONLY when
+        // every immutable manifest identity & authorization field agrees). If an unreadable/
+        // corrupt manifest (or orphaned partial files with no manifest) occupies `page_ref`,
+        // quarantine it ONCE under the store lock and retry atomic publish; valid readable
+        // manifests are NEVER touched.
+        let mut newly_published = false;
         if let Some(ref page_store) = self.page_store {
-            match page_store.stage_and_publish(&artifact.manifest, &artifact.payload) {
-                Ok(()) => {}
-                Err(MindfallError::Validation(msg)) if msg.contains("already exists") => {
-                    let (existing_manifest, _) = page_store
-                        .load_verified(
-                            &artifact.page_ref,
-                            &artifact.manifest.tokenizer_fingerprint,
-                            &artifact.manifest.model_fingerprint,
-                            PageTransport::Latent,
-                        )
-                        .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
-                    if existing_manifest.checksum != artifact.manifest.checksum {
-                        return Err(CompileRejectReason::Failed(format!(
-                            "conflicting existing page_ref '{}': {msg}",
-                            artifact.page_ref
-                        )));
+            let mut retried_corrupt_quarantine = false;
+            loop {
+                match page_store.stage_and_publish(&artifact.manifest, &artifact.payload) {
+                    Ok(()) => {
+                        newly_published = true;
+                        break;
                     }
+                    Err(MindfallError::Validation(msg)) if msg.contains("already exists") => {
+                        let hmac_bytes = self.config.page_hmac_key.as_ref().map(|k| k.as_bytes());
+                        if !retried_corrupt_quarantine
+                            && page_store
+                                .quarantine_corrupt_manifest_page(&artifact.page_ref, hmac_bytes)
+                                .map_err(|e| CompileRejectReason::Failed(e.to_string()))?
+                        {
+                            retried_corrupt_quarantine = true;
+                            continue;
+                        }
+                        let existing_manifest = match artifact.format {
+                            CompiledPageFormat::MongrelKvV2 => {
+                                let (existing_manifest, _) = page_store
+                                    .load_verified(
+                                        &artifact.page_ref,
+                                        &artifact.manifest.tokenizer_fingerprint,
+                                        &artifact.manifest.model_fingerprint,
+                                        PageTransport::Latent,
+                                    )
+                                    .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+                                existing_manifest
+                            }
+                            CompiledPageFormat::Mhsp | CompiledPageFormat::Chsp => {
+                                let hmac_bytes =
+                                    self.config.page_hmac_key.as_ref().map(|k| k.as_bytes());
+                                let (existing_manifest, _raw, existing_lat) = page_store
+                                    .load_verified_for_cartridge(&artifact.page_ref, hmac_bytes)
+                                    .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+                                let lat = existing_lat.ok_or_else(|| {
+                                    CompileRejectReason::Failed(format!(
+                                        "existing hybrid page_ref '{}' missing .lat blob",
+                                        artifact.page_ref
+                                    ))
+                                })?;
+                                verify_manifest_and_hybrid_blob(&existing_manifest, &lat)
+                                    .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+                                existing_manifest
+                            }
+                        };
+                        if !manifests_share_immutable_identity(
+                            &existing_manifest,
+                            &artifact.manifest,
+                        ) {
+                            return Err(CompileRejectReason::Failed(format!(
+                                "conflicting existing page_ref '{}' identity mismatch: {msg}",
+                                artifact.page_ref
+                            )));
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(CompileRejectReason::Failed(e.to_string())),
                 }
-                Err(e) => return Err(CompileRejectReason::Failed(e.to_string())),
             }
         }
 
-        // Check epoch again before registering into live session / prefix index.
-        {
+        let mut hook_panicked = false;
+        if newly_published {
+            let hook = self.after_publish_hook.lock().ok().and_then(|g| g.clone());
+            if let Some(cb) = hook {
+                if catch_unwind(AssertUnwindSafe(|| cb(&artifact.page_ref))).is_err() {
+                    hook_panicked = true;
+                }
+            }
+        }
+
+        let quarantine_raced = |newly_pub: bool, page_ref: &str| -> CompileRejectReason {
+            if newly_pub {
+                if let Some(ref page_store) = self.page_store {
+                    if let Err(err) = page_store.quarantine_raced_page(page_ref) {
+                        return CompileRejectReason::StaleEpochQuarantineFailed(format!(
+                            "stale epoch quarantine cleanup failed for '{page_ref}': {err}"
+                        ));
+                    }
+                }
+            }
+            CompileRejectReason::StaleEpoch
+        };
+
+        // Check epoch immediately after disk publish; if an epoch bump raced during
+        // `stage_and_publish`, quarantine our newly published artifact before reporting
+        // `StaleEpoch` so stale hybrid/MKKV files are never left discoverable on disk.
+        let raced_stale_after_publish = {
             let guard = self
                 .state
                 .lock()
                 .map_err(|_| CompileRejectReason::Failed("scheduler mutex poisoned".into()))?;
-            if guard.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch {
-                return Err(CompileRejectReason::StaleEpoch);
+            guard.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch
+        };
+        if raced_stale_after_publish {
+            return Err(quarantine_raced(newly_published, &artifact.page_ref));
+        }
+        if hook_panicked {
+            if newly_published {
+                if let Some(ref page_store) = self.page_store {
+                    if let Err(err) = page_store.quarantine_raced_page(&artifact.page_ref) {
+                        return Err(CompileRejectReason::Failed(format!(
+                            "after_publish_hook panicked and quarantine failed for '{}': {err}",
+                            artifact.page_ref
+                        )));
+                    }
+                }
             }
+            return Err(CompileRejectReason::Failed(
+                "after_publish_hook panicked".into(),
+            ));
         }
 
-        // Register into attached MongrelKvPageSession (prefix_index + working_set).
-        if let Some(ref session_arc) = self.kv_page_session {
-            let mut sess = session_arc.lock().map_err(|_| {
-                CompileRejectReason::Failed("kv_page_session mutex poisoned".into())
-            })?;
-            let mut ws = std::mem::replace(
-                &mut sess.working_set,
-                crate::working_set::WorkingSetController::new(
-                    crate::working_set::WorkingSetBudget::default(),
-                ),
-            );
-            let ins_res = sess.prefix_index.insert_with_class(
-                &artifact.prefix_key_input,
-                &artifact.page_ref,
-                artifact.blob_bytes,
-                artifact.n_tokens,
-                artifact.observation_class,
-                Some(&mut ws),
-            );
-            sess.working_set = ws;
-            let inserted_key = ins_res.map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+        // Register MKKV v2 pages into attached MongrelKvPageSession / standalone PrefixKvCacheIndex.
+        // Hybrid-state (MHSP/CHSP) pages are schema-2 composites discovered directly via
+        // MemoryPageStore + CompositePageIndex during `select_hybrid_page`.
+        if let Some(ref prefix_key_input) = artifact.prefix_key_input {
+            if let Some(ref session_arc) = self.kv_page_session {
+                let mut sess = session_arc.lock().map_err(|_| {
+                    CompileRejectReason::Failed("kv_page_session mutex poisoned".into())
+                })?;
+                let mut ws = std::mem::replace(
+                    &mut sess.working_set,
+                    crate::working_set::WorkingSetController::new(
+                        crate::working_set::WorkingSetBudget::default(),
+                    ),
+                );
+                let ins_res = sess.prefix_index.insert_with_class(
+                    prefix_key_input,
+                    &artifact.page_ref,
+                    artifact.blob_bytes,
+                    artifact.n_tokens,
+                    artifact.observation_class,
+                    Some(&mut ws),
+                );
+                sess.working_set = ws;
+                let inserted_key =
+                    ins_res.map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
 
-            // Re-verify epoch after insertion; if a mutation raced concurrently, immediately
-            // evict the newly inserted key fail-closed!
-            let raced_stale = self
-                .state
-                .lock()
-                .map(|g| g.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch)
-                .unwrap_or(true);
-            if raced_stale {
-                let ws_key =
-                    PrefixKvCacheIndex::ws_cache_key(req.tenant_id, req.repo_id, &inserted_key);
-                let _ = sess.working_set.remove(&ws_key, "stale_async_compile_race");
-                let _ = sess
-                    .prefix_index
-                    .invalidate_repo_all(req.tenant_id, req.repo_id);
-                return Err(CompileRejectReason::StaleEpoch);
+                // Re-verify epoch after insertion; if a mutation raced concurrently, immediately
+                // evict the newly inserted key fail-closed!
+                let raced_stale = self
+                    .state
+                    .lock()
+                    .map(|g| g.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch)
+                    .unwrap_or(true);
+                if raced_stale {
+                    let ws_key =
+                        PrefixKvCacheIndex::ws_cache_key(req.tenant_id, req.repo_id, &inserted_key);
+                    let _ = sess.working_set.remove(&ws_key, "stale_async_compile_race");
+                    let _ = sess
+                        .prefix_index
+                        .invalidate_repo_all(req.tenant_id, req.repo_id);
+                    drop(sess);
+                    return Err(quarantine_raced(newly_published, &artifact.page_ref));
+                }
+                if self.config.persist_prefix_index {
+                    if let Some(ref page_store) = self.page_store {
+                        let _ = sess.prefix_index.save_to_store(page_store);
+                    }
+                }
             }
-            if self.config.persist_prefix_index {
-                if let Some(ref page_store) = self.page_store {
-                    let _ = sess.prefix_index.save_to_store(page_store);
+
+            if let Some(ref idx_arc) = self.standalone_prefix_index {
+                let mut idx = idx_arc.lock().map_err(|_| {
+                    CompileRejectReason::Failed("prefix_index mutex poisoned".into())
+                })?;
+                idx.insert_with_class(
+                    prefix_key_input,
+                    &artifact.page_ref,
+                    artifact.blob_bytes,
+                    artifact.n_tokens,
+                    artifact.observation_class,
+                    None,
+                )
+                .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+
+                let raced_stale = self
+                    .state
+                    .lock()
+                    .map(|g| g.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch)
+                    .unwrap_or(true);
+                if raced_stale {
+                    let _ = idx.invalidate_repo_all(req.tenant_id, req.repo_id);
+                    drop(idx);
+                    return Err(quarantine_raced(newly_published, &artifact.page_ref));
+                }
+                if self.config.persist_prefix_index && self.kv_page_session.is_none() {
+                    if let Some(ref page_store) = self.page_store {
+                        let _ = idx.save_to_store(page_store);
+                    }
                 }
             }
         }
 
-        // Also register into an optional standalone PrefixKvCacheIndex if attached.
-        if let Some(ref idx_arc) = self.standalone_prefix_index {
-            let mut idx = idx_arc
-                .lock()
-                .map_err(|_| CompileRejectReason::Failed("prefix_index mutex poisoned".into()))?;
-            idx.insert_with_class(
-                &artifact.prefix_key_input,
-                &artifact.page_ref,
-                artifact.blob_bytes,
-                artifact.n_tokens,
-                artifact.observation_class,
-                None,
-            )
-            .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
-
-            let raced_stale = self
-                .state
-                .lock()
-                .map(|g| g.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch)
-                .unwrap_or(true);
-            if raced_stale {
-                let _ = idx.invalidate_repo_all(req.tenant_id, req.repo_id);
-                return Err(CompileRejectReason::StaleEpoch);
-            }
-            if self.config.persist_prefix_index && self.kv_page_session.is_none() {
-                if let Some(ref page_store) = self.page_store {
-                    let _ = idx.save_to_store(page_store);
-                }
-            }
-        }
-
-        Ok(())
+        Ok((artifact.format, artifact.page_ref))
     }
 
     fn worker_loop(self: Arc<Self>) {
@@ -1084,7 +2656,7 @@ impl SchedulerInner {
                         && self.active_turns.load(Ordering::Acquire) > 0;
                     if !blocked_by_turn {
                         if let Some(next_req) = state.queue.pop_front() {
-                            let dkey = next_req.dedup_key();
+                            let dkey = compile_job_key(&next_req);
                             state.queued_keys.remove(&dkey);
                             if state.effective_scope_epoch(next_req.tenant_id, next_req.repo_id)
                                 != next_req.scope_epoch
@@ -1117,14 +2689,46 @@ impl SchedulerInner {
                 Err(_) => Err(CompileRejectReason::Failed("page compiler panicked".into())),
             };
 
+            // Capture post-publish file stat snapshot outside `self.state` mutex so `enqueue()`
+            // can fast-path large (`> 16 MiB`) unchanged pages without re-hashing gigabytes.
+            let completed_stat = match &outcome {
+                Ok((_, page_ref)) => self
+                    .page_store
+                    .as_ref()
+                    .and_then(|ps| ps.stat_page_artifact(page_ref).ok()),
+                Err(_) => None,
+            };
+
             if let Ok(mut state) = self.state.lock() {
-                state.in_flight_key = None;
+                let done_key = state.in_flight_key.take();
                 match outcome {
-                    Ok(()) => {
+                    Ok((fmt, page_ref)) => {
                         state.completed = state.completed.saturating_add(1);
+                        match fmt {
+                            CompiledPageFormat::MongrelKvV2 => {
+                                state.completed_mkkv = state.completed_mkkv.saturating_add(1);
+                            }
+                            CompiledPageFormat::Mhsp => {
+                                state.completed_mhsp = state.completed_mhsp.saturating_add(1);
+                            }
+                            CompiledPageFormat::Chsp => {
+                                state.completed_chsp = state.completed_chsp.saturating_add(1);
+                            }
+                        }
+                        state.last_compiled_format = Some(fmt);
+                        state.last_published_page_ref = Some(page_ref.clone());
+                        if let Some(k) = done_key {
+                            state.record_completed(k, page_ref, completed_stat);
+                        }
                     }
                     Err(CompileRejectReason::StaleEpoch) => {
                         state.discarded_stale_epoch = state.discarded_stale_epoch.saturating_add(1);
+                    }
+                    Err(CompileRejectReason::StaleEpochQuarantineFailed(reason)) => {
+                        state.discarded_stale_epoch = state.discarded_stale_epoch.saturating_add(1);
+                        state.quarantine_failures = state.quarantine_failures.saturating_add(1);
+                        state.failed = state.failed.saturating_add(1);
+                        state.last_error = Some(reason);
                     }
                     Err(CompileRejectReason::Failed(reason)) => {
                         state.failed = state.failed.saturating_add(1);
@@ -1141,6 +2745,7 @@ impl SchedulerInner {
 
 enum CompileRejectReason {
     StaleEpoch,
+    StaleEpochQuarantineFailed(String),
     Failed(String),
 }
 
@@ -1210,6 +2815,7 @@ impl AsyncPageCompileScheduler {
             page_store,
             kv_page_session,
             standalone_prefix_index,
+            after_publish_hook: Mutex::new(None),
             state: Mutex::new(SchedulerState::new()),
             work_cv: Condvar::new(),
             idle_cv: Condvar::new(),
@@ -1302,31 +2908,97 @@ impl AsyncPageCompileScheduler {
             );
         }
 
-        let Ok(mut state) = self.inner.state.lock() else {
-            return AsyncCompileEnqueueOutcome::DisabledOrShutdown;
+        let dkey = compile_job_key(&req);
+        let mut verified_probe: Option<(String, Option<PageArtifactStatSnapshot>)> = None;
+        let mut probes = 0usize;
+        let mut state = loop {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return AsyncCompileEnqueueOutcome::DisabledOrShutdown;
+            };
+            if state.shutdown {
+                return AsyncCompileEnqueueOutcome::DisabledOrShutdown;
+            }
+            let current_ep = state.effective_scope_epoch(req.tenant_id, req.repo_id);
+            if req.scope_epoch != current_ep {
+                state.discarded_stale_epoch = state.discarded_stale_epoch.saturating_add(1);
+                return AsyncCompileEnqueueOutcome::RejectedStaleOrInvalid(format!(
+                    "stale scope_epoch {} != current {current_ep}",
+                    req.scope_epoch
+                ));
+            }
+            if state.queued_keys.contains(&dkey) || state.in_flight_key.as_ref() == Some(&dkey) {
+                state.deduped = state.deduped.saturating_add(1);
+                return AsyncCompileEnqueueOutcome::Deduped;
+            }
+            if let Some(completed_entry) = state.completed_keys.get(&dkey).cloned() {
+                let Some(ref ps) = self.inner.page_store else {
+                    state.deduped = state.deduped.saturating_add(1);
+                    return AsyncCompileEnqueueOutcome::Deduped;
+                };
+                if let Some((ref probed_ref, ref intact_stat)) = verified_probe {
+                    if probed_ref == &completed_entry.page_ref {
+                        if let Some(fresh_stat) = *intact_stat {
+                            if let Some(slot) = state.completed_keys.get_mut(&dkey) {
+                                slot.stat_snapshot = Some(fresh_stat);
+                            }
+                            state.deduped = state.deduped.saturating_add(1);
+                            return AsyncCompileEnqueueOutcome::Deduped;
+                        }
+                        state.invalidate_completed_key(&dkey);
+                        break state;
+                    }
+                }
+                if probes >= 3 {
+                    state.invalidate_completed_key(&dkey);
+                    break state;
+                }
+                // Release global scheduler mutex BEFORE O(1)-RAM on-disk verification
+                // (stat-cached header check for >16 MiB pages; streaming 64 KiB SHA-256 +
+                // header/metadata cross-check for <=16 MiB or stat-changed pages), then
+                // reacquire and revalidate shutdown, epoch, queue, in-flight, and dedup state.
+                drop(state);
+                let hmac_bytes = self
+                    .inner
+                    .config
+                    .page_hmac_key
+                    .as_ref()
+                    .map(|k| k.as_bytes());
+                match ps.verify_completed_page(
+                    &completed_entry.page_ref,
+                    completed_entry.stat_snapshot.as_ref(),
+                    hmac_bytes,
+                ) {
+                    CompletedPageProbe::Intact { manifest, stat } => {
+                        let compatible = manifest_matches_compile_request(&manifest, &req);
+                        verified_probe =
+                            Some((completed_entry.page_ref, compatible.then_some(stat)));
+                        probes += 1;
+                        continue;
+                    }
+                    CompletedPageProbe::CorruptOrIncomplete => {
+                        verified_probe = Some((completed_entry.page_ref, None));
+                        probes += 1;
+                        continue;
+                    }
+                    CompletedPageProbe::NonDestructiveError(msg) => {
+                        if let Ok(mut st) = self.inner.state.lock() {
+                            st.failed = st.failed.saturating_add(1);
+                            st.last_error = Some(msg.clone());
+                        }
+                        return AsyncCompileEnqueueOutcome::RejectedStaleOrInvalid(msg);
+                    }
+                }
+            }
+            break state;
         };
-        if state.shutdown {
-            return AsyncCompileEnqueueOutcome::DisabledOrShutdown;
-        }
-        let current_ep = state.effective_scope_epoch(req.tenant_id, req.repo_id);
-        if req.scope_epoch != current_ep {
-            state.discarded_stale_epoch = state.discarded_stale_epoch.saturating_add(1);
-            return AsyncCompileEnqueueOutcome::RejectedStaleOrInvalid(format!(
-                "stale scope_epoch {} != current {current_ep}",
-                req.scope_epoch
-            ));
-        }
 
-        let dkey = req.dedup_key();
-        if state.queued_keys.contains(&dkey) || state.in_flight_key.as_ref() == Some(&dkey) {
-            state.deduped = state.deduped.saturating_add(1);
-            return AsyncCompileEnqueueOutcome::Deduped;
+        if state.queue.len() >= self.inner.config.max_queue_len {
+            state.reclaim_stale_slots();
         }
-
         if state.queue.len() >= self.inner.config.max_queue_len {
             if self.inner.config.drop_oldest_on_full {
                 if let Some(evicted) = state.queue.pop_front() {
-                    state.queued_keys.remove(&evicted.dedup_key());
+                    state.queued_keys.remove(&compile_job_key(&evicted));
                 }
                 state.dropped_queue_full = state.dropped_queue_full.saturating_add(1);
             } else {
@@ -1342,6 +3014,35 @@ impl AsyncPageCompileScheduler {
         AsyncCompileEnqueueOutcome::Enqueued
     }
 
+    /// Invalidate any cached completed-job deduplication entries associated with `page_ref`
+    /// (for example after an artifact is removed, corrupted, or fails reuse validation) so
+    /// subsequent turns can recover by recompiling cleanly.
+    pub fn invalidate_completed_page_ref(&self, page_ref: &str) -> usize {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return 0;
+        };
+        state.invalidate_completed_page_ref(page_ref)
+    }
+
+    /// Record an enqueue-time prevalidation failure (e.g., failed invalidation-outbox lookup)
+    /// in scheduler telemetry so fail-closed skips are never silent.
+    pub fn record_enqueue_rejection(&self, reason: impl Into<String>) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.failed = state.failed.saturating_add(1);
+            state.last_error = Some(reason.into());
+        }
+    }
+
+    /// Install an optional callback invoked immediately after a newly published artifact
+    /// finishes `stage_and_publish` and before the post-publish epoch check (primarily for
+    /// deterministic publication-boundary concurrency verification).
+    #[doc(hidden)]
+    pub fn set_after_publish_hook(&self, hook: Option<AfterPublishHook>) {
+        if let Ok(mut guard) = self.inner.after_publish_hook.lock() {
+            *guard = hook;
+        }
+    }
+
     /// Most recent background compilation error message, if any.
     pub fn last_error(&self) -> Option<String> {
         self.inner
@@ -1349,6 +3050,24 @@ impl AsyncPageCompileScheduler {
             .lock()
             .ok()
             .and_then(|s| s.last_error.clone())
+    }
+
+    /// Most recently published page reference, if any.
+    pub fn last_published_page_ref(&self) -> Option<String> {
+        self.inner
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.last_published_page_ref.clone())
+    }
+
+    /// Wire format of the most recently completed page artifact, if any.
+    pub fn last_compiled_format(&self) -> Option<CompiledPageFormat> {
+        self.inner
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.last_compiled_format)
     }
 
     /// Snapshot current scheduler counters and state.
@@ -1360,7 +3079,11 @@ impl AsyncPageCompileScheduler {
             enqueued: state.enqueued,
             deduped: state.deduped,
             completed: state.completed,
+            completed_mkkv: state.completed_mkkv,
+            completed_mhsp: state.completed_mhsp,
+            completed_chsp: state.completed_chsp,
             discarded_stale_epoch: state.discarded_stale_epoch,
+            quarantine_failures: state.quarantine_failures,
             failed: state.failed,
             dropped_queue_full: state.dropped_queue_full,
             pending_queue_len: state.queue.len(),
@@ -1416,12 +3139,75 @@ impl Drop for AsyncPageCompileScheduler {
     }
 }
 
-fn decode_base64_rfc4648(input: &str) -> Result<Vec<u8>> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+fn manifests_share_immutable_identity(
+    existing: &MemoryPageManifest,
+    candidate: &MemoryPageManifest,
+) -> bool {
+    existing.payload_reference == candidate.payload_reference
+        && existing.manifest_schema == candidate.manifest_schema
+        && existing.principal_scope == candidate.principal_scope
+        && existing.policy_generation == candidate.policy_generation
+        && existing.memory_id == candidate.memory_id
+        && existing.revision_id == candidate.revision_id
+        && existing.valid_from_ts == candidate.valid_from_ts
+        && existing.valid_to_ts == candidate.valid_to_ts
+        && existing.representation_kind == candidate.representation_kind
+        && existing.model_fingerprint == candidate.model_fingerprint
+        && existing.tokenizer_fingerprint == candidate.tokenizer_fingerprint
+        && existing.adapter_fingerprint == candidate.adapter_fingerprint
+        && existing.layer_set == candidate.layer_set
+        && existing.shape == candidate.shape
+        && existing.dtype == candidate.dtype
+        && existing.quantization == candidate.quantization
+        && existing.position_contract == candidate.position_contract
+        && existing.system_prompt_sha256 == candidate.system_prompt_sha256
+        && existing.separator == candidate.separator
+        && existing.family == candidate.family
+        && existing.enable_thinking == candidate.enable_thinking
+        && existing.n_pos == candidate.n_pos
+        && existing.tmax == candidate.tmax
+        && existing.captured_token_origin == candidate.captured_token_origin
+        && existing.prefix_token_sha256 == candidate.prefix_token_sha256
+        && existing.ordered_revisions == candidate.ordered_revisions
+        && existing.constituent_memory_ids == candidate.constituent_memory_ids
+        && existing.content_hash == candidate.content_hash
+        && existing.checksum == candidate.checksum
+}
+
+fn decode_base64_rfc4648_bounded(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>> {
+    let raw_bytes = input.as_bytes();
+    let has_ws = raw_bytes.iter().any(|b| b.is_ascii_whitespace());
+    let owned_clean: Vec<u8>;
+    let clean: &[u8] = if has_ws {
+        owned_clean = raw_bytes
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        &owned_clean
+    } else {
+        raw_bytes
+    };
     if !clean.len().is_multiple_of(4) {
         return Err(MindfallError::Validation(
             "invalid base64 length in async compile response".into(),
         ));
+    }
+    let padding = if clean.ends_with(b"==") {
+        2
+    } else if clean.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let expected_len = (clean.len() / 4)
+        .checked_mul(3)
+        .and_then(|v| v.checked_sub(padding))
+        .ok_or_else(|| MindfallError::Validation("base64 decoded size overflow".into()))?;
+    if expected_len > max_decoded_bytes {
+        return Err(MindfallError::Validation(format!(
+            "base64 decoded payload ({expected_len} B) exceeds maximum allowed limit ({max_decoded_bytes} B)"
+        )));
     }
     let decode_val = |b: u8| -> Option<u8> {
         match b {
@@ -1433,7 +3219,7 @@ fn decode_base64_rfc4648(input: &str) -> Result<Vec<u8>> {
             _ => None,
         }
     };
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let mut out = Vec::with_capacity(expected_len);
     let (chunks, _) = clean.as_chunks::<4>();
     for (ci, chunk) in chunks.iter().enumerate() {
         let is_last = (ci + 1) * 4 == clean.len();

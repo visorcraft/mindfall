@@ -12,8 +12,8 @@ use crate::error::{MindfallError, Result};
 use crate::explore::{explore_codebase, ExploreRequest};
 use crate::ledger::TurnLedger;
 use crate::protocol::{
-    LoadMode, MemLoadOp, MemQueryOp, MemSupersedeOp, MemWriteOp, MemoryControlOp, ProtocolContext,
-    ProtocolExecutor, ProtocolOutcome, QueryMode,
+    HybridSearchOptions, LoadMode, MemLoadOp, MemQueryOp, MemSupersedeOp, MemWriteOp,
+    MemoryControlOp, ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
 };
 use crate::service::{ConcurrencySemaphore, TurnIdAllocator};
 use crate::store::MindfallStore;
@@ -31,6 +31,14 @@ pub struct McpServerConfig {
     pub allow_retire: bool,
     pub now_ns: Option<i64>,
     pub guarded_supersede: bool,
+    /// Forwarded BM25 retriever enablement (parity with `--batch-exec-jsonl` / runtime).
+    pub use_bm25: bool,
+    /// Forwarded hybrid search RRF weights & lexical-query BM25 gate.
+    pub hybrid_search: HybridSearchOptions,
+    /// Forwarded source-first function-completeness packing toggle.
+    pub source_first_pack: bool,
+    /// Optional total `<mem_result>` character budget when `source_first_pack` is `true`.
+    pub source_first_budget_chars: Option<usize>,
 }
 
 impl Default for McpServerConfig {
@@ -42,6 +50,10 @@ impl Default for McpServerConfig {
             allow_retire: false,
             now_ns: None,
             guarded_supersede: false,
+            use_bm25: false,
+            hybrid_search: HybridSearchOptions::default(),
+            source_first_pack: false,
+            source_first_budget_chars: None,
         }
     }
 }
@@ -484,7 +496,7 @@ fn handle_tool_call(
                 max_call_depth,
                 max_blast_radius,
                 read_snapshot: snap,
-                use_bm25: false,
+                use_bm25: ctx.config.use_bm25,
             };
             match explore_codebase(ctx.store, Some(ctx.embedder.clone()), &req) {
                 Ok(bundle) => json!({
@@ -557,6 +569,10 @@ fn handle_tool_call(
                 now_ns,
                 repo_map: slug_map,
                 expand_graph_neighbors: graph_expand,
+                use_bm25: ctx.config.use_bm25,
+                hybrid_search: ctx.config.hybrid_search,
+                source_first_pack: ctx.config.source_first_pack,
+                source_first_budget_chars: ctx.config.source_first_budget_chars,
                 touch_stats_on_query: false,
                 allow_mutations: false,
                 allow_retire: false,

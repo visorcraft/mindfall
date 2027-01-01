@@ -65,8 +65,8 @@ pub use adaptive_router::{
 pub use async_page_compile::{
     ActiveTurnGuard, AsyncCompileEnqueueOutcome, AsyncCompileEvidenceItem, AsyncCompileTelemetry,
     AsyncPageCompileConfig, AsyncPageCompileRequest, AsyncPageCompileScheduler,
-    CompiledPageArtifact, HttpPageCompiler, PageCompiler, DEFAULT_ASYNC_COMPILE_HTTP_TIMEOUT_SECS,
-    DEFAULT_ASYNC_COMPILE_QUEUE_CAP,
+    CompiledPageArtifact, CompiledPageFormat, HttpPageCompiler, PageCompiler,
+    DEFAULT_ASYNC_COMPILE_HTTP_TIMEOUT_SECS, DEFAULT_ASYNC_COMPILE_QUEUE_CAP,
 };
 pub use attribution::{
     export_span_attributions, verify_attribution_grounding, AttributionAuditReport,
@@ -211,10 +211,10 @@ pub use retrieval::{
     UtilityPolicy, UtilityReplayReport,
 };
 pub use runtime::{
-    format_turn_provenance, HashEmbeddingProvider, KvAttnSculptTurnReport, KvTurnTelemetry,
-    LlamaBackend, LlamaServerConfig, LlamaToken, MindfallRuntime, RuntimeConfig, RuntimeTurnOutput,
-    ScriptedLlamaBackend, TriPiBackend, TriPiConfig, TriPiContinuationMode, TriPiMode,
-    TriPiServerEndpoint,
+    format_turn_provenance, BackendInjectionConfirmation, HashEmbeddingProvider,
+    KvAttnSculptTurnReport, KvTurnTelemetry, LlamaBackend, LlamaServerConfig, LlamaToken,
+    MindfallRuntime, RuntimeConfig, RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend,
+    TriPiConfig, TriPiContinuationMode, TriPiMode, TriPiServerEndpoint,
 };
 pub use scip::{
     decode_scip_index, encode_scip_index, import_scip_bytes, import_scip_file, import_scip_index,
