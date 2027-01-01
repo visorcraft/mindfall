@@ -4620,112 +4620,121 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     .into(),
             ));
         }
-        let mut refs: Vec<String> = page_store.list_manifest_refs()?.into_iter().collect();
-        refs.sort();
-        if let Some(ref target_ref) = self.kv_page_ref {
-            if !refs.iter().any(|r| r == target_ref) {
-                return Ok(None);
-            }
-            refs = vec![target_ref.clone()];
-        }
-        if refs.is_empty() {
-            return Ok(None);
-        }
 
         let retrieval_query = extract_last_user_query_for_retrieval(prompt);
         let mut desired_memory_ids: Vec<i64> = Vec::new();
         let mut desired_records: Vec<crate::store::MemoryRecord> = Vec::new();
         let mut inactive_hit_ids: HashSet<i64> = HashSet::new();
-        let rank_by_memory_id: Option<std::collections::HashMap<i64, usize>> =
-            if self.kv_page_ref.is_some() {
-                None
-            } else {
-                if prompt.trim().is_empty()
-                    || self.config.tenant_id <= 0
-                    || self.config.default_repo_id <= 0
-                {
-                    return Ok(None);
-                }
-                let repo_filter = match self.config.allowed_repos.as_ref() {
-                    Some(set) if set.is_empty() => return Ok(None),
-                    Some(set) if set.len() == 1 => set.iter().next().copied(),
-                    Some(_) => None,
-                    None => Some(self.config.default_repo_id),
-                };
-                let dense = self.embedder.as_ref().and_then(|p| {
-                    let ctrl = ExecutionControl::new(None);
-                    p.embed(EmbeddingRequest {
-                        texts: &[retrieval_query],
-                        control: &ctrl,
-                        trace_id: "mindfall-kv-page-resolve",
-                    })
-                    .ok()
-                    .and_then(|r| r.vectors.into_iter().next())
-                });
-                let sparse = encode_query_sparse_terms(retrieval_query, 2.5);
-                let weights = self.config.hybrid_search.resolve_weights(
-                    self.config.use_bm25,
-                    retrieval_query,
-                    &[],
-                )?;
-                let desired_limit = self.config.default_query_limit.clamp(1, 15);
-                let req = MindfallSearch {
-                    tenant_id: self.config.tenant_id,
-                    repo_id: repo_filter,
-                    as_of_ts: Some(frozen_read_ts),
-                    symbol_prefix: None,
-                    use_fm_for_symbol_prefix: false,
-                    content_contains: None,
-                    dense_query: dense.clone(),
-                    sparse_query: Some(sparse),
-                    bm25_query: (self.config.use_bm25
-                        && weights.bm25 > 0.0
-                        && !retrieval_query.trim().is_empty())
-                    .then(|| retrieval_query.to_string()),
-                    minhash_members: None,
-                    rerank_exact_vector: dense.is_some(),
-                    rerank_metric: VectorMetric::Cosine,
-                    rerank_weight: 1.0,
-                    fusion_constant: 60,
-                    limit: desired_limit,
-                    candidate_k: self.config.candidate_k.max(32),
-                };
-                let hits =
-                    self.store
-                        .search_with_records_weighted_at(&req, weights, Some(snapshot))?;
-                let mut rank_map = std::collections::HashMap::new();
-                let mut rank_idx = 0usize;
-                for (rec, _, _) in hits {
-                    if rec.tenant_id != self.config.tenant_id {
-                        continue;
-                    }
-                    let repo_ok = match self.config.allowed_repos.as_ref() {
-                        Some(set) => set.contains(&rec.repo_id),
-                        None => rec.repo_id == self.config.default_repo_id,
-                    };
-                    if !repo_ok {
-                        continue;
-                    }
-                    if rec.state == "active"
-                        && frozen_read_ts >= rec.valid_from_ts
-                        && frozen_read_ts <= rec.valid_to_ts
-                    {
-                        if let std::collections::hash_map::Entry::Vacant(e) = rank_map.entry(rec.id)
-                        {
-                            e.insert(rank_idx);
-                            rank_idx += 1;
-                            desired_memory_ids.push(rec.id);
-                            desired_records.push(rec);
-                        }
-                    } else {
-                        inactive_hit_ids.insert(rec.id);
-                    }
-                }
-                if rank_map.is_empty() && inactive_hit_ids.is_empty() {
-                    return Ok(None);
-                }
-                Some(rank_map)
+
+        // Explicit `--kv-page <ref>`: O(1) direct validated manifest read without listing or
+        // sorting the page directory, preserving missing-page and path-confinement behavior.
+        let mut explicit_manifest: Option<(String, crate::memory_page::MemoryPageManifest)> = None;
+        let (refs, rank_by_memory_id): (
+            Vec<String>,
+            Option<std::collections::HashMap<i64, usize>>,
+        ) = if let Some(ref target_ref) = self.kv_page_ref {
+            let Some(manifest) = page_store.try_read_manifest(target_ref)? else {
+                return Ok(None);
             };
+            explicit_manifest = Some((target_ref.clone(), manifest));
+            (vec![target_ref.clone()], None)
+        } else {
+            if prompt.trim().is_empty()
+                || self.config.tenant_id <= 0
+                || self.config.default_repo_id <= 0
+            {
+                return Ok(None);
+            }
+            let repo_filter = match self.config.allowed_repos.as_ref() {
+                Some(set) if set.is_empty() => return Ok(None),
+                Some(set) if set.len() == 1 => set.iter().next().copied(),
+                Some(_) => None,
+                None => Some(self.config.default_repo_id),
+            };
+            let dense = self.embedder.as_ref().and_then(|p| {
+                let ctrl = ExecutionControl::new(None);
+                p.embed(EmbeddingRequest {
+                    texts: &[retrieval_query],
+                    control: &ctrl,
+                    trace_id: "mindfall-kv-page-resolve",
+                })
+                .ok()
+                .and_then(|r| r.vectors.into_iter().next())
+            });
+            let sparse = encode_query_sparse_terms(retrieval_query, 2.5);
+            let weights = self.config.hybrid_search.resolve_weights(
+                self.config.use_bm25,
+                retrieval_query,
+                &[],
+            )?;
+            let desired_limit = self.config.default_query_limit.clamp(1, 15);
+            let req = MindfallSearch {
+                tenant_id: self.config.tenant_id,
+                repo_id: repo_filter,
+                as_of_ts: Some(frozen_read_ts),
+                symbol_prefix: None,
+                use_fm_for_symbol_prefix: false,
+                content_contains: None,
+                dense_query: dense.clone(),
+                sparse_query: Some(sparse),
+                bm25_query: (self.config.use_bm25
+                    && weights.bm25 > 0.0
+                    && !retrieval_query.trim().is_empty())
+                .then(|| retrieval_query.to_string()),
+                minhash_members: None,
+                rerank_exact_vector: dense.is_some(),
+                rerank_metric: VectorMetric::Cosine,
+                rerank_weight: 1.0,
+                fusion_constant: 60,
+                limit: desired_limit,
+                candidate_k: self.config.candidate_k.max(32),
+            };
+            let hits = self
+                .store
+                .search_with_records_weighted_at(&req, weights, Some(snapshot))?;
+            let mut rank_map = std::collections::HashMap::new();
+            let mut rank_idx = 0usize;
+            for (rec, _, _) in hits {
+                if rec.tenant_id != self.config.tenant_id {
+                    continue;
+                }
+                let repo_ok = match self.config.allowed_repos.as_ref() {
+                    Some(set) => set.contains(&rec.repo_id),
+                    None => rec.repo_id == self.config.default_repo_id,
+                };
+                if !repo_ok {
+                    continue;
+                }
+                if rec.state == "active"
+                    && frozen_read_ts >= rec.valid_from_ts
+                    && frozen_read_ts <= rec.valid_to_ts
+                {
+                    if let std::collections::hash_map::Entry::Vacant(e) = rank_map.entry(rec.id) {
+                        e.insert(rank_idx);
+                        rank_idx += 1;
+                        desired_memory_ids.push(rec.id);
+                        desired_records.push(rec);
+                    }
+                } else {
+                    inactive_hit_ids.insert(rec.id);
+                }
+            }
+            if rank_map.is_empty() && inactive_hit_ids.is_empty() {
+                return Ok(None);
+            }
+            // Automatic resolution via rebuildable scoped catalog: O(|lookup_ids|) lookup
+            // without walking all stored manifests on disk.
+            let mut lookup_ids =
+                Vec::with_capacity(desired_memory_ids.len() + inactive_hit_ids.len());
+            lookup_ids.extend_from_slice(&desired_memory_ids);
+            lookup_ids.extend(inactive_hit_ids.iter().copied());
+            let cand_refs =
+                page_store.candidate_mkkv_refs_for_memories(self.config.tenant_id, &lookup_ids)?;
+            if cand_refs.is_empty() {
+                return Ok(None);
+            }
+            (cand_refs, Some(rank_map))
+        };
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         struct CandidateCoverageScore {
@@ -4816,19 +4825,34 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         };
 
         let mut candidates = Vec::new();
-        for page_ref in refs {
-            let manifest = page_store.read_manifest(&page_ref)?;
-            if manifest.representation_kind != "mongrel_kv" || manifest.quantization != "mixed_v2" {
-                continue;
+        if let Some((page_ref, manifest)) = explicit_manifest {
+            if manifest.representation_kind == "mongrel_kv" && manifest.quantization == "mixed_v2" {
+                if let Ok(constituents) = manifest.resolve_constituent_memory_ids(&[], &[]) {
+                    if let Some(cov) = score_candidate(&manifest, &constituents) {
+                        candidates.push((page_ref, manifest, cov));
+                    }
+                }
             }
-            let constituents = match manifest.resolve_constituent_memory_ids(&[], &[]) {
-                Ok(ids) => ids,
-                Err(_) => continue,
-            };
-            let Some(cov) = score_candidate(&manifest, &constituents) else {
-                continue;
-            };
-            candidates.push((page_ref, manifest, cov));
+        } else {
+            for page_ref in refs {
+                let Some(manifest) = page_store.try_read_manifest(&page_ref)? else {
+                    page_store.evict_missing_catalog_ref(&page_ref);
+                    continue;
+                };
+                if manifest.representation_kind != "mongrel_kv"
+                    || manifest.quantization != "mixed_v2"
+                {
+                    continue;
+                }
+                let constituents = match manifest.resolve_constituent_memory_ids(&[], &[]) {
+                    Ok(ids) => ids,
+                    Err(_) => continue,
+                };
+                let Some(cov) = score_candidate(&manifest, &constituents) else {
+                    continue;
+                };
+                candidates.push((page_ref, manifest, cov));
+            }
         }
         if candidates.is_empty() {
             return Ok(None);
@@ -5973,11 +5997,88 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         .unwrap_or_default();
                     if !committed_inv_ids.is_empty() {
                         let mut evidence_pruned = false;
+                        let mut inv_persist_snap = None;
                         if let Some(ref session_arc) = self.kv_page_session {
-                            if let Ok(mut sess) = session_arc.lock() {
-                                for &inv_id in &committed_inv_ids {
-                                    let _ = sess.invalidate_memory(self.config.tenant_id, inv_id);
+                            let on_disk_reconcile = self.kv_page_store.as_ref().and_then(|ps| {
+                                let (wid, reconciled_rev) = session_arc.lock().ok().map(|s| {
+                                    (
+                                        s.prefix_index.writer_id(),
+                                        s.prefix_index.reconciled_disk_revision(),
+                                    )
+                                })?;
+                                if ps.prefix_index_may_have_external_tombstones_after(
+                                    wid,
+                                    reconciled_rev,
+                                ) {
+                                    crate::memory_page::PrefixKvCacheIndex::load_from_store(ps).ok()
+                                } else {
+                                    None
                                 }
+                            });
+                            if let Ok(mut sess) = session_arc.lock() {
+                                let mut total_evicted = 0usize;
+                                if let Some(ref on_disk) = on_disk_reconcile {
+                                    let mut ws = std::mem::replace(
+                                        &mut sess.working_set,
+                                        crate::working_set::WorkingSetController::new(
+                                            crate::working_set::WorkingSetBudget::default(),
+                                        ),
+                                    );
+                                    let ext_dropped = sess
+                                        .prefix_index
+                                        .reconcile_external_tombstones_with_working_set(
+                                            on_disk,
+                                            Some(&mut ws),
+                                        );
+                                    sess.working_set = ws;
+                                    total_evicted = total_evicted.saturating_add(ext_dropped);
+                                }
+                                for &inv_id in &committed_inv_ids {
+                                    if let Ok(ev) =
+                                        sess.invalidate_memory(self.config.tenant_id, inv_id)
+                                    {
+                                        total_evicted = total_evicted.saturating_add(ev);
+                                    }
+                                }
+                                if total_evicted > 0 {
+                                    inv_persist_snap =
+                                        Some(sess.prefix_index.snapshot_for_persist());
+                                }
+                            }
+                        }
+                        if let Some(snap) = inv_persist_snap {
+                            if let Some(sched) = self
+                                .async_page_compiler
+                                .as_ref()
+                                .filter(|s| s.has_persist_writer())
+                            {
+                                let _ = sched.submit_prefix_index_snapshot(snap);
+                            } else if let Some(ref page_store) = self.kv_page_store {
+                                if page_store
+                                    .root()
+                                    .join(crate::memory_page::PREFIX_KV_INDEX_FILENAME)
+                                    .is_file()
+                                {
+                                    if let Err(err) =
+                                        crate::memory_page::PrefixKvCacheIndex::save_snapshot_to_store(
+                                            &snap, page_store,
+                                        )
+                                    {
+                                        eprintln!(
+                                            "[mindfall] warning: failed to persist post-invalidation prefix index: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref sched) = self.async_page_compiler {
+                            if let Err(err) = sched.invalidate_standalone_memories(
+                                self.config.tenant_id,
+                                &committed_inv_ids,
+                            ) {
+                                eprintln!(
+                                    "[mindfall] warning: failed to invalidate standalone prefix index: {err}"
+                                );
                             }
                         }
                         for &inv_id in &committed_inv_ids {
@@ -9179,31 +9280,63 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if !pending_memory_ids.is_empty() {
             page_store.mark_composite_pages_stale_for_memories(&pending_memory_ids)?;
         }
-        let index = page_store.load_composite_index()?;
-        let scan = page_store.scan_hybrid_page_candidates(family, &index)?;
-        let counts = HybridScanCounts {
-            candidates: scan.candidates.len(),
-            foreign_family_skipped: scan.foreign_family_skipped,
-            stale_skipped: scan.stale_skipped,
-        };
         let explicit_target = self.kv_page_ref.clone();
-        let refs: Vec<String> = match explicit_target.as_ref() {
+        let (counts, candidate_manifests): (
+            HybridScanCounts,
+            Vec<(String, crate::memory_page::MemoryPageManifest)>,
+        ) = match explicit_target.as_ref() {
             Some(target) => {
-                if !scan.candidates.iter().any(|r| r == target) {
+                // O(1) direct read for explicit `--kv-page <ref>` without listing the directory;
+                // validate `target` path confinement before consulting the persisted stale set.
+                let manifest = match page_store.try_read_manifest(target)? {
+                    Some(m) if m.hybrid_family() == Some(family) => m,
+                    _ => {
+                        return Err(MindfallError::Validation(format!(
+                            "explicit --kv-page '{target}' is not an eligible '{}' hybrid-state page (unpublished, foreign-family, stale, or revoked)",
+                            family.as_str()
+                        )));
+                    }
+                };
+                let stale_refs = page_store.load_persisted_composite_stale_set()?;
+                if stale_refs.contains(target) {
                     return Err(MindfallError::Validation(format!(
                         "explicit --kv-page '{target}' is not an eligible '{}' hybrid-state page (unpublished, foreign-family, stale, or revoked)",
                         family.as_str()
                     )));
                 }
-                vec![target.clone()]
+                (
+                    HybridScanCounts {
+                        candidates: 1,
+                        foreign_family_skipped: 0,
+                        stale_skipped: 0,
+                    },
+                    vec![(target.clone(), manifest)],
+                )
             }
-            None => scan.candidates.clone(),
+            None => {
+                let index = page_store.load_composite_index()?;
+                let scan = page_store.scan_hybrid_page_candidates(family, &index)?;
+                let c = HybridScanCounts {
+                    candidates: scan.candidates.len(),
+                    foreign_family_skipped: scan.foreign_family_skipped,
+                    stale_skipped: scan.stale_skipped,
+                };
+                let mut loaded = Vec::with_capacity(scan.candidates.len());
+                for page_ref in scan.candidates {
+                    match page_store.try_read_manifest(&page_ref) {
+                        Ok(Some(m)) => loaded.push((page_ref, m)),
+                        Ok(None) => page_store.evict_missing_catalog_ref(&page_ref),
+                        Err(MindfallError::Json(_) | MindfallError::Validation(_)) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                (c, loaded)
+            }
         };
         let policy_floor = self.config.min_policy_generation;
         let expected_sys = packed.system_prompt_sha256.as_str();
         let mut matched: Vec<(String, crate::memory_page::MemoryPageManifest)> = Vec::new();
-        for page_ref in refs {
-            let manifest = page_store.read_manifest(&page_ref)?;
+        for (page_ref, manifest) in candidate_manifests {
             let rejection = if !manifest.is_composite() {
                 Some(format!("page {page_ref} is not a schema-2 composite page"))
             } else if manifest.hybrid_family() != Some(family)

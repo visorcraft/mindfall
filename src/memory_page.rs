@@ -1,9 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -4626,6 +4627,333 @@ pub fn plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
     })
 }
 
+/// Persisted append-only scoped page catalog inside a `MemoryPageStore`.
+///
+/// Rebuildable at any time from published `*.manifest.json` files on disk.
+pub const PAGE_CATALOG_FILENAME: &str = "_mindfall_page_catalog.jsonl";
+const PAGE_CATALOG_VERSION: u32 = 1;
+const MAX_PAGE_CATALOG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Snapshot of `MemoryPageStore` filesystem / catalog I/O counters for observability
+/// and scaling regression verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageStoreMetricsSnapshot {
+    pub dir_scans: u64,
+    pub manifest_opens: u64,
+    pub json_parses: u64,
+    pub catalog_hits: u64,
+    pub catalog_rebuilds: u64,
+}
+
+#[derive(Debug, Default)]
+struct PageStoreMetrics {
+    dir_scans: AtomicU64,
+    manifest_opens: AtomicU64,
+    json_parses: AtomicU64,
+    catalog_hits: AtomicU64,
+    catalog_rebuilds: AtomicU64,
+}
+
+impl PageStoreMetrics {
+    fn snapshot(&self) -> PageStoreMetricsSnapshot {
+        PageStoreMetricsSnapshot {
+            dir_scans: self.dir_scans.load(Ordering::Relaxed),
+            manifest_opens: self.manifest_opens.load(Ordering::Relaxed),
+            json_parses: self.json_parses.load(Ordering::Relaxed),
+            catalog_hits: self.catalog_hits.load(Ordering::Relaxed),
+            catalog_rebuilds: self.catalog_rebuilds.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.dir_scans.store(0, Ordering::Relaxed);
+        self.manifest_opens.store(0, Ordering::Relaxed);
+        self.json_parses.store(0, Ordering::Relaxed);
+        self.catalog_hits.store(0, Ordering::Relaxed);
+        self.catalog_rebuilds.store(0, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirStamp {
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+fn dir_stamp(path: &Path) -> Option<DirStamp> {
+    let md = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(DirStamp {
+            mtime_sec: md.mtime(),
+            mtime_nsec: md.mtime_nsec() as u32,
+            ctime_sec: md.ctime(),
+            ctime_nsec: md.ctime_nsec() as u32,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = md
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(DirStamp {
+            mtime_sec: mtime.as_secs() as i64,
+            mtime_nsec: mtime.subsec_nanos(),
+            ctime_sec: 0,
+            ctime_nsec: 0,
+        })
+    }
+}
+
+fn file_identity_and_len_from_md(md: &fs::Metadata) -> Option<(FileIdentity, u64)> {
+    if !md.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((
+            FileIdentity {
+                dev: md.dev(),
+                ino: md.ino(),
+            },
+            md.len(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        Some((FileIdentity { dev: 0, ino: mtime }, md.len()))
+    }
+}
+
+fn file_identity_and_len(path: &Path) -> Option<(FileIdentity, u64)> {
+    let md = fs::metadata(path).ok()?;
+    file_identity_and_len_from_md(&md)
+}
+
+fn file_mtime_from_md(md: &fs::Metadata) -> Option<(i64, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((md.mtime(), md.mtime_nsec() as u32))
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = md
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some((mtime.as_secs() as i64, mtime.subsec_nanos()))
+    }
+}
+
+fn catalog_mtime_is_fresh(cat_mtime: Option<(i64, u32)>, cur_dir_stamp: Option<DirStamp>) -> bool {
+    match (cat_mtime, cur_dir_stamp) {
+        (Some(cm), Some(ds)) => cm >= (ds.mtime_sec, ds.mtime_nsec),
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+fn is_readonly_or_permission_io_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefixIndexDiskCache {
+    identity: FileIdentity,
+    len: u64,
+    disk_revision: u64,
+    last_writer_id: u64,
+    last_writer_generation: u64,
+    max_tombstone_rev: u64,
+    tombstone_horizon_rev: u64,
+    has_external_merged_entries: bool,
+    /// If `Some(w)`, every tombstone currently persisted on disk was written solely by writer `w`.
+    /// When `None` (or `Some(other != w)`), writer `w` must reconcile against on-disk tombstones
+    /// until `w.reconciled_disk_revision >= max_tombstone_rev`.
+    tombstones_only_from_writer: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PageCatalogEntry {
+    page_ref: String,
+    tenant_id: i64,
+    repo_id: i64,
+    memory_id: i64,
+    constituent_memory_ids: Vec<i64>,
+    representation_kind: String,
+    quantization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hybrid_family: Option<String>,
+    #[serde(default)]
+    is_composite: bool,
+}
+
+impl PageCatalogEntry {
+    fn from_manifest(manifest: &MemoryPageManifest) -> Self {
+        let mut constituents = Vec::new();
+        let mut seen = HashSet::new();
+        if manifest.is_composite() && !manifest.ordered_revisions.is_empty() {
+            for rev in &manifest.ordered_revisions {
+                if seen.insert(rev.memory_id) {
+                    constituents.push(rev.memory_id);
+                }
+            }
+        } else if let Ok(ids) = manifest.resolve_constituent_memory_ids(&[], &[]) {
+            for id in ids {
+                if seen.insert(id) {
+                    constituents.push(id);
+                }
+            }
+        } else {
+            constituents.push(manifest.memory_id);
+        }
+        Self {
+            page_ref: manifest.payload_reference.clone(),
+            tenant_id: manifest.principal_scope.0,
+            repo_id: manifest.principal_scope.1,
+            memory_id: manifest.memory_id,
+            constituent_memory_ids: constituents,
+            representation_kind: manifest.representation_kind.clone(),
+            quantization: manifest.quantization.clone(),
+            hybrid_family: manifest.hybrid_family().map(|f| f.as_str().to_string()),
+            is_composite: manifest.is_composite(),
+        }
+    }
+
+    fn is_mkkv_v2(&self) -> bool {
+        self.representation_kind == "mongrel_kv" && self.quantization == "mixed_v2"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum PageCatalogRecord {
+    Header { version: u32 },
+    Put { entry: PageCatalogEntry },
+    Remove { page_ref: String },
+}
+
+#[derive(Debug, Default)]
+struct ScopedPageCatalogState {
+    loaded: bool,
+    log_len: u64,
+    log_identity: Option<FileIdentity>,
+    known_dir_stamp: Option<DirStamp>,
+    entries: HashMap<String, PageCatalogEntry>,
+    mkkv_by_memory: HashMap<i64, Vec<String>>,
+    hybrid_by_family: HashMap<String, Vec<String>>,
+    composite_by_memory: HashMap<i64, Vec<String>>,
+}
+
+impl ScopedPageCatalogState {
+    fn insert_entry(&mut self, entry: PageCatalogEntry) {
+        if self.entries.contains_key(&entry.page_ref) {
+            self.remove_entry(&entry.page_ref);
+        }
+        let pref = entry.page_ref.clone();
+        if entry.is_mkkv_v2() {
+            for &mid in &entry.constituent_memory_ids {
+                let bucket = self.mkkv_by_memory.entry(mid).or_default();
+                if !bucket.iter().any(|r| r == &pref) {
+                    bucket.push(pref.clone());
+                }
+            }
+        }
+        if let Some(ref fam) = entry.hybrid_family {
+            let bucket = self.hybrid_by_family.entry(fam.clone()).or_default();
+            if !bucket.iter().any(|r| r == &pref) {
+                bucket.push(pref.clone());
+            }
+        }
+        if entry.is_composite {
+            for &mid in &entry.constituent_memory_ids {
+                let bucket = self.composite_by_memory.entry(mid).or_default();
+                if !bucket.iter().any(|r| r == &pref) {
+                    bucket.push(pref.clone());
+                }
+            }
+        }
+        self.entries.insert(pref, entry);
+    }
+
+    fn remove_entry(&mut self, page_ref: &str) {
+        let Some(old) = self.entries.remove(page_ref) else {
+            return;
+        };
+        if old.is_mkkv_v2() {
+            for mid in &old.constituent_memory_ids {
+                if let Some(bucket) = self.mkkv_by_memory.get_mut(mid) {
+                    bucket.retain(|r| r != page_ref);
+                    if bucket.is_empty() {
+                        self.mkkv_by_memory.remove(mid);
+                    }
+                }
+            }
+        }
+        if let Some(ref fam) = old.hybrid_family {
+            if let Some(bucket) = self.hybrid_by_family.get_mut(fam) {
+                bucket.retain(|r| r != page_ref);
+                if bucket.is_empty() {
+                    self.hybrid_by_family.remove(fam);
+                }
+            }
+        }
+        if old.is_composite {
+            for mid in &old.constituent_memory_ids {
+                if let Some(bucket) = self.composite_by_memory.get_mut(mid) {
+                    bucket.retain(|r| r != page_ref);
+                    if bucket.is_empty() {
+                        self.composite_by_memory.remove(mid);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct DirWriteGuard<'a> {
+    store: &'a MemoryPageStore,
+}
+
+impl<'a> DirWriteGuard<'a> {
+    fn enter(store: &'a MemoryPageStore) -> Self {
+        store.dir_writes_inflight.fetch_add(1, Ordering::AcqRel);
+        Self { store }
+    }
+}
+
+impl Drop for DirWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.store.note_known_dir_stamp();
+        self.store
+            .dir_writes_inflight
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Directory-backed immutable staging store for versioned memory pages (P4.3).
 ///
 /// Always stages into `*.tmp` and atomically renames into place; never mutates
@@ -4633,6 +4961,13 @@ pub fn plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
 #[derive(Debug, Clone)]
 pub struct MemoryPageStore {
     root: PathBuf,
+    canonical_root: PathBuf,
+    metrics: Arc<PageStoreMetrics>,
+    catalog: Arc<Mutex<ScopedPageCatalogState>>,
+    dir_writes_inflight: Arc<AtomicUsize>,
+    catalog_publish_epoch: Arc<AtomicU64>,
+    prefix_index_cache: Arc<Mutex<Option<PrefixIndexDiskCache>>>,
+    max_catalog_bytes: usize,
 }
 
 pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
@@ -4646,6 +4981,7 @@ fn validate_safe_ref(page_ref: &str) -> Result<()> {
         || page_ref.contains('/')
         || page_ref.contains('\\')
         || page_ref.contains("..")
+        || page_ref.contains('\0')
     {
         return Err(MindfallError::Validation(format!(
             "invalid payload_reference '{page_ref}'"
@@ -4660,13 +4996,521 @@ pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 impl MemoryPageStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root_buf = root.as_ref().to_path_buf();
-        fs::create_dir_all(&root_buf)
-            .map_err(|e| MindfallError::Runtime(format!("create page store dir: {e}")))?;
-        Ok(Self { root: root_buf })
+        if !root_buf.is_dir() {
+            fs::create_dir_all(&root_buf)
+                .map_err(|e| MindfallError::Runtime(format!("create page store dir: {e}")))?;
+        }
+        let canonical_root = fs::canonicalize(&root_buf).unwrap_or_else(|_| root_buf.clone());
+        Ok(Self {
+            root: root_buf,
+            canonical_root,
+            metrics: Arc::new(PageStoreMetrics::default()),
+            catalog: Arc::new(Mutex::new(ScopedPageCatalogState::default())),
+            dir_writes_inflight: Arc::new(AtomicUsize::new(0)),
+            catalog_publish_epoch: Arc::new(AtomicU64::new(0)),
+            prefix_index_cache: Arc::new(Mutex::new(None)),
+            max_catalog_bytes: MAX_PAGE_CATALOG_BYTES,
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    /// Snapshot filesystem / catalog metrics recorded by this `MemoryPageStore` handle.
+    pub fn metrics_snapshot(&self) -> PageStoreMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Reset filesystem / catalog metric counters on this `MemoryPageStore` handle.
+    pub fn reset_metrics(&self) {
+        self.metrics.reset();
+    }
+
+    fn note_known_dir_stamp(&self) {
+        // Compute `dir_stamp` completely OUTSIDE `self.catalog` mutex (zero lock-held I/O).
+        let stamp = dir_stamp(&self.root);
+        if let Ok(mut cat) = self.catalog.lock() {
+            if cat.loaded {
+                cat.known_dir_stamp = stamp;
+            }
+        }
+    }
+
+    /// Advance `_mindfall_page_catalog.jsonl`'s mtime to `>= dir.mtime` (without altering
+    /// file identity, length, or the parent directory's mtime) after an authorized internal
+    /// write under `_mindfall_pages.lock`, so cold handles can distinguish legitimate writes
+    /// from external drops or crash-window half-publishes with zero directory scans.
+    fn sync_catalog_mtime_to_dir_locked(&self) {
+        let path = self.catalog_path();
+        let Ok(f) = fs::OpenOptions::new().write(true).open(&path) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        let target = fs::metadata(&self.root)
+            .ok()
+            .and_then(|md| md.modified().ok())
+            .map_or(now, |dm| dm.max(now));
+        let _ = f.set_modified(target);
+    }
+
+    /// Return `true` iff on-disk `_mindfall_prefix_kv_index.json` may contain tombstones or a
+    /// pruned tombstone horizon from an external writer newer than `reconciled_disk_revision`
+    /// (O(1) fast check on uncontended Unix path).
+    pub(crate) fn prefix_index_may_have_external_tombstones_after(
+        &self,
+        writer_id: u64,
+        reconciled_disk_revision: u64,
+    ) -> bool {
+        let target = self.root.join(PREFIX_KV_INDEX_FILENAME);
+        let Some((cur_id, cur_len)) = file_identity_and_len(&target) else {
+            return false;
+        };
+        #[cfg(unix)]
+        if let Ok(guard) = self.prefix_index_cache.lock() {
+            if let Some(cached) = *guard {
+                if cached.identity == cur_id
+                    && cached.len == cur_len
+                    && cached.last_writer_id == writer_id
+                    && (cached.tombstones_only_from_writer == Some(writer_id)
+                        || (cached.max_tombstone_rev <= reconciled_disk_revision
+                            && cached.tombstone_horizon_rev <= reconciled_disk_revision))
+                {
+                    return false;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (cur_id, cur_len, writer_id, reconciled_disk_revision);
+        true
+    }
+
+    /// Observe the current on-disk `PrefixKvCacheIndex` `disk_revision` (O(1) stat-cached on
+    /// Unix; falls back to bounded read if cache is cold or file changed).
+    pub(crate) fn current_prefix_index_disk_revision(&self) -> u64 {
+        let target = self.root.join(PREFIX_KV_INDEX_FILENAME);
+        let Some((cur_id, cur_len)) = file_identity_and_len(&target) else {
+            return 0;
+        };
+        #[cfg(unix)]
+        if let Ok(guard) = self.prefix_index_cache.lock() {
+            if let Some(cached) = *guard {
+                if cached.identity == cur_id && cached.len == cur_len {
+                    return cached.disk_revision;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (cur_id, cur_len);
+        PrefixKvCacheIndex::load_from_store(self)
+            .map(|idx| idx.base_disk_revision())
+            .unwrap_or(0)
+    }
+
+    fn catalog_path(&self) -> PathBuf {
+        self.root.join(PAGE_CATALOG_FILENAME)
+    }
+
+    fn serialize_catalog_file(entries: &HashMap<String, PageCatalogEntry>) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(entries.len().saturating_mul(160).saturating_add(64));
+        serde_json::to_writer(
+            &mut out,
+            &PageCatalogRecord::Header {
+                version: PAGE_CATALOG_VERSION,
+            },
+        )?;
+        out.push(b'\n');
+        let mut sorted: Vec<&PageCatalogEntry> = entries.values().collect();
+        sorted.sort_by(|a, b| a.page_ref.cmp(&b.page_ref));
+        for entry in sorted {
+            serde_json::to_writer(
+                &mut out,
+                &PageCatalogRecord::Put {
+                    entry: entry.clone(),
+                },
+            )?;
+            out.push(b'\n');
+        }
+        Ok(out)
+    }
+
+    fn append_catalog_record_locked(
+        &self,
+        rec: &PageCatalogRecord,
+    ) -> Result<Option<(FileIdentity, u64)>> {
+        let path = self.catalog_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let mut line = serde_json::to_vec(rec)?;
+        line.push(b'\n');
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", path.display())))?;
+        use std::io::Write as _;
+        f.write_all(&line)
+            .map_err(|e| MindfallError::Runtime(format!("append {}: {e}", path.display())))?;
+        f.sync_data()
+            .map_err(|e| MindfallError::Runtime(format!("sync {}: {e}", path.display())))?;
+        Ok(file_identity_and_len(&path))
+    }
+
+    fn parse_catalog_records(bytes: &[u8], expect_header: bool) -> Option<Vec<PageCatalogRecord>> {
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            return None;
+        }
+        let mut saw_header = !expect_header;
+        let mut out = Vec::new();
+        for line in bytes.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let rec = serde_json::from_slice::<PageCatalogRecord>(line).ok()?;
+            match &rec {
+                PageCatalogRecord::Header { version } => {
+                    if *version != PAGE_CATALOG_VERSION {
+                        return None;
+                    }
+                    saw_header = true;
+                }
+                PageCatalogRecord::Put { entry } => {
+                    if !saw_header || validate_safe_ref(&entry.page_ref).is_err() {
+                        return None;
+                    }
+                    out.push(rec);
+                }
+                PageCatalogRecord::Remove { page_ref } => {
+                    if !saw_header || validate_safe_ref(page_ref).is_err() {
+                        return None;
+                    }
+                    out.push(rec);
+                }
+            }
+        }
+        if saw_header {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn apply_catalog_records(cat: &mut ScopedPageCatalogState, records: Vec<PageCatalogRecord>) {
+        for rec in records {
+            match rec {
+                PageCatalogRecord::Header { .. } => {}
+                PageCatalogRecord::Put { entry } => cat.insert_entry(entry),
+                PageCatalogRecord::Remove { page_ref } => cat.remove_entry(&page_ref),
+            }
+        }
+    }
+
+    /// Scan all authoritative `*.manifest.json` files on disk, write compacted
+    /// `_mindfall_page_catalog.jsonl`, and swap into the in-memory catalog while
+    /// strictly observing the lock hierarchy: `_mindfall_pages.lock` -> `self.catalog`
+    /// (and NEVER holding `self.catalog` across disk I/O or lock acquisition).
+    fn rebuild_catalog_while_store_locked(&self) -> Result<usize> {
+        let mut fresh = ScopedPageCatalogState::default();
+        let refs = self.list_manifest_refs()?;
+        for page_ref in refs {
+            match self.try_read_manifest(&page_ref) {
+                Ok(Some(manifest)) => {
+                    fresh.insert_entry(PageCatalogEntry::from_manifest(&manifest));
+                }
+                Ok(None) | Err(_) => continue,
+            }
+        }
+        let count = fresh.entries.len();
+        let path = self.catalog_path();
+        if let Ok(bytes) = Self::serialize_catalog_file(&fresh.entries) {
+            // Keep rebuilt in-memory catalog usable even if directory is read-only.
+            if Self::write_atomic(&path, &bytes).is_ok() {
+                self.sync_catalog_mtime_to_dir_locked();
+            }
+        }
+        if let Some((id, len)) = file_identity_and_len(&path) {
+            fresh.log_identity = Some(id);
+            fresh.log_len = len;
+        }
+        fresh.known_dir_stamp = dir_stamp(&self.root);
+        fresh.loaded = true;
+        {
+            let mut cat = self
+                .catalog
+                .lock()
+                .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
+            *cat = fresh;
+        }
+        self.metrics
+            .catalog_rebuilds
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(count)
+    }
+
+    /// Force a clean rebuild and compaction of `_mindfall_page_catalog.jsonl` from the
+    /// authoritative `*.manifest.json` files currently on disk. Returns indexed page count.
+    pub fn rebuild_page_catalog(&self) -> Result<usize> {
+        let _dir_guard = DirWriteGuard::enter(self);
+        let _lock = self.acquire_page_store_lock()?;
+        self.rebuild_catalog_while_store_locked()
+    }
+
+    /// Try to satisfy catalog freshness from the on-disk catalog file WITHOUT holding
+    /// `self.catalog` across any disk I/O or JSON parsing.
+    ///
+    /// Returns `Ok(true)` if the in-memory catalog is now fresh, or `Ok(false)` if a
+    /// full rebuild from authoritative manifests is required.
+    fn try_refresh_catalog_from_disk(&self, allow_inflight_bypass: bool) -> Result<bool> {
+        let path = self.catalog_path();
+        let max_bytes = self.max_catalog_bytes;
+        let (was_loaded, prev_id, prev_len, prev_dir_stamp) = {
+            let cat = self
+                .catalog
+                .lock()
+                .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
+            (
+                cat.loaded,
+                cat.log_identity,
+                cat.log_len,
+                cat.known_dir_stamp,
+            )
+        };
+
+        let cur_dir_stamp = dir_stamp(&self.root);
+        let Some((cur_id, cur_len)) = file_identity_and_len(&path) else {
+            // Read-only mount fallback: if we already rebuilt in-memory without being able
+            // to persist a catalog file (`prev_id.is_none()`) and the directory stamp has not
+            // changed, avoid rescanning on every subsequent query.
+            if was_loaded && prev_id.is_none() && prev_dir_stamp == cur_dir_stamp {
+                self.metrics.catalog_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(true);
+            }
+            return Ok(false);
+        };
+        let write_inflight =
+            allow_inflight_bypass && self.dir_writes_inflight.load(Ordering::Acquire) > 0;
+
+        // Fast hit: same file identity & length and no unobserved external dir change.
+        if was_loaded && prev_id == Some(cur_id) && prev_len == cur_len {
+            if prev_dir_stamp == cur_dir_stamp || write_inflight {
+                self.metrics.catalog_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Cross-handle append: read and parse ONLY the appended tail OUTSIDE `self.catalog`,
+        // verifying open-fd identity (closing stat->open TOCTOU) and catalog mtime freshness.
+        if was_loaded
+            && prev_id == Some(cur_id)
+            && cur_len > prev_len
+            && (cur_len as usize) <= max_bytes
+        {
+            if let Ok(mut f) = fs::File::open(&path) {
+                if let Ok(md) = f.metadata() {
+                    if let Some((open_id, open_len)) = file_identity_and_len_from_md(&md) {
+                        let open_mtime = file_mtime_from_md(&md);
+                        if open_id == cur_id
+                            && open_len >= cur_len
+                            && (open_len as usize) <= max_bytes
+                            && (write_inflight || catalog_mtime_is_fresh(open_mtime, cur_dir_stamp))
+                            && f.seek(SeekFrom::Start(prev_len)).is_ok()
+                        {
+                            let delta_cap = (open_len - prev_len) as usize;
+                            let mut tail = Vec::with_capacity(delta_cap);
+                            if f.take((delta_cap as u64).saturating_add(1))
+                                .read_to_end(&mut tail)
+                                .is_ok()
+                                && tail.len() == delta_cap
+                            {
+                                if let Some(records) = Self::parse_catalog_records(&tail, false) {
+                                    let mut cat = self.catalog.lock().map_err(|_| {
+                                        MindfallError::Runtime("page catalog mutex poisoned".into())
+                                    })?;
+                                    if cat.loaded
+                                        && cat.log_identity == Some(open_id)
+                                        && cat.log_len == prev_len
+                                    {
+                                        Self::apply_catalog_records(&mut cat, records);
+                                        cat.log_len = open_len;
+                                        cat.known_dir_stamp = cur_dir_stamp;
+                                        self.metrics.catalog_hits.fetch_add(1, Ordering::Relaxed);
+                                        return Ok(true);
+                                    } else if cat.loaded
+                                        && cat.log_identity == Some(open_id)
+                                        && cat.log_len >= open_len
+                                    {
+                                        self.metrics.catalog_hits.fetch_add(1, Ordering::Relaxed);
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cold load or compacted catalog replacement: read & parse completely OUTSIDE
+        // `self.catalog`, refusing stale catalogs whose mtime trails the directory mtime.
+        if (cur_len as usize) <= max_bytes {
+            if let Ok(f) = fs::File::open(&path) {
+                if let Ok(md) = f.metadata() {
+                    if let Some((open_id, open_len)) = file_identity_and_len_from_md(&md) {
+                        let open_mtime = file_mtime_from_md(&md);
+                        if (open_len as usize) <= max_bytes
+                            && catalog_mtime_is_fresh(open_mtime, cur_dir_stamp)
+                        {
+                            let mut bytes = Vec::with_capacity(open_len as usize);
+                            if f.take((max_bytes as u64).saturating_add(1))
+                                .read_to_end(&mut bytes)
+                                .is_ok()
+                                && bytes.len() <= max_bytes
+                            {
+                                if let Some(records) = Self::parse_catalog_records(&bytes, true) {
+                                    let mut fresh = ScopedPageCatalogState::default();
+                                    Self::apply_catalog_records(&mut fresh, records);
+                                    fresh.loaded = true;
+                                    fresh.log_identity = Some(open_id);
+                                    fresh.log_len = bytes.len() as u64;
+                                    fresh.known_dir_stamp = cur_dir_stamp;
+                                    {
+                                        let mut cat = self.catalog.lock().map_err(|_| {
+                                            MindfallError::Runtime(
+                                                "page catalog mutex poisoned".into(),
+                                            )
+                                        })?;
+                                        *cat = fresh;
+                                    }
+                                    self.metrics.catalog_hits.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn ensure_catalog_fresh(&self) -> Result<()> {
+        if self.try_refresh_catalog_from_disk(true)? {
+            return Ok(());
+        }
+        // Single-flight rebuild completely outside `self.catalog` mutex to preserve strict
+        // lock ordering (`_mindfall_pages.lock` -> `self.catalog`) and avoid K duplicate
+        // rebuilds when K readers observe a stamp miss simultaneously.
+        let _dir_guard = DirWriteGuard::enter(self);
+        let _lock = self.acquire_page_store_lock_or_readonly()?;
+        // Holding `_mindfall_pages.lock`: no other internal store write is in flight, so
+        // disable `allow_inflight_bypass` lest our own `DirWriteGuard` mask an external drop.
+        if self.try_refresh_catalog_from_disk(false)? {
+            return Ok(());
+        }
+        let _ = self.rebuild_catalog_while_store_locked()?;
+        Ok(())
+    }
+
+    /// Return candidate `mongrel_kv` `mixed_v2` `page_ref`s referencing any ID in `memory_ids`
+    /// in O(|memory_ids|) without scanning the page directory.
+    ///
+    /// Returns tenant-matching refs when present; otherwise returns any foreign-tenant refs
+    /// colliding on `memory_ids` so caller authorization still fails closed on forged
+    /// cross-tenant pages without touching unrelated pages.
+    pub fn candidate_mkkv_refs_for_memories(
+        &self,
+        tenant_id: i64,
+        memory_ids: &[i64],
+    ) -> Result<Vec<String>> {
+        if memory_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_catalog_fresh()?;
+        let cat = self
+            .catalog
+            .lock()
+            .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
+        let mut tenant_refs = HashSet::new();
+        let mut foreign_refs = HashSet::new();
+        for &mid in memory_ids {
+            if let Some(refs) = cat.mkkv_by_memory.get(&mid) {
+                for r in refs {
+                    if let Some(entry) = cat.entries.get(r) {
+                        if entry.tenant_id == tenant_id {
+                            tenant_refs.insert(r.clone());
+                        } else {
+                            foreign_refs.insert(r.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<String> = if !tenant_refs.is_empty() {
+            tenant_refs.into_iter().collect()
+        } else {
+            foreign_refs.into_iter().collect()
+        };
+        out.sort();
+        Ok(out)
+    }
+
+    /// Non-blocking single-attempt acquisition of `_mindfall_pages.lock` for cold-miss
+    /// catalog eviction (`evict_missing_catalog_ref`). Returns `None` if locked by an active
+    /// publisher in any process or if the store directory is read-only.
+    fn try_acquire_page_store_lock_nonblocking(&self) -> Option<PageStoreLockGuard> {
+        let lock_path = self.root.join("_mindfall_pages.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()?;
+        match file.try_lock() {
+            Ok(()) => Some(PageStoreLockGuard(file)),
+            Err(_) => None,
+        }
+    }
+
+    /// Evict a catalog entry whose manifest vanished externally on disk so subsequent queries
+    /// do not re-attempt it.
+    ///
+    /// Serializes against both in-process AND cross-process WAL `Put`-before-manifest
+    /// `stage_and_publish` by taking a non-blocking cross-process `_mindfall_pages.lock`
+    /// BEFORE checking `man_path.exists()` and holding it across `self.catalog.lock()`
+    /// (preserving strict `_mindfall_pages.lock -> self.catalog` order and zero filesystem
+    /// I/O inside `self.catalog`). Skips eviction cleanly if a publisher holds the store lock
+    /// or the store is read-only.
+    pub fn evict_missing_catalog_ref(&self, page_ref: &str) {
+        if validate_safe_ref(page_ref).is_err() {
+            return;
+        }
+        let ep_before = self.catalog_publish_epoch.load(Ordering::Acquire);
+        if self.dir_writes_inflight.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        let Some(_store_lock) = self.try_acquire_page_store_lock_nonblocking() else {
+            return;
+        };
+        if self.dir_writes_inflight.load(Ordering::Acquire) > 0
+            || self.root.join(format!("{page_ref}.manifest.json")).exists()
+        {
+            return;
+        }
+        if let Ok(mut cat) = self.catalog.lock() {
+            if self.dir_writes_inflight.load(Ordering::Acquire) > 0
+                || self.catalog_publish_epoch.load(Ordering::Acquire) != ep_before
+            {
+                return;
+            }
+            cat.remove_entry(page_ref);
+        }
     }
 
     fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
@@ -4713,6 +5557,7 @@ impl MemoryPageStore {
     /// a stale lockfile (Codex R11 P2-01).
     fn acquire_page_store_lock(&self) -> Result<PageStoreLockGuard> {
         let lock_path = self.root.join("_mindfall_pages.lock");
+        let existed = lock_path.exists();
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -4725,10 +5570,51 @@ impl MemoryPageStore {
                     lock_path.display()
                 ))
             })?;
+        self.lock_open_store_file(file, &lock_path, existed)
+    }
+
+    /// Acquire `_mindfall_pages.lock` for read-only consumers, falling back to `Ok(None)`
+    /// ONLY when opening the lockfile fails with `PermissionDenied` or `ReadOnlyFilesystem`
+    /// (allowing read-only mounts to consume atomically-renamed artifacts safely).
+    fn acquire_page_store_lock_or_readonly(&self) -> Result<Option<PageStoreLockGuard>> {
+        let lock_path = self.root.join("_mindfall_pages.lock");
+        let existed = lock_path.exists();
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if is_readonly_or_permission_io_err(&e) => return Ok(None),
+            Err(e) => {
+                return Err(MindfallError::Runtime(format!(
+                    "page store lock unavailable ({}): {e}",
+                    lock_path.display()
+                )));
+            }
+        };
+        self.lock_open_store_file(file, &lock_path, existed)
+            .map(Some)
+    }
+
+    fn lock_open_store_file(
+        &self,
+        file: fs::File,
+        lock_path: &Path,
+        existed: bool,
+    ) -> Result<PageStoreLockGuard> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(PageStoreLockGuard(file)),
+                Ok(()) => {
+                    if !existed {
+                        self.sync_catalog_mtime_to_dir_locked();
+                        self.note_known_dir_stamp();
+                    }
+                    return Ok(PageStoreLockGuard(file));
+                }
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(MindfallError::Runtime(format!(
@@ -4757,6 +5643,7 @@ impl MemoryPageStore {
         payload: &PagePayload,
     ) -> Result<()> {
         validate_safe_ref(&manifest.payload_reference)?;
+        let _dir_guard = DirWriteGuard::enter(self);
         let _lock = self.acquire_page_store_lock()?;
         let raw_path = self
             .root
@@ -4802,7 +5689,56 @@ impl MemoryPageStore {
         if let Some(ref latent) = payload.latent_blob {
             Self::write_atomic(&lat_path, latent)?;
         }
+
+        // WAL ordering: durably append `Put` to `_mindfall_page_catalog.jsonl` BEFORE committing
+        // `.manifest.json` so a crash between rename and catalog update can never leave a
+        // published manifest permanently invisible ("dark"). A crash before manifest rename
+        // leaves only a harmless orphan `Put` evicted on first `try_read_manifest -> None`.
+        let entry = PageCatalogEntry::from_manifest(manifest);
+        let pre_append = self.append_catalog_record_locked(&PageCatalogRecord::Put {
+            entry: entry.clone(),
+        });
+        if pre_append.is_err() {
+            // Fail-safe invalidation before committing manifest so a stale catalog never masks it.
+            let _ = fs::remove_file(self.catalog_path());
+            if let Ok(mut cat) = self.catalog.lock() {
+                cat.loaded = false;
+            }
+        }
+
         Self::write_atomic(&man_path, &json)?;
+        // Advance publish epoch after manifest becomes durable so a concurrent reader that saw
+        // `Put` before rename cannot race and evict this durable entry from `self.catalog`.
+        self.catalog_publish_epoch.fetch_add(1, Ordering::AcqRel);
+
+        if let Ok(appended) = pre_append {
+            if let Some((id, len)) = appended {
+                if (len as usize) >= self.max_catalog_bytes {
+                    // Compact bounded catalog once it reaches `max_catalog_bytes` (now that
+                    // `man_path` is durable on disk).
+                    let _ = self.rebuild_catalog_while_store_locked();
+                } else {
+                    self.sync_catalog_mtime_to_dir_locked();
+                    let stamp = dir_stamp(&self.root);
+                    if let Ok(mut cat) = self.catalog.lock() {
+                        if cat.loaded {
+                            cat.insert_entry(entry);
+                            cat.log_identity = Some(id);
+                            cat.log_len = len;
+                            cat.known_dir_stamp = stamp;
+                        }
+                    }
+                }
+            } else {
+                let stamp = dir_stamp(&self.root);
+                if let Ok(mut cat) = self.catalog.lock() {
+                    if cat.loaded {
+                        cat.insert_entry(entry);
+                        cat.known_dir_stamp = stamp;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4821,6 +5757,7 @@ impl MemoryPageStore {
     /// disk publication before it was registered into any live session or prefix index.
     pub fn quarantine_raced_page(&self, page_ref: &str) -> Result<()> {
         validate_safe_ref(page_ref)?;
+        let _dir_guard = DirWriteGuard::enter(self);
         let _lock = self.acquire_page_store_lock()?;
         for ext in ["manifest.json", "lat", "raw"] {
             let p = self.root.join(format!("{page_ref}.{ext}"));
@@ -4841,6 +5778,41 @@ impl MemoryPageStore {
         dir_f.sync_all().map_err(|e| {
             MindfallError::Runtime(format!("sync page store dir {}: {e}", self.root.display()))
         })?;
+        match self.append_catalog_record_locked(&PageCatalogRecord::Remove {
+            page_ref: page_ref.to_string(),
+        }) {
+            Ok(Some((id, len))) => {
+                if (len as usize) >= self.max_catalog_bytes {
+                    let _ = self.rebuild_catalog_while_store_locked();
+                } else {
+                    self.sync_catalog_mtime_to_dir_locked();
+                    let stamp = dir_stamp(&self.root);
+                    if let Ok(mut cat) = self.catalog.lock() {
+                        if cat.loaded {
+                            cat.remove_entry(page_ref);
+                            cat.log_identity = Some(id);
+                            cat.log_len = len;
+                            cat.known_dir_stamp = stamp;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                let stamp = dir_stamp(&self.root);
+                if let Ok(mut cat) = self.catalog.lock() {
+                    if cat.loaded {
+                        cat.remove_entry(page_ref);
+                        cat.known_dir_stamp = stamp;
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = fs::remove_file(self.catalog_path());
+                if let Ok(mut cat) = self.catalog.lock() {
+                    cat.loaded = false;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4994,7 +5966,13 @@ impl MemoryPageStore {
                 let inner_hdr_len = (envelope.header_bytes as usize)
                     .checked_sub(crate::hybrid_state_page::HYBRID_ENVELOPE_BYTES)
                     .ok_or(OnDiskPageIntegrityError::CorruptOrIncomplete)?;
-                if inner_hdr_len > 4096 {
+                let max_inner_hdr_len = match magic_family {
+                    HybridFamily::Qwen4 => crate::qwen4_state_page::MHSP_FIXED_HEADER_BYTES,
+                    HybridFamily::Cascade => {
+                        crate::cascade_state_page::CHSP_FIXED_HEADER_BYTES + 2 * (u16::MAX as usize)
+                    }
+                };
+                if inner_hdr_len > max_inner_hdr_len {
                     return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
                 }
                 let mut inner_hdr = vec![0u8; inner_hdr_len];
@@ -5224,6 +6202,7 @@ impl MemoryPageStore {
 
         // Phase 2: short critical section under `_mindfall_pages.lock` to verify stat unchanged
         // (guarding against a concurrent atomic publish) and unlink the corrupt files.
+        let _dir_guard = DirWriteGuard::enter(self);
         let _lock = self.acquire_page_store_lock()?;
         let locked_stat = self.stat_page_artifact(page_ref)?;
         if locked_stat.is_empty() || locked_stat != pre_stat {
@@ -5262,14 +6241,81 @@ impl MemoryPageStore {
         dir_f.sync_all().map_err(|e| {
             MindfallError::Runtime(format!("sync page store dir {}: {e}", self.root.display()))
         })?;
+        match self.append_catalog_record_locked(&PageCatalogRecord::Remove {
+            page_ref: page_ref.to_string(),
+        }) {
+            Ok(Some((id, len))) => {
+                if (len as usize) >= self.max_catalog_bytes {
+                    let _ = self.rebuild_catalog_while_store_locked();
+                } else {
+                    self.sync_catalog_mtime_to_dir_locked();
+                    let stamp = dir_stamp(&self.root);
+                    if let Ok(mut cat) = self.catalog.lock() {
+                        if cat.loaded {
+                            cat.remove_entry(page_ref);
+                            cat.log_identity = Some(id);
+                            cat.log_len = len;
+                            cat.known_dir_stamp = stamp;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                let stamp = dir_stamp(&self.root);
+                if let Ok(mut cat) = self.catalog.lock() {
+                    if cat.loaded {
+                        cat.remove_entry(page_ref);
+                        cat.known_dir_stamp = stamp;
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = fs::remove_file(self.catalog_path());
+                if let Ok(mut cat) = self.catalog.lock() {
+                    cat.loaded = false;
+                }
+            }
+        }
         Ok(true)
     }
 
-    /// Read and parse only `{page_ref}.manifest.json` without touching payload bytes.
-    pub fn read_manifest(&self, page_ref: &str) -> Result<MemoryPageManifest> {
+    /// Read and parse `{page_ref}.manifest.json` directly in O(1) without directory scans.
+    ///
+    /// Returns `Ok(None)` if `{page_ref}.manifest.json` does not exist or is not a regular file.
+    /// Fails closed on unsafe `page_ref` (path traversal), oversized manifest, invalid JSON,
+    /// or `payload_reference` mismatch.
+    pub fn try_read_manifest(&self, page_ref: &str) -> Result<Option<MemoryPageManifest>> {
         validate_safe_ref(page_ref)?;
         let man_path = self.root.join(format!("{page_ref}.manifest.json"));
-        let man_bytes = read_bounded_file(&man_path, MAX_MANIFEST_BYTES)?;
+        self.metrics.manifest_opens.fetch_add(1, Ordering::Relaxed);
+        let file = match fs::File::open(&man_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(MindfallError::Runtime(format!(
+                    "open {}: {e}",
+                    man_path.display()
+                )));
+            }
+        };
+        let md = file
+            .metadata()
+            .map_err(|e| MindfallError::Runtime(format!("stat {}: {e}", man_path.display())))?;
+        if !md.is_file() {
+            return Ok(None);
+        }
+        let limit = (MAX_MANIFEST_BYTES as u64).saturating_add(1);
+        let mut man_bytes = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut man_bytes)
+            .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", man_path.display())))?;
+        if man_bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "file {} exceeds size limit {MAX_MANIFEST_BYTES} bytes",
+                man_path.display()
+            )));
+        }
+        self.metrics.json_parses.fetch_add(1, Ordering::Relaxed);
         let manifest: MemoryPageManifest = serde_json::from_slice(&man_bytes)?;
         if manifest.payload_reference != page_ref {
             return Err(MindfallError::Validation(format!(
@@ -5277,7 +6323,15 @@ impl MemoryPageStore {
                 manifest.payload_reference
             )));
         }
-        Ok(manifest)
+        Ok(Some(manifest))
+    }
+
+    /// Read and parse only `{page_ref}.manifest.json` without touching payload bytes.
+    pub fn read_manifest(&self, page_ref: &str) -> Result<MemoryPageManifest> {
+        self.try_read_manifest(page_ref)?.ok_or_else(|| {
+            let man_path = self.root.join(format!("{page_ref}.manifest.json"));
+            MindfallError::Runtime(format!("open {}: manifest not found", man_path.display()))
+        })
     }
 
     /// Validate and inspect `{page_ref}.lat` header metadata without mutating any session cache
@@ -5305,6 +6359,11 @@ impl MemoryPageStore {
         page_ref: &str,
         max_blob_bytes: usize,
     ) -> Result<(MongrelKvMetadata, usize)> {
+        if max_blob_bytes == 0 || max_blob_bytes > MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "MongrelKV max_blob_bytes ({max_blob_bytes}) must be in 1..={MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES}"
+            )));
+        }
         validate_safe_ref(page_ref)?;
         let lat_path = self.root.join(format!("{page_ref}.lat"));
         let mut file = fs::File::open(&lat_path)
@@ -5685,7 +6744,9 @@ impl MemoryPageStore {
         validate_safe_ref(page_ref)?;
         let _lock = self.acquire_page_store_lock()?;
         let man_path = self.root.join(format!("{page_ref}.manifest.json"));
+        self.metrics.manifest_opens.fetch_add(1, Ordering::Relaxed);
         let man_bytes = read_bounded_file(&man_path, MAX_MANIFEST_BYTES)?;
+        self.metrics.json_parses.fetch_add(1, Ordering::Relaxed);
         let manifest: MemoryPageManifest = serde_json::from_slice(&man_bytes)?;
         if manifest.payload_reference != page_ref {
             return Err(MindfallError::Validation(format!(
@@ -5793,6 +6854,7 @@ impl MemoryPageStore {
     /// Sweep orphaned `*.tmp` files and unreferenced page blobs while retaining every
     /// blob referenced by `active_refs` under the shared store lock (P4.3, R11 P1-03).
     pub fn recover_orphaned_blobs(&self, active_refs: &HashSet<String>) -> Result<usize> {
+        let _dir_guard = DirWriteGuard::enter(self);
         let _guard = self.acquire_page_store_lock()?;
         self.recover_orphaned_blobs_inner(active_refs, true)
     }
@@ -5803,6 +6865,7 @@ impl MemoryPageStore {
         remove_unreferenced_manifests: bool,
     ) -> Result<usize> {
         let mut removed = 0usize;
+        let mut removed_manifests: Vec<String> = Vec::new();
         for entry_res in fs::read_dir(&self.root)
             .map_err(|e| MindfallError::Runtime(format!("read_dir {}: {e}", self.root.display())))?
         {
@@ -5823,6 +6886,7 @@ impl MemoryPageStore {
                 removed += 1;
                 continue;
             }
+            let is_manifest = name.ends_with(".manifest.json");
             let page_ref = if remove_unreferenced_manifests {
                 name.strip_suffix(".manifest.json")
                     .or_else(|| name.strip_suffix(".raw"))
@@ -5837,14 +6901,26 @@ impl MemoryPageStore {
                         MindfallError::Runtime(format!("remove {}: {e}", path.display()))
                     })?;
                     removed += 1;
+                    if is_manifest {
+                        removed_manifests.push(r.to_string());
+                    }
                 }
             }
+        }
+        if !removed_manifests.is_empty() {
+            // Rebuild and compact cleanly from authoritative on-disk manifests completely
+            // outside `self.catalog` mutex (avoiding both lock-held disk I/O and stale
+            // in-memory serialization if another handle published concurrently).
+            let _ = self.rebuild_catalog_while_store_locked();
+        } else if removed > 0 {
+            self.sync_catalog_mtime_to_dir_locked();
         }
         Ok(removed)
     }
 
     /// Collect the set of `page_ref` names that have a `.manifest.json` file on disk.
     pub fn list_manifest_refs(&self) -> Result<HashSet<String>> {
+        self.metrics.dir_scans.fetch_add(1, Ordering::Relaxed);
         let mut refs = HashSet::new();
         for entry_res in fs::read_dir(&self.root)
             .map_err(|e| MindfallError::Runtime(format!("read_dir {}: {e}", self.root.display())))?
@@ -5867,6 +6943,7 @@ impl MemoryPageStore {
     /// Acquire the shared exclusive lockfile (`_mindfall_pages.lock`) and sweep
     /// orphan `.tmp` / unreferenced `.raw`/`.lat` files without ever deleting manifests (R10B P1-02).
     pub fn sweep_orphan_files_locked(&self) -> Result<(usize, usize)> {
+        let _dir_guard = DirWriteGuard::enter(self);
         let _guard = self.acquire_page_store_lock()?;
         let active = self.list_manifest_refs()?;
         let removed = self.recover_orphaned_blobs_inner(&active, false)?;
@@ -6020,6 +7097,217 @@ impl MemoryPageStore {
 /// Persisted filename for the exact-prefix MongrelKV cache index inside a `MemoryPageStore`.
 pub const PREFIX_KV_INDEX_FILENAME: &str = "_mindfall_prefix_kv_index.json";
 const PREFIX_KV_INDEX_VERSION: u32 = 1;
+/// Maximum permitted serialized size of `_mindfall_prefix_kv_index.json` (64 MiB),
+/// enforced on BOTH write and load so a live index can never persist an unloadable file.
+pub const MAX_PREFIX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PREFIX_INDEX_TOMBSTONES: usize = 16_384;
+static NEXT_PREFIX_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_prefix_writer_id() -> u64 {
+    let seq = NEXT_PREFIX_WRITER_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(b"mindfall-prefix-writer-id-v1");
+    hasher.update(pid.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update((&seq as *const u64 as usize).to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hasher.finalize();
+    let id = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    if id == 0 {
+        1
+    } else {
+        id
+    }
+}
+
+fn mem_tombstone_key(tenant_id: i64, memory_id: i64) -> String {
+    format!("{tenant_id}:{memory_id}")
+}
+
+/// Persisted revocation tombstone for cross-writer / watcher reconciliation so stale
+/// pre-invalidation snapshots can never resurrect evicted entries on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+struct PrefixTombstone {
+    disk_revision: u64,
+    #[serde(default)]
+    writer_id: u64,
+    #[serde(default)]
+    writer_generation: u64,
+}
+
+/// Prune oldest tombstones past `max_entries`, returning
+/// `(max_pruned_disk_revision, sole_writer_and_max_gen)` so callers advance
+/// `tombstone_horizon_disk_revision` fail-closed and never resurrect entries whose
+/// tombstones aged out of the bounded map.
+fn prune_tombstones(
+    map: &mut BTreeMap<String, PrefixTombstone>,
+    max_entries: usize,
+) -> (u64, Option<(u64, u64)>) {
+    if map.len() <= max_entries {
+        return (0, None);
+    }
+    let excess = map.len() - max_entries;
+    let mut ordered: Vec<(u64, String, u64, u64)> = map
+        .iter()
+        .map(|(k, v)| (v.disk_revision, k.clone(), v.writer_id, v.writer_generation))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut max_pruned_rev = 0u64;
+    let mut sole_writer: Option<(u64, u64)> = None;
+    let mut mixed_writers = false;
+    for (rev, k, wid, wgen) in ordered.into_iter().take(excess) {
+        map.remove(&k);
+        if rev > max_pruned_rev {
+            max_pruned_rev = rev;
+        }
+        if wid == 0 {
+            mixed_writers = true;
+        } else {
+            match sole_writer {
+                None => sole_writer = Some((wid, wgen)),
+                Some((prev_w, prev_g)) if prev_w == wid => {
+                    sole_writer = Some((prev_w, prev_g.max(wgen)));
+                }
+                Some(_) => mixed_writers = true,
+            }
+        }
+    }
+    (
+        max_pruned_rev,
+        (!mixed_writers).then_some(sole_writer).flatten(),
+    )
+}
+
+fn merge_tombstone_horizon(
+    cur_rev: &mut u64,
+    cur_writer: &mut u64,
+    cur_writer_gen: &mut u64,
+    pruned_rev: u64,
+    pruned_sole_writer: Option<(u64, u64)>,
+) {
+    if pruned_rev == 0 {
+        return;
+    }
+    let prev_rev = *cur_rev;
+    if pruned_rev > prev_rev {
+        *cur_rev = pruned_rev;
+    }
+    if prev_rev == 0 {
+        if let Some((pw, pg)) = pruned_sole_writer {
+            *cur_writer = pw;
+            *cur_writer_gen = pg;
+        } else {
+            *cur_writer = 0;
+            *cur_writer_gen = 0;
+        }
+    } else {
+        match (*cur_writer, pruned_sole_writer) {
+            (w, Some((pw, pg))) if w != 0 && w == pw => {
+                *cur_writer_gen = (*cur_writer_gen).max(pg);
+            }
+            _ => {
+                *cur_writer = 0;
+                *cur_writer_gen = 0;
+            }
+        }
+    }
+}
+
+fn prune_local_revocations<K: Ord + Clone>(map: &mut BTreeMap<K, u64>, max_entries: usize) -> bool {
+    if map.len() <= max_entries {
+        return false;
+    }
+    let excess = map.len() - max_entries;
+    let mut ordered: Vec<(u64, K)> = map.iter().map(|(k, &g)| (g, k.clone())).collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, k) in ordered.into_iter().take(excess) {
+        map.remove(&k);
+    }
+    true
+}
+
+fn max_tombstone_rev_of(state: &PrefixKvCacheIndexState) -> u64 {
+    let pmax = state
+        .revoked_prefix_keys
+        .values()
+        .map(|t| t.disk_revision)
+        .max()
+        .unwrap_or(0);
+    let mmax = state
+        .revoked_memories
+        .values()
+        .map(|t| t.disk_revision)
+        .max()
+        .unwrap_or(0);
+    pmax.max(mmax)
+}
+
+fn tombstone_supersedes_snapshot(
+    tomb: PrefixTombstone,
+    writer_id: u64,
+    generation: u64,
+    entry_observed_disk_rev: u64,
+) -> bool {
+    if tomb.writer_id != 0 && tomb.writer_id == writer_id {
+        tomb.writer_generation > generation
+    } else {
+        tomb.disk_revision > entry_observed_disk_rev
+    }
+}
+
+fn horizon_supersedes_entry(
+    on_disk: &PrefixKvCacheIndexState,
+    writer_id: u64,
+    generation: u64,
+    entry_observed_disk_rev: u64,
+) -> bool {
+    let horizon = on_disk.tombstone_horizon_disk_revision;
+    // Strict `<` (mirrors `tomb.disk_revision > entry_observed_disk_rev`):
+    // entries observed AT OR AFTER `horizon` survived/post-date all pruned tombstones.
+    if horizon == 0 || entry_observed_disk_rev >= horizon {
+        return false;
+    }
+    // Same-writer exemption requires matching non-zero `writer_id` AND
+    // `generation >= tombstone_horizon_writer_generation` (so stale clones/generations
+    // cannot resurrect pruned revocations, while harmless writes from another writer do not
+    // invalidate this writer's own un-evicted entries).
+    !(on_disk.tombstone_horizon_writer_id != 0
+        && on_disk.tombstone_horizon_writer_id == writer_id
+        && generation >= on_disk.tombstone_horizon_writer_generation)
+}
+
+fn entry_superseded_by_disk_tombstones_with_obs(
+    prefix_key: &str,
+    entry: &SharedPrefixEntry,
+    obs_rev: u64,
+    on_disk: &PrefixKvCacheIndexState,
+    writer_id: u64,
+    generation: u64,
+) -> bool {
+    if horizon_supersedes_entry(on_disk, writer_id, generation, obs_rev) {
+        return true;
+    }
+    if on_disk
+        .revoked_prefix_keys
+        .get(prefix_key)
+        .is_some_and(|&t| tombstone_supersedes_snapshot(t, writer_id, generation, obs_rev))
+    {
+        return true;
+    }
+    entry.revisions.iter().any(|&(mid, _)| {
+        on_disk
+            .revoked_memories
+            .get(&mem_tombstone_key(entry.tenant_id, mid))
+            .is_some_and(|&t| tombstone_supersedes_snapshot(t, writer_id, generation, obs_rev))
+    })
+}
 
 /// Cache invalidation class for cached prefix pages (`arXiv:2612.12493`).
 ///
@@ -6066,6 +7354,61 @@ pub struct PrefixKvCacheStats {
     pub total_blob_bytes: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SharedPrefixEntry {
+    entry: Arc<PrefixKvCacheEntry>,
+    /// On-disk `disk_revision` observed by the owning `PrefixKvCacheIndex` when this entry
+    /// was loaded or inserted. Enables per-entry reconciliation so stale pre-invalidation
+    /// entries (`observed_disk_rev < tomb.disk_revision`) are always dropped while freshly
+    /// re-admitted entries (`observed_disk_rev >= tomb.disk_revision`) are preserved.
+    observed_disk_rev: u64,
+}
+
+impl std::ops::Deref for SharedPrefixEntry {
+    type Target = PrefixKvCacheEntry;
+
+    fn deref(&self) -> &Self::Target {
+        self.entry.as_ref()
+    }
+}
+
+impl Serialize for SharedPrefixEntry {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.entry.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedPrefixEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        PrefixKvCacheEntry::deserialize(deserializer).map(|e| Self {
+            entry: Arc::new(e),
+            observed_disk_rev: 0,
+        })
+    }
+}
+
+mod serde_arc_prefix_entries {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        entries: &Arc<BTreeMap<String, SharedPrefixEntry>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        entries.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Arc<BTreeMap<String, SharedPrefixEntry>>, D::Error> {
+        BTreeMap::<String, SharedPrefixEntry>::deserialize(deserializer).map(Arc::new)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PrefixKvCacheIndexState {
     version: u32,
@@ -6073,7 +7416,24 @@ struct PrefixKvCacheIndexState {
     hits: u64,
     misses: u64,
     invalidations: u64,
-    entries: BTreeMap<String, PrefixKvCacheEntry>,
+    #[serde(default)]
+    disk_revision: u64,
+    #[serde(default)]
+    last_writer_id: u64,
+    #[serde(default)]
+    last_writer_generation: u64,
+    #[serde(default)]
+    tombstone_horizon_disk_revision: u64,
+    #[serde(default)]
+    tombstone_horizon_writer_id: u64,
+    #[serde(default)]
+    tombstone_horizon_writer_generation: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revoked_prefix_keys: BTreeMap<String, PrefixTombstone>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revoked_memories: BTreeMap<String, PrefixTombstone>,
+    #[serde(with = "serde_arc_prefix_entries")]
+    entries: Arc<BTreeMap<String, SharedPrefixEntry>>,
 }
 
 impl Default for PrefixKvCacheIndexState {
@@ -6084,17 +7444,166 @@ impl Default for PrefixKvCacheIndexState {
             hits: 0,
             misses: 0,
             invalidations: 0,
-            entries: BTreeMap::new(),
+            disk_revision: 0,
+            last_writer_id: 0,
+            last_writer_generation: 0,
+            tombstone_horizon_disk_revision: 0,
+            tombstone_horizon_writer_id: 0,
+            tombstone_horizon_writer_generation: 0,
+            revoked_prefix_keys: BTreeMap::new(),
+            revoked_memories: BTreeMap::new(),
+            entries: Arc::new(BTreeMap::new()),
         }
+    }
+}
+
+/// Immutable, generation-tagged snapshot of `PrefixKvCacheIndex` captured in O(1) under
+/// the session mutex so JSON serialization, lockfile acquisition, and file/dir `fsync`
+/// can execute outside the session lock in strict generation order.
+#[derive(Debug, Clone)]
+pub struct PrefixKvCachePersistSnapshot {
+    generation: u64,
+    writer_id: u64,
+    reconciled_disk_rev: u64,
+    /// Canonical root of the `MemoryPageStore` whose `disk_revision` namespace stamped
+    /// `observed_disk_rev` on this index's entries; persisting to any other store treats
+    /// `observed_disk_rev` as `0` fail-closed so foreign revisions cannot defeat tombstones.
+    origin_store_root: Option<PathBuf>,
+    /// Shared handle back to the owning `PrefixKvCacheIndex`'s persisted `disk_revision` so
+    /// off-lock saves track the highest disk revision written without advancing
+    /// `reconciled_disk_revision` (which is what new inserts stamp onto `observed_disk_rev`).
+    shared_base_disk_rev: Arc<AtomicU64>,
+    /// Shared per-store highest `persist_generation` durably committed by this writer, keyed by
+    /// canonical `MemoryPageStore` root so retained `local_revoked_*` entries are persisted
+    /// once per destination store without aliasing across different stores or replaying after
+    /// an external writer updates `on_disk.last_writer_id`.
+    shared_last_persisted_gen_by_store: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    local_revoked_prefix_keys: BTreeMap<String, u64>,
+    local_revoked_memories: BTreeMap<(i64, i64), u64>,
+    local_revocations_pruned_gen: u64,
+    state: PrefixKvCacheIndexState,
+}
+
+impl PrefixKvCachePersistSnapshot {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.state.entries.len()
+    }
+
+    fn persisted_gen_for_store(&self, store_key: &Path) -> Option<u64> {
+        self.shared_last_persisted_gen_by_store
+            .lock()
+            .ok()
+            .and_then(|m| m.get(store_key).copied())
+    }
+
+    fn record_persisted_gen_for_store(&self, store_key: PathBuf) {
+        if let Ok(mut m) = self.shared_last_persisted_gen_by_store.lock() {
+            m.entry(store_key)
+                .and_modify(|entry| {
+                    if self.generation > *entry {
+                        *entry = self.generation;
+                    }
+                })
+                .or_insert(self.generation);
+        }
+    }
+}
+
+/// Captured prior per-key state enabling exact rollback of a standalone `PrefixKvCacheIndex`
+/// insertion if a companion `MongrelKvPageSession` registration subsequently fails.
+#[derive(Debug, Clone)]
+pub(crate) struct PrefixEntryRollbackToken {
+    prefix_key: String,
+    inserted_seq: u64,
+    origin_store_root: Option<PathBuf>,
+    prev_entry: Option<SharedPrefixEntry>,
+    prev_local_revoked_gen: Option<u64>,
+}
+
+impl PrefixEntryRollbackToken {
+    pub(crate) fn set_inserted_state(&mut self, seq: u64, origin_store_root: Option<PathBuf>) {
+        self.inserted_seq = seq;
+        self.origin_store_root = origin_store_root;
     }
 }
 
 /// Exact-prefix MongrelKV cache index with atomic lock-protected disk persistence,
 /// instant invalidation by `repo_id`/`memory_revision_id`/`policy_generation`,
 /// hit/miss counters, and `WorkingSetController` residency integration.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
 pub struct PrefixKvCacheIndex {
     state: PrefixKvCacheIndexState,
+    persist_generation: u64,
+    writer_id: u64,
+    /// Canonical root of the `MemoryPageStore` whose `disk_revision` namespace stamped
+    /// `observed_disk_rev` on this index's entries (`None` until loaded/reconciled/bound).
+    origin_store_root: Option<PathBuf>,
+    /// Highest disk revision observed via load, reconcile, or off-lock persist (tracks disk
+    /// progress only; newly inserted entries stamp `reconciled_disk_revision`).
+    base_disk_revision: Arc<AtomicU64>,
+    /// Highest disk revision against which live in-memory `self.state.entries` have actually
+    /// been reconciled (advanced ONLY on load or `reconcile_external_tombstones*`, NEVER by
+    /// off-lock `persist_snapshot_locked`, so in-memory warm lookups never skip reconciling
+    /// externally revoked entries and newly inserted entries stamp this reconciled watermark).
+    reconciled_disk_revision: u64,
+    /// Highest `persist_generation` durably committed to each destination `MemoryPageStore`
+    /// root via `persist_snapshot_locked` (prevents replaying already-persisted
+    /// `local_revoked_*` entries after an external writer updates `on_disk.last_writer_id`,
+    /// rejects stale out-of-order snapshots after intervening foreign writes, and isolates
+    /// distinct store destinations).
+    last_persisted_gen_by_store: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    local_revoked_prefix_keys: BTreeMap<String, u64>,
+    local_revoked_memories: BTreeMap<(i64, i64), u64>,
+    local_revocations_pruned_gen: u64,
+}
+
+impl Clone for PrefixKvCacheIndex {
+    fn clone(&self) -> Self {
+        let cloned_persisted = self
+            .last_persisted_gen_by_store
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        Self {
+            state: self.state.clone(),
+            persist_generation: self.persist_generation,
+            // Assign a fresh unique writer_id so a cloned handle can never spoof the original
+            // writer's generation/horizon exemptions, while preserving per-store persisted-gen
+            // history in an independent map so already-persisted local revocations are not
+            // replayed onto the same store.
+            writer_id: next_prefix_writer_id(),
+            origin_store_root: self.origin_store_root.clone(),
+            base_disk_revision: Arc::new(AtomicU64::new(
+                self.base_disk_revision.load(Ordering::Acquire),
+            )),
+            reconciled_disk_revision: self.reconciled_disk_revision,
+            last_persisted_gen_by_store: Arc::new(Mutex::new(cloned_persisted)),
+            local_revoked_prefix_keys: self.local_revoked_prefix_keys.clone(),
+            local_revoked_memories: self.local_revoked_memories.clone(),
+            local_revocations_pruned_gen: self.local_revocations_pruned_gen,
+        }
+    }
+}
+
+impl Default for PrefixKvCacheIndex {
+    fn default() -> Self {
+        Self {
+            state: PrefixKvCacheIndexState::default(),
+            persist_generation: 0,
+            writer_id: next_prefix_writer_id(),
+            origin_store_root: None,
+            base_disk_revision: Arc::new(AtomicU64::new(0)),
+            reconciled_disk_revision: 0,
+            last_persisted_gen_by_store: Arc::new(Mutex::new(HashMap::new())),
+            local_revoked_prefix_keys: BTreeMap::new(),
+            local_revoked_memories: BTreeMap::new(),
+            local_revocations_pruned_gen: 0,
+        }
+    }
 }
 
 impl PrefixKvCacheIndex {
@@ -6108,6 +7617,797 @@ impl PrefixKvCacheIndex {
 
     pub fn is_empty(&self) -> bool {
         self.state.entries.is_empty()
+    }
+
+    /// Monotonic local mutation generation incremented on every entry insert, update, or
+    /// invalidation to order asynchronous persistence writes without resurrecting evicted entries.
+    pub fn persist_generation(&self) -> u64 {
+        self.persist_generation
+    }
+
+    pub(crate) fn writer_id(&self) -> u64 {
+        self.writer_id
+    }
+
+    pub(crate) fn base_disk_revision(&self) -> u64 {
+        self.base_disk_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn reconciled_disk_revision(&self) -> u64 {
+        self.reconciled_disk_revision
+    }
+
+    pub(crate) fn entry_observed_disk_rev(&self, prefix_key: &str) -> Option<u64> {
+        self.state
+            .entries
+            .get(prefix_key)
+            .map(|e| e.observed_disk_rev)
+    }
+
+    pub(crate) fn entry_inserted_seq(&self, prefix_key: &str) -> Option<u64> {
+        self.state.entries.get(prefix_key).map(|e| e.inserted_seq)
+    }
+
+    pub(crate) fn origin_store_root(&self) -> Option<PathBuf> {
+        self.origin_store_root.clone()
+    }
+
+    /// Bind `origin_store_root` to `store` if unset and return `rev`, or return `0` fail-closed
+    /// when `self` already originated from a different `MemoryPageStore` so foreign disk
+    /// revisions can never defeat destination tombstones.
+    pub(crate) fn effective_stamp_rev_for_store(
+        &mut self,
+        store: &MemoryPageStore,
+        rev: u64,
+    ) -> u64 {
+        let store_root = store.canonical_root();
+        match self.origin_store_root.as_deref() {
+            None => {
+                self.origin_store_root = Some(store_root.to_path_buf());
+                rev
+            }
+            Some(origin) if origin == store_root => rev,
+            Some(_) => 0,
+        }
+    }
+
+    /// Drop any in-memory entries superseded by external tombstones or a pruned tombstone
+    /// horizon present in `on_disk`, evicting unpinned working-set entries when supplied,
+    /// and advance both `reconciled_disk_revision` and `base_disk_revision`.
+    pub(crate) fn reconcile_external_tombstones_with_working_set(
+        &mut self,
+        on_disk: &PrefixKvCacheIndex,
+        working_set: Option<&mut WorkingSetController>,
+    ) -> usize {
+        let cross_store = self.origin_store_root.is_some()
+            && on_disk.origin_store_root.is_some()
+            && self.origin_store_root != on_disk.origin_store_root;
+        let on_disk_max_tomb = max_tombstone_rev_of(&on_disk.state);
+        if !cross_store
+            && on_disk.state.disk_revision <= self.reconciled_disk_revision
+            && on_disk_max_tomb == 0
+            && on_disk.state.tombstone_horizon_disk_revision == 0
+        {
+            if self.origin_store_root.is_none() {
+                self.origin_store_root = on_disk.origin_store_root.clone();
+            }
+            return 0;
+        }
+        let writer_id = self.writer_id;
+        let gen = self.persist_generation;
+        let to_drop: Vec<(String, String)> = self
+            .state
+            .entries
+            .iter()
+            .filter(|(k, e)| {
+                let effective_obs = if cross_store { 0 } else { e.observed_disk_rev };
+                entry_superseded_by_disk_tombstones_with_obs(
+                    k,
+                    e,
+                    effective_obs,
+                    &on_disk.state,
+                    writer_id,
+                    gen,
+                )
+            })
+            .map(|(k, e)| (k.clone(), Self::ws_cache_key(e.tenant_id, e.repo_id, k)))
+            .collect();
+        let dropped = to_drop.len();
+        if dropped > 0 {
+            if let Some(ws) = working_set {
+                for (_, ws_key) in &to_drop {
+                    if let Some(e) = ws.get(ws_key) {
+                        if e.pin_count == 0 {
+                            let _ = ws.remove(ws_key, "reconcile_external_tombstone");
+                        }
+                    }
+                }
+            }
+            let entries = Arc::make_mut(&mut self.state.entries);
+            for (k, _) in to_drop {
+                entries.remove(&k);
+            }
+            self.state.invalidations = self.state.invalidations.saturating_add(dropped as u64);
+            self.bump_persist_generation();
+        }
+        if cross_store {
+            for e in Arc::make_mut(&mut self.state.entries).values_mut() {
+                e.observed_disk_rev = on_disk.state.disk_revision;
+            }
+            self.state.disk_revision = on_disk.state.disk_revision;
+            self.state.revoked_prefix_keys = on_disk.state.revoked_prefix_keys.clone();
+            self.state.revoked_memories = on_disk.state.revoked_memories.clone();
+            self.state.tombstone_horizon_disk_revision =
+                on_disk.state.tombstone_horizon_disk_revision;
+            self.state.tombstone_horizon_writer_id = on_disk.state.tombstone_horizon_writer_id;
+            self.state.tombstone_horizon_writer_generation =
+                on_disk.state.tombstone_horizon_writer_generation;
+            self.reconciled_disk_revision = on_disk.state.disk_revision;
+            self.base_disk_revision
+                .store(on_disk.state.disk_revision, Ordering::Release);
+            self.origin_store_root = on_disk.origin_store_root.clone();
+        } else {
+            if self.origin_store_root.is_none() {
+                self.origin_store_root = on_disk.origin_store_root.clone();
+            }
+            self.reconciled_disk_revision = self
+                .reconciled_disk_revision
+                .max(on_disk.state.disk_revision);
+            self.base_disk_revision
+                .fetch_max(on_disk.state.disk_revision, Ordering::AcqRel);
+        }
+        dropped
+    }
+
+    pub(crate) fn reconcile_external_tombstones(&mut self, on_disk: &PrefixKvCacheIndex) -> usize {
+        self.reconcile_external_tombstones_with_working_set(on_disk, None)
+    }
+
+    /// Check whether a single cached key `prefix_key` is superseded by external tombstones
+    /// or a pruned horizon in `on_disk`; if so, evict it from `self` and `working_set` and
+    /// return `true`.
+    pub(crate) fn evict_key_if_superseded_by_disk(
+        &mut self,
+        prefix_key: &str,
+        on_disk: &PrefixKvCacheIndex,
+        working_set: Option<&mut WorkingSetController>,
+    ) -> bool {
+        let cross_store = self.origin_store_root.is_some()
+            && on_disk.origin_store_root.is_some()
+            && self.origin_store_root != on_disk.origin_store_root;
+        let superseded = self.state.entries.get(prefix_key).is_some_and(|e| {
+            let effective_obs = if cross_store { 0 } else { e.observed_disk_rev };
+            entry_superseded_by_disk_tombstones_with_obs(
+                prefix_key,
+                e,
+                effective_obs,
+                &on_disk.state,
+                self.writer_id,
+                self.persist_generation,
+            )
+        });
+        if !superseded {
+            if !cross_store {
+                if self.origin_store_root.is_none() {
+                    self.origin_store_root = on_disk.origin_store_root.clone();
+                }
+                if let Some(entry) = Arc::make_mut(&mut self.state.entries).get_mut(prefix_key) {
+                    entry.observed_disk_rev =
+                        entry.observed_disk_rev.max(on_disk.state.disk_revision);
+                }
+            }
+            return false;
+        }
+        if let Some(old) = Arc::make_mut(&mut self.state.entries).remove(prefix_key) {
+            if let Some(ws) = working_set {
+                let ws_key = Self::ws_cache_key(old.tenant_id, old.repo_id, prefix_key);
+                if let Some(we) = ws.get(&ws_key) {
+                    if we.pin_count == 0 {
+                        let _ = ws.remove(&ws_key, "reconcile_external_tombstone");
+                    }
+                }
+            }
+            self.state.invalidations = self.state.invalidations.saturating_add(1);
+            self.bump_persist_generation();
+        }
+        true
+    }
+
+    /// Return `true` iff `self` (loaded from disk) contains an external tombstone or pruned
+    /// tombstone horizon newer than `enqueued_disk_rev` covering `prefix_key` or any
+    /// `(tenant_id, memory_id)` in `memory_ids`.
+    pub(crate) fn has_external_tombstone_for_revisions_after(
+        &self,
+        writer_id: u64,
+        writer_generation: u64,
+        enqueued_disk_rev: u64,
+        tenant_id: i64,
+        prefix_key: &str,
+        memory_ids: &[i64],
+    ) -> bool {
+        if horizon_supersedes_entry(&self.state, writer_id, writer_generation, enqueued_disk_rev) {
+            return true;
+        }
+        if self
+            .state
+            .revoked_prefix_keys
+            .get(prefix_key)
+            .is_some_and(|&t| t.writer_id != writer_id && t.disk_revision > enqueued_disk_rev)
+        {
+            return true;
+        }
+        memory_ids.iter().any(|&mid| {
+            self.state
+                .revoked_memories
+                .get(&mem_tombstone_key(tenant_id, mid))
+                .is_some_and(|&t| t.writer_id != writer_id && t.disk_revision > enqueued_disk_rev)
+        })
+    }
+
+    /// Reload persisted tombstones from `store`, drop any locally cached entries superseded
+    /// by external invalidations, and advance `reconciled_disk_revision` / `base_disk_revision`
+    /// so newly inserted entries survive subsequent persistence.
+    pub fn reconcile_from_store(&mut self, store: &MemoryPageStore) -> Result<usize> {
+        let on_disk = Self::load_from_store(store)?;
+        Ok(self.reconcile_external_tombstones(&on_disk))
+    }
+
+    /// Capture the current entry and local revocation state for `prefix_key` so an uncommitted
+    /// standalone insertion can be rolled back exactly if a companion session insert fails.
+    pub(crate) fn capture_entry_rollback(&self, prefix_key: &str) -> PrefixEntryRollbackToken {
+        PrefixEntryRollbackToken {
+            prefix_key: prefix_key.to_string(),
+            inserted_seq: 0,
+            origin_store_root: self.origin_store_root.clone(),
+            prev_entry: self.state.entries.get(prefix_key).cloned(),
+            prev_local_revoked_gen: self.local_revoked_prefix_keys.get(prefix_key).copied(),
+        }
+    }
+
+    /// Restore the exact prior per-key state captured by [`Self::capture_entry_rollback`],
+    /// guarded by both `origin_store_root` and `inserted_seq` so a concurrent invalidation,
+    /// cross-store reconcile, or newer replacement can never be undone or resurrected.
+    pub(crate) fn apply_entry_rollback(&mut self, token: PrefixEntryRollbackToken) -> bool {
+        let still_ours = self.origin_store_root == token.origin_store_root
+            && self
+                .state
+                .entries
+                .get(&token.prefix_key)
+                .is_some_and(|e| e.inserted_seq == token.inserted_seq);
+        if !still_ours {
+            return false;
+        }
+        let entries = Arc::make_mut(&mut self.state.entries);
+        match token.prev_entry {
+            Some(prev) => {
+                entries.insert(token.prefix_key.clone(), prev);
+            }
+            None => {
+                entries.remove(&token.prefix_key);
+            }
+        }
+        match token.prev_local_revoked_gen {
+            Some(gen) => {
+                self.local_revoked_prefix_keys.insert(token.prefix_key, gen);
+            }
+            None => {
+                self.local_revoked_prefix_keys.remove(&token.prefix_key);
+            }
+        }
+        self.bump_persist_generation();
+        true
+    }
+
+    /// Capture an O(1) copy-on-write snapshot tagged with the current `persist_generation`
+    /// for off-lock persistence via `save_snapshot_to_store`.
+    pub fn snapshot_for_persist(&self) -> PrefixKvCachePersistSnapshot {
+        PrefixKvCachePersistSnapshot {
+            generation: self.persist_generation,
+            writer_id: self.writer_id,
+            reconciled_disk_rev: self.reconciled_disk_revision,
+            origin_store_root: self.origin_store_root.clone(),
+            shared_base_disk_rev: Arc::clone(&self.base_disk_revision),
+            shared_last_persisted_gen_by_store: Arc::clone(&self.last_persisted_gen_by_store),
+            local_revoked_prefix_keys: self.local_revoked_prefix_keys.clone(),
+            local_revoked_memories: self.local_revoked_memories.clone(),
+            local_revocations_pruned_gen: self.local_revocations_pruned_gen,
+            state: self.state.clone(),
+        }
+    }
+
+    /// Capture a snapshot guaranteed to carry a strictly newer generation than any previous
+    /// snapshot (useful when forcing a write of an unchanged loaded state).
+    pub fn bump_and_snapshot_for_persist(&mut self) -> PrefixKvCachePersistSnapshot {
+        self.bump_persist_generation();
+        self.snapshot_for_persist()
+    }
+
+    fn bump_persist_generation(&mut self) {
+        self.persist_generation = self.persist_generation.saturating_add(1);
+    }
+
+    fn record_local_revoked_prefix_key(&mut self, prefix_key: String, gen: u64) {
+        self.local_revoked_prefix_keys.insert(prefix_key, gen);
+        if prune_local_revocations(
+            &mut self.local_revoked_prefix_keys,
+            MAX_PREFIX_INDEX_TOMBSTONES,
+        ) {
+            self.local_revocations_pruned_gen = self.local_revocations_pruned_gen.max(gen);
+        }
+    }
+
+    fn record_local_revoked_memory(&mut self, tenant_id: i64, memory_id: i64, gen: u64) {
+        self.local_revoked_memories
+            .insert((tenant_id, memory_id), gen);
+        if prune_local_revocations(
+            &mut self.local_revoked_memories,
+            MAX_PREFIX_INDEX_TOMBSTONES,
+        ) {
+            self.local_revocations_pruned_gen = self.local_revocations_pruned_gen.max(gen);
+        }
+    }
+
+    fn record_memory_invalidation_tombstone(&mut self, tenant_id: i64, memory_id: i64) {
+        if tenant_id <= 0 {
+            return;
+        }
+        let max_persisted = self
+            .last_persisted_gen_by_store
+            .lock()
+            .ok()
+            .and_then(|m| m.values().copied().max())
+            .unwrap_or(0);
+        if self.persist_generation == 0 || self.persist_generation <= max_persisted {
+            self.bump_persist_generation();
+        }
+        self.record_local_revoked_memory(tenant_id, memory_id, self.persist_generation);
+    }
+
+    /// Atomically persist an off-lock `PrefixKvCachePersistSnapshot` as compact JSON under
+    /// `MemoryPageStore`'s exclusive lockfile, enforcing `MAX_PREFIX_INDEX_BYTES` and
+    /// reconciling against concurrent writers / watcher invalidations via `disk_revision`
+    /// and persisted tombstones so stale snapshots can never resurrect evicted entries.
+    pub fn save_snapshot_to_store(
+        snapshot: &PrefixKvCachePersistSnapshot,
+        store: &MemoryPageStore,
+    ) -> Result<(PathBuf, usize)> {
+        let _dir_guard = DirWriteGuard::enter(store);
+        let _lock = store.acquire_page_store_lock()?;
+        let (path, len, _rev) = Self::persist_snapshot_locked(
+            snapshot,
+            store,
+            false,
+            MAX_PREFIX_INDEX_BYTES,
+            MAX_PREFIX_INDEX_TOMBSTONES,
+        )?;
+        Ok((path, len))
+    }
+
+    fn persist_snapshot_locked(
+        snapshot: &PrefixKvCachePersistSnapshot,
+        store: &MemoryPageStore,
+        allow_same_generation: bool,
+        max_bytes: usize,
+        max_tombstones: usize,
+    ) -> Result<(PathBuf, usize, u64)> {
+        let store_key = store.canonical_root().to_path_buf();
+        let cross_store = snapshot
+            .origin_store_root
+            .as_deref()
+            .is_some_and(|r| r != store_key.as_path());
+        let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
+        let existing_id_len = file_identity_and_len(&target);
+
+        // Fast path (Unix only, where FileIdentity uses exact (dev, ino)): uncontended
+        // same-writer overwrite with zero tombstones, zero pruned horizon, and no externally
+        // merged entries on disk (keeps single-writer steady-state N=10,000 O(1) without
+        // parsing multi-MB JSON on every publish).
+        #[cfg(unix)]
+        if !cross_store {
+            if let Some((cur_id, cur_len)) = existing_id_len {
+                let cached_opt = store.prefix_index_cache.lock().ok().and_then(|g| *g);
+                if let Some(cached) = cached_opt {
+                    if cached.identity == cur_id
+                        && cached.len == cur_len
+                        && cached.last_writer_id == snapshot.writer_id
+                        && cached.max_tombstone_rev == 0
+                        && cached.tombstone_horizon_rev == 0
+                        && !cached.has_external_merged_entries
+                        && snapshot.local_revoked_prefix_keys.is_empty()
+                        && snapshot.local_revoked_memories.is_empty()
+                        && snapshot.local_revocations_pruned_gen == 0
+                    {
+                        let persisted_gen = snapshot
+                            .persisted_gen_for_store(&store_key)
+                            .map_or(cached.last_writer_generation, |g| {
+                                g.max(cached.last_writer_generation)
+                            });
+                        let stale_gen = if allow_same_generation {
+                            snapshot.generation < persisted_gen
+                        } else {
+                            snapshot.generation <= persisted_gen
+                        };
+                        if stale_gen {
+                            return Err(MindfallError::Validation(format!(
+                                "stale prefix index snapshot generation {} (persisted writer generation={})",
+                                snapshot.generation, persisted_gen
+                            )));
+                        }
+                        let new_disk_rev = cached.disk_revision.saturating_add(1);
+                        let mut out_state = snapshot.state.clone();
+                        out_state.disk_revision = new_disk_rev;
+                        out_state.last_writer_id = snapshot.writer_id;
+                        out_state.last_writer_generation = snapshot.generation;
+                        let bytes = serde_json::to_vec(&out_state)?;
+                        if bytes.len() > max_bytes {
+                            return Err(MindfallError::Validation(format!(
+                                "serialized PrefixKvCacheIndex ({} bytes) exceeds limit {max_bytes} bytes",
+                                bytes.len()
+                            )));
+                        }
+                        MemoryPageStore::write_atomic(&target, &bytes)?;
+                        store.sync_catalog_mtime_to_dir_locked();
+                        snapshot
+                            .shared_base_disk_rev
+                            .fetch_max(new_disk_rev, Ordering::AcqRel);
+                        snapshot.record_persisted_gen_for_store(store_key);
+                        if let Some((new_id, new_len)) = file_identity_and_len(&target) {
+                            if let Ok(mut guard) = store.prefix_index_cache.lock() {
+                                *guard = Some(PrefixIndexDiskCache {
+                                    identity: new_id,
+                                    len: new_len,
+                                    disk_revision: new_disk_rev,
+                                    last_writer_id: snapshot.writer_id,
+                                    last_writer_generation: snapshot.generation,
+                                    max_tombstone_rev: 0,
+                                    tombstone_horizon_rev: 0,
+                                    has_external_merged_entries: false,
+                                    tombstones_only_from_writer: Some(snapshot.writer_id),
+                                });
+                            }
+                        }
+                        return Ok((target, bytes.len(), new_disk_rev));
+                    }
+                }
+            }
+        }
+
+        // Authoritative path: either creating the file for the first time, persisting
+        // invalidation tombstones, non-Unix targets, preserving externally merged entries,
+        // or reconciling against a concurrent writer / watcher.
+        let on_disk_opt = if existing_id_len.is_some() {
+            Some(Self::load_from_store_locked(store)?.state)
+        } else {
+            None
+        };
+
+        let mut merged_any_from_disk = false;
+        let mut out_state = if let Some(ref on_disk) = on_disk_opt {
+            let prev_writer_gen_opt = (on_disk.last_writer_id == snapshot.writer_id)
+                .then_some(on_disk.last_writer_generation);
+            let persisted_gen_opt = match (
+                snapshot.persisted_gen_for_store(&store_key),
+                prev_writer_gen_opt,
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(pg) = persisted_gen_opt {
+                let stale_gen = if allow_same_generation {
+                    snapshot.generation < pg
+                } else {
+                    snapshot.generation <= pg
+                };
+                if stale_gen {
+                    return Err(MindfallError::Validation(format!(
+                        "stale prefix index snapshot generation {} (persisted writer generation={pg})",
+                        snapshot.generation
+                    )));
+                }
+            }
+            let persisted_gen = persisted_gen_opt.unwrap_or(0);
+            let new_disk_rev = on_disk.disk_revision.saturating_add(1);
+            let local_pruned_active = snapshot.local_revocations_pruned_gen > persisted_gen;
+
+            let mut merged = BTreeMap::new();
+            for (k, entry) in snapshot.state.entries.iter() {
+                let effective_obs = if cross_store {
+                    0
+                } else {
+                    entry.observed_disk_rev
+                };
+                if entry_superseded_by_disk_tombstones_with_obs(
+                    k,
+                    entry,
+                    effective_obs,
+                    on_disk,
+                    snapshot.writer_id,
+                    snapshot.generation,
+                ) {
+                    continue;
+                }
+                merged.insert(k.clone(), entry.clone());
+            }
+            // Preserve unrevoked entries already present on disk (e.g. written by a concurrent
+            // process and merged in an earlier or current save) UNLESS unpersisted local
+            // revocation history overflowed (fail closed rather than risking resurrecting a
+            // pruned local eviction). Only suppress `on_disk.entries` for UNPERSISTED local
+            // revocations (`rev_gen > persisted_gen`) so already-persisted tombstones never
+            // drop legitimate post-tombstone readmissions written by another handle!
+            if !local_pruned_active {
+                for (k, entry) in on_disk.entries.iter() {
+                    if merged.contains_key(k) {
+                        continue;
+                    }
+                    let locally_revoked_key = snapshot
+                        .local_revoked_prefix_keys
+                        .get(k)
+                        .is_some_and(|&rev_gen| rev_gen > persisted_gen);
+                    let locally_revoked_mem = entry.revisions.iter().any(|&(mid, _)| {
+                        snapshot
+                            .local_revoked_memories
+                            .get(&(entry.tenant_id, mid))
+                            .is_some_and(|&rev_gen| rev_gen > persisted_gen)
+                    });
+                    if locally_revoked_key || locally_revoked_mem {
+                        continue;
+                    }
+                    merged.insert(k.clone(), entry.clone());
+                    merged_any_from_disk = true;
+                }
+            }
+            let entries = Arc::new(merged);
+
+            let mut revoked_prefix_keys = on_disk.revoked_prefix_keys.clone();
+            let mut revoked_memories = on_disk.revoked_memories.clone();
+            if !cross_store {
+                for (k, &v) in &snapshot.state.revoked_prefix_keys {
+                    if v.disk_revision <= on_disk.tombstone_horizon_disk_revision {
+                        continue;
+                    }
+                    revoked_prefix_keys
+                        .entry(k.clone())
+                        .and_modify(|cur| {
+                            if v.disk_revision > cur.disk_revision {
+                                *cur = v;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                for (k, &v) in &snapshot.state.revoked_memories {
+                    if v.disk_revision <= on_disk.tombstone_horizon_disk_revision {
+                        continue;
+                    }
+                    revoked_memories
+                        .entry(k.clone())
+                        .and_modify(|cur| {
+                            if v.disk_revision > cur.disk_revision {
+                                *cur = v;
+                            }
+                        })
+                        .or_insert(v);
+                }
+            }
+            // Persist ONLY unpersisted local revocations (`rev_gen > persisted_gen`). When
+            // advancing over an existing unreconciled foreign tombstone, record `writer_id: 0`
+            // so this writer cannot claim same-writer generation exemption over a foreign
+            // revocation it has not yet reconciled (treating reconciled_disk_rev as 0 cross-store).
+            let eff_reconciled_rev = if cross_store {
+                0
+            } else {
+                snapshot.reconciled_disk_rev
+            };
+            for (pk, &rev_gen) in &snapshot.local_revoked_prefix_keys {
+                if rev_gen > persisted_gen {
+                    let unreconciled_foreign = revoked_prefix_keys.get(pk).is_some_and(|cur| {
+                        cur.writer_id != snapshot.writer_id
+                            && cur.disk_revision > eff_reconciled_rev
+                    });
+                    let (t_writer_id, t_writer_gen) = if unreconciled_foreign {
+                        (0, 0)
+                    } else {
+                        (snapshot.writer_id, rev_gen)
+                    };
+                    revoked_prefix_keys.insert(
+                        pk.clone(),
+                        PrefixTombstone {
+                            disk_revision: new_disk_rev,
+                            writer_id: t_writer_id,
+                            writer_generation: t_writer_gen,
+                        },
+                    );
+                }
+            }
+            for (&(tid, mid), &rev_gen) in &snapshot.local_revoked_memories {
+                if rev_gen > persisted_gen {
+                    let mkey = mem_tombstone_key(tid, mid);
+                    let unreconciled_foreign = revoked_memories.get(&mkey).is_some_and(|cur| {
+                        cur.writer_id != snapshot.writer_id
+                            && cur.disk_revision > eff_reconciled_rev
+                    });
+                    let (t_writer_id, t_writer_gen) = if unreconciled_foreign {
+                        (0, 0)
+                    } else {
+                        (snapshot.writer_id, rev_gen)
+                    };
+                    revoked_memories.insert(
+                        mkey,
+                        PrefixTombstone {
+                            disk_revision: new_disk_rev,
+                            writer_id: t_writer_id,
+                            writer_generation: t_writer_gen,
+                        },
+                    );
+                }
+            }
+            let mut horizon_rev = on_disk.tombstone_horizon_disk_revision;
+            let mut horizon_writer = on_disk.tombstone_horizon_writer_id;
+            let mut horizon_writer_gen = on_disk.tombstone_horizon_writer_generation;
+            if local_pruned_active {
+                merge_tombstone_horizon(
+                    &mut horizon_rev,
+                    &mut horizon_writer,
+                    &mut horizon_writer_gen,
+                    new_disk_rev,
+                    Some((snapshot.writer_id, snapshot.local_revocations_pruned_gen)),
+                );
+            }
+            let (p_rev, p_writer) = prune_tombstones(&mut revoked_prefix_keys, max_tombstones);
+            merge_tombstone_horizon(
+                &mut horizon_rev,
+                &mut horizon_writer,
+                &mut horizon_writer_gen,
+                p_rev,
+                p_writer,
+            );
+            let (m_rev, m_writer) = prune_tombstones(&mut revoked_memories, max_tombstones);
+            merge_tombstone_horizon(
+                &mut horizon_rev,
+                &mut horizon_writer,
+                &mut horizon_writer_gen,
+                m_rev,
+                m_writer,
+            );
+
+            PrefixKvCacheIndexState {
+                version: PREFIX_KV_INDEX_VERSION,
+                seq: snapshot.state.seq.max(on_disk.seq),
+                hits: snapshot.state.hits.max(on_disk.hits),
+                misses: snapshot.state.misses.max(on_disk.misses),
+                invalidations: snapshot.state.invalidations.max(on_disk.invalidations),
+                disk_revision: new_disk_rev,
+                last_writer_id: snapshot.writer_id,
+                last_writer_generation: snapshot.generation,
+                tombstone_horizon_disk_revision: horizon_rev,
+                tombstone_horizon_writer_id: horizon_writer,
+                tombstone_horizon_writer_generation: horizon_writer_gen,
+                revoked_prefix_keys,
+                revoked_memories,
+                entries,
+            }
+        } else {
+            let new_disk_rev = 1u64;
+            let persisted_gen_opt = snapshot.persisted_gen_for_store(&store_key);
+            if let Some(pg) = persisted_gen_opt {
+                let stale_gen = if allow_same_generation {
+                    snapshot.generation < pg
+                } else {
+                    snapshot.generation <= pg
+                };
+                if stale_gen {
+                    return Err(MindfallError::Validation(format!(
+                        "stale prefix index snapshot generation {} (persisted writer generation={pg})",
+                        snapshot.generation
+                    )));
+                }
+            }
+            let persisted_gen = persisted_gen_opt.unwrap_or(0);
+            let mut out = snapshot.state.clone();
+            if cross_store {
+                out.revoked_prefix_keys.clear();
+                out.revoked_memories.clear();
+                out.tombstone_horizon_disk_revision = 0;
+                out.tombstone_horizon_writer_id = 0;
+                out.tombstone_horizon_writer_generation = 0;
+            }
+            out.disk_revision = new_disk_rev;
+            out.last_writer_id = snapshot.writer_id;
+            out.last_writer_generation = snapshot.generation;
+            for (pk, &rev_gen) in &snapshot.local_revoked_prefix_keys {
+                if rev_gen > persisted_gen {
+                    out.revoked_prefix_keys.insert(
+                        pk.clone(),
+                        PrefixTombstone {
+                            disk_revision: new_disk_rev,
+                            writer_id: snapshot.writer_id,
+                            writer_generation: rev_gen,
+                        },
+                    );
+                }
+            }
+            for (&(tid, mid), &rev_gen) in &snapshot.local_revoked_memories {
+                if rev_gen > persisted_gen {
+                    out.revoked_memories.insert(
+                        mem_tombstone_key(tid, mid),
+                        PrefixTombstone {
+                            disk_revision: new_disk_rev,
+                            writer_id: snapshot.writer_id,
+                            writer_generation: rev_gen,
+                        },
+                    );
+                }
+            }
+            if snapshot.local_revocations_pruned_gen > persisted_gen {
+                merge_tombstone_horizon(
+                    &mut out.tombstone_horizon_disk_revision,
+                    &mut out.tombstone_horizon_writer_id,
+                    &mut out.tombstone_horizon_writer_generation,
+                    new_disk_rev,
+                    Some((snapshot.writer_id, snapshot.local_revocations_pruned_gen)),
+                );
+            }
+            let (p_rev, p_writer) = prune_tombstones(&mut out.revoked_prefix_keys, max_tombstones);
+            merge_tombstone_horizon(
+                &mut out.tombstone_horizon_disk_revision,
+                &mut out.tombstone_horizon_writer_id,
+                &mut out.tombstone_horizon_writer_generation,
+                p_rev,
+                p_writer,
+            );
+            let (m_rev, m_writer) = prune_tombstones(&mut out.revoked_memories, max_tombstones);
+            merge_tombstone_horizon(
+                &mut out.tombstone_horizon_disk_revision,
+                &mut out.tombstone_horizon_writer_id,
+                &mut out.tombstone_horizon_writer_generation,
+                m_rev,
+                m_writer,
+            );
+            out
+        };
+
+        out_state.version = PREFIX_KV_INDEX_VERSION;
+        let bytes = serde_json::to_vec(&out_state)?;
+        if bytes.len() > max_bytes {
+            return Err(MindfallError::Validation(format!(
+                "serialized PrefixKvCacheIndex ({} bytes) exceeds limit {max_bytes} bytes",
+                bytes.len()
+            )));
+        }
+        MemoryPageStore::write_atomic(&target, &bytes)?;
+        store.sync_catalog_mtime_to_dir_locked();
+        snapshot
+            .shared_base_disk_rev
+            .fetch_max(out_state.disk_revision, Ordering::AcqRel);
+        snapshot.record_persisted_gen_for_store(store_key);
+
+        let max_tomb = max_tombstone_rev_of(&out_state);
+        let horizon_from_writer = out_state.tombstone_horizon_disk_revision == 0
+            || out_state.tombstone_horizon_writer_id == snapshot.writer_id;
+        let all_tombstones_from_writer = horizon_from_writer
+            && out_state
+                .revoked_prefix_keys
+                .values()
+                .chain(out_state.revoked_memories.values())
+                .all(|t| t.writer_id == snapshot.writer_id);
+        let tombstones_only_from_writer = all_tombstones_from_writer.then_some(snapshot.writer_id);
+        if let Some((new_id, new_len)) = file_identity_and_len(&target) {
+            if let Ok(mut guard) = store.prefix_index_cache.lock() {
+                *guard = Some(PrefixIndexDiskCache {
+                    identity: new_id,
+                    len: new_len,
+                    disk_revision: out_state.disk_revision,
+                    last_writer_id: snapshot.writer_id,
+                    last_writer_generation: snapshot.generation,
+                    max_tombstone_rev: max_tomb,
+                    tombstone_horizon_rev: out_state.tombstone_horizon_disk_revision,
+                    has_external_merged_entries: merged_any_from_disk,
+                    tombstones_only_from_writer,
+                });
+            }
+        }
+        Ok((target, bytes.len(), out_state.disk_revision))
     }
 
     pub fn ws_cache_key(tenant_id: i64, repo_id: i64, prefix_key: &str) -> String {
@@ -6130,7 +8430,7 @@ impl PrefixKvCacheIndex {
     }
 
     pub fn get_entry(&self, prefix_key: &str) -> Option<&PrefixKvCacheEntry> {
-        self.state.entries.get(prefix_key)
+        self.state.entries.get(prefix_key).map(|e| e.entry.as_ref())
     }
 
     pub fn compute_key(input: &MongrelKvPrefixKeyInput) -> Result<String> {
@@ -6170,6 +8470,31 @@ impl PrefixKvCacheIndex {
         observation_class: PrefixObservationClass,
         working_set: Option<&mut WorkingSetController>,
     ) -> Result<String> {
+        // Stamp with `reconciled_disk_revision()` (NOT off-lock `base_disk_revision()`) so an
+        // unreconciled insert can never mask an external watcher tombstone on disk.
+        let observed_disk_rev = self.reconciled_disk_revision();
+        self.insert_with_class_and_disk_rev(
+            input,
+            page_ref,
+            blob_bytes,
+            n_tokens,
+            observation_class,
+            working_set,
+            observed_disk_rev,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_with_class_and_disk_rev(
+        &mut self,
+        input: &MongrelKvPrefixKeyInput,
+        page_ref: impl Into<String>,
+        blob_bytes: usize,
+        n_tokens: u32,
+        observation_class: PrefixObservationClass,
+        working_set: Option<&mut WorkingSetController>,
+        observed_disk_rev: u64,
+    ) -> Result<String> {
         let tenant_u64 = validate_positive_tenant_id(input.tenant_id)?;
         let page_ref = page_ref.into();
         validate_safe_ref(&page_ref)?;
@@ -6185,23 +8510,32 @@ impl PrefixKvCacheIndex {
             .iter()
             .map(|(mid, rev, _)| (*mid, *rev))
             .collect();
-        self.state.entries.insert(
+        // Keep `local_revoked_memories` intact on insert so foreign stale entries referencing
+        // the same memory_id on disk stay suppressed during merge-back and the memory tombstone
+        // still persists (this newly inserted entry carries a higher `persist_generation`, so
+        // `tombstone_supersedes_snapshot` never drops it).
+        self.local_revoked_prefix_keys.remove(&prefix_key);
+        Arc::make_mut(&mut self.state.entries).insert(
             prefix_key.clone(),
-            PrefixKvCacheEntry {
-                prefix_key: prefix_key.clone(),
-                page_ref,
-                tenant_id: input.tenant_id,
-                repo_id: input.repo_id,
-                policy_generation: input.policy_generation,
-                revisions,
-                blob_bytes,
-                n_tokens,
-                inserted_seq: seq,
-                last_hit_seq: seq,
-                hit_count: 0,
-                observation_class,
+            SharedPrefixEntry {
+                entry: Arc::new(PrefixKvCacheEntry {
+                    prefix_key: prefix_key.clone(),
+                    page_ref,
+                    tenant_id: input.tenant_id,
+                    repo_id: input.repo_id,
+                    policy_generation: input.policy_generation,
+                    revisions,
+                    blob_bytes,
+                    n_tokens,
+                    inserted_seq: seq,
+                    last_hit_seq: seq,
+                    hit_count: 0,
+                    observation_class,
+                }),
+                observed_disk_rev,
             },
         );
+        self.bump_persist_generation();
         Ok(prefix_key)
     }
 
@@ -6211,10 +8545,13 @@ impl PrefixKvCacheIndex {
         prefix_key: &str,
         observation_class: PrefixObservationClass,
     ) -> Result<()> {
-        let entry = self.state.entries.get_mut(prefix_key).ok_or_else(|| {
-            MindfallError::Protocol(format!("prefix_key not found in index: {prefix_key}"))
-        })?;
-        entry.observation_class = observation_class;
+        let entry = Arc::make_mut(&mut self.state.entries)
+            .get_mut(prefix_key)
+            .ok_or_else(|| {
+                MindfallError::Protocol(format!("prefix_key not found in index: {prefix_key}"))
+            })?;
+        Arc::make_mut(&mut entry.entry).observation_class = observation_class;
+        self.bump_persist_generation();
         Ok(())
     }
 
@@ -6248,18 +8585,24 @@ impl PrefixKvCacheIndex {
         if let Some(ws) = working_set {
             let ws_key = Self::ws_cache_key(tenant_id, repo_id, prefix_key);
             if !ws.touch(&ws_key, 1) {
-                self.state.entries.remove(prefix_key);
+                Arc::make_mut(&mut self.state.entries).remove(prefix_key);
                 self.state.misses = self.state.misses.saturating_add(1);
+                self.bump_persist_generation();
+                self.record_local_revoked_prefix_key(
+                    prefix_key.to_string(),
+                    self.persist_generation,
+                );
                 return None;
             }
         }
         self.state.seq = self.state.seq.saturating_add(1);
         let seq = self.state.seq;
-        let entry = self.state.entries.get_mut(prefix_key)?;
-        entry.last_hit_seq = seq;
-        entry.hit_count = entry.hit_count.saturating_add(1);
+        let entry = Arc::make_mut(&mut self.state.entries).get_mut(prefix_key)?;
+        let inner = Arc::make_mut(&mut entry.entry);
+        inner.last_hit_seq = seq;
+        inner.hit_count = inner.hit_count.saturating_add(1);
         self.state.hits = self.state.hits.saturating_add(1);
-        Some(entry.page_ref.clone())
+        Some(inner.page_ref.clone())
     }
 
     fn evict_matching_entries(
@@ -6295,8 +8638,18 @@ impl PrefixKvCacheIndex {
             }
         }
         let removed = victims.len();
+        self.bump_persist_generation();
+        let gen = self.persist_generation;
+        let entries = Arc::make_mut(&mut self.state.entries);
         for (pk, _) in victims {
-            self.state.entries.remove(&pk);
+            entries.remove(&pk);
+            self.local_revoked_prefix_keys.insert(pk, gen);
+        }
+        if prune_local_revocations(
+            &mut self.local_revoked_prefix_keys,
+            MAX_PREFIX_INDEX_TOMBSTONES,
+        ) {
+            self.local_revocations_pruned_gen = self.local_revocations_pruned_gen.max(gen);
         }
         self.state.invalidations = self.state.invalidations.saturating_add(removed as u64);
         Ok(removed)
@@ -6370,16 +8723,21 @@ impl PrefixKvCacheIndex {
         if tenant_id <= 0 {
             return 0;
         }
-        self.evict_matching_entries("invalidate_memory_revision", None, |e| {
-            if e.tenant_id != tenant_id {
-                return false;
-            }
-            match revision_id {
-                Some(rev) => e.revisions.iter().any(|&(m, r)| m == memory_id && r == rev),
-                None => e.revisions.iter().any(|&(m, _)| m == memory_id),
-            }
-        })
-        .unwrap_or(0)
+        let removed = self
+            .evict_matching_entries("invalidate_memory_revision", None, |e| {
+                if e.tenant_id != tenant_id {
+                    return false;
+                }
+                match revision_id {
+                    Some(rev) => e.revisions.iter().any(|&(m, r)| m == memory_id && r == rev),
+                    None => e.revisions.iter().any(|&(m, _)| m == memory_id),
+                }
+            })
+            .unwrap_or(0);
+        if removed > 0 && revision_id.is_none() {
+            self.record_local_revoked_memory(tenant_id, memory_id, self.persist_generation);
+        }
+        removed
     }
 
     /// Immediately invalidate entries covering `memory_id` (optionally a specific `revision_id`)
@@ -6393,15 +8751,20 @@ impl PrefixKvCacheIndex {
         working_set: Option<&mut WorkingSetController>,
     ) -> Result<usize> {
         validate_positive_tenant_id(tenant_id)?;
-        self.evict_matching_entries("invalidate_memory_revision", working_set, |e| {
-            if e.tenant_id != tenant_id {
-                return false;
-            }
-            match revision_id {
-                Some(rev) => e.revisions.iter().any(|&(m, r)| m == memory_id && r == rev),
-                None => e.revisions.iter().any(|&(m, _)| m == memory_id),
-            }
-        })
+        let removed =
+            self.evict_matching_entries("invalidate_memory_revision", working_set, |e| {
+                if e.tenant_id != tenant_id {
+                    return false;
+                }
+                match revision_id {
+                    Some(rev) => e.revisions.iter().any(|&(m, r)| m == memory_id && r == rev),
+                    None => e.revisions.iter().any(|&(m, _)| m == memory_id),
+                }
+            })?;
+        if removed > 0 && revision_id.is_none() {
+            self.record_local_revoked_memory(tenant_id, memory_id, self.persist_generation);
+        }
+        Ok(removed)
     }
 
     /// Immediately invalidate entries covering `memory_id` within `tenant_id` in the prefix index
@@ -6441,9 +8804,20 @@ impl PrefixKvCacheIndex {
             }
         }
         let removed = victims.len();
+        self.bump_persist_generation();
+        let gen = self.persist_generation;
+        let entries = Arc::make_mut(&mut self.state.entries);
         for (pk, _) in victims {
-            self.state.entries.remove(&pk);
+            entries.remove(&pk);
+            self.local_revoked_prefix_keys.insert(pk, gen);
         }
+        if prune_local_revocations(
+            &mut self.local_revoked_prefix_keys,
+            MAX_PREFIX_INDEX_TOMBSTONES,
+        ) {
+            self.local_revocations_pruned_gen = self.local_revocations_pruned_gen.max(gen);
+        }
+        self.record_local_revoked_memory(tenant_id, memory_id, gen);
         self.state.invalidations = self.state.invalidations.saturating_add(removed as u64);
         Ok((removed, deferred_pinned))
     }
@@ -6486,49 +8860,79 @@ impl PrefixKvCacheIndex {
         if let Some(ws) = working_set {
             ws.purge_tenant(tenant_u64)?;
         }
-        let before = self.state.entries.len();
-        self.state.entries.retain(|_, e| e.tenant_id != tenant_id);
-        let removed = before.saturating_sub(self.state.entries.len());
-        self.state.invalidations = self.state.invalidations.saturating_add(removed as u64);
+        let victims: Vec<String> = self
+            .state
+            .entries
+            .iter()
+            .filter(|(_, e)| e.tenant_id == tenant_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let removed = victims.len();
+        if removed > 0 {
+            self.bump_persist_generation();
+            let gen = self.persist_generation;
+            let entries = Arc::make_mut(&mut self.state.entries);
+            for pk in victims {
+                entries.remove(&pk);
+                self.local_revoked_prefix_keys.insert(pk, gen);
+            }
+            if prune_local_revocations(
+                &mut self.local_revoked_prefix_keys,
+                MAX_PREFIX_INDEX_TOMBSTONES,
+            ) {
+                self.local_revocations_pruned_gen = self.local_revocations_pruned_gen.max(gen);
+            }
+            self.state.invalidations = self.state.invalidations.saturating_add(removed as u64);
+        }
         Ok(removed)
     }
 
     /// Atomically persist the prefix index under `MemoryPageStore`'s exclusive lockfile.
     pub fn save_to_store(&self, store: &MemoryPageStore) -> Result<PathBuf> {
+        let _dir_guard = DirWriteGuard::enter(store);
         let _lock = store.acquire_page_store_lock()?;
         self.save_to_store_locked(store)
     }
 
-    /// Load the prefix index from `MemoryPageStore` under its exclusive lockfile.
+    /// Load the prefix index from `MemoryPageStore` under its exclusive lockfile (or lock-free
+    /// on read-only mounts where opening `_mindfall_pages.lock` returns `PermissionDenied` /
+    /// `ReadOnlyFilesystem`, relying on atomic rename durability).
+    ///
     /// Returns an empty index if the file has not yet been created; fails closed on
     /// corruption, unsupported version, or invalid `page_ref` entries.
     pub fn load_from_store(store: &MemoryPageStore) -> Result<Self> {
-        let _lock = store.acquire_page_store_lock()?;
+        let _lock = store.acquire_page_store_lock_or_readonly()?;
         Self::load_from_store_locked(store)
     }
 
     fn save_to_store_locked(&self, store: &MemoryPageStore) -> Result<PathBuf> {
-        let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
-        let bytes = serde_json::to_vec_pretty(&self.state)?;
-        MemoryPageStore::write_atomic(&target, &bytes)?;
-        Ok(target)
+        let snap = self.snapshot_for_persist();
+        let (path, _len, _rev) = Self::persist_snapshot_locked(
+            &snap,
+            store,
+            true,
+            MAX_PREFIX_INDEX_BYTES,
+            MAX_PREFIX_INDEX_TOMBSTONES,
+        )?;
+        Ok(path)
     }
 
     fn load_from_store_locked(store: &MemoryPageStore) -> Result<Self> {
         let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
         if !target.exists() {
-            return Ok(Self::new());
+            let mut empty = Self::new();
+            empty.origin_store_root = Some(store.canonical_root().to_path_buf());
+            return Ok(empty);
         }
-        let bytes = fs::read(&target)
-            .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", target.display())))?;
-        let state: PrefixKvCacheIndexState = serde_json::from_slice(&bytes)?;
+        let bytes = read_bounded_file(&target, MAX_PREFIX_INDEX_BYTES)?;
+        let mut state: PrefixKvCacheIndexState = serde_json::from_slice(&bytes)?;
         if state.version != PREFIX_KV_INDEX_VERSION {
             return Err(MindfallError::Validation(format!(
                 "unsupported PrefixKvCacheIndex version {} (expected {PREFIX_KV_INDEX_VERSION})",
                 state.version
             )));
         }
-        for (k, entry) in &state.entries {
+        for (k, entry) in state.entries.iter() {
             if k != &entry.prefix_key {
                 return Err(MindfallError::Validation(format!(
                     "PrefixKvCacheIndex key mismatch: map key '{k}' != entry '{}'",
@@ -6538,13 +8942,29 @@ impl PrefixKvCacheIndex {
             validate_positive_tenant_id(entry.tenant_id)?;
             validate_safe_ref(&entry.page_ref)?;
         }
-        Ok(Self { state })
+        let base_disk_revision = state.disk_revision;
+        for entry in Arc::make_mut(&mut state.entries).values_mut() {
+            entry.observed_disk_rev = base_disk_revision;
+        }
+        Ok(Self {
+            state,
+            persist_generation: 0,
+            writer_id: next_prefix_writer_id(),
+            origin_store_root: Some(store.canonical_root().to_path_buf()),
+            base_disk_revision: Arc::new(AtomicU64::new(base_disk_revision)),
+            reconciled_disk_revision: base_disk_revision,
+            last_persisted_gen_by_store: Arc::new(Mutex::new(HashMap::new())),
+            local_revoked_prefix_keys: BTreeMap::new(),
+            local_revoked_memories: BTreeMap::new(),
+            local_revocations_pruned_gen: 0,
+        })
     }
 }
 
 /// Load a `MemoryPageStore`'s persisted `PrefixKvCacheIndex`, invalidate every entry
-/// referencing any memory ID in `mutated_memory_ids` for `tenant_id`, persist when any
-/// entry was evicted, and return the total number of evicted entries (Tier 1 #4).
+/// referencing any memory ID in `mutated_memory_ids` for `tenant_id`, durably record
+/// memory-invalidation tombstones + bumped `disk_revision` so concurrent off-lock persist
+/// writers cannot resurrect evicted entries, and return the total number of evicted entries.
 ///
 /// Holds a single exclusive page-store lock across load, invalidate, and atomic save
 /// so concurrent syncs cannot resurrect evicted entries (Codex R15 P1-03).
@@ -6557,15 +8977,15 @@ pub fn invalidate_sync_report_kv_cache(
     if mutated_memory_ids.is_empty() {
         return Ok(0);
     }
+    let _dir_guard = DirWriteGuard::enter(store);
     let _lock = store.acquire_page_store_lock()?;
     let mut idx = PrefixKvCacheIndex::load_from_store_locked(store)?;
     let mut evicted = 0usize;
     for &mid in mutated_memory_ids {
         evicted += idx.invalidate_memory_revision(tenant_id, mid, None);
+        idx.record_memory_invalidation_tombstone(tenant_id, mid);
     }
-    if evicted > 0 {
-        idx.save_to_store_locked(store)?;
-    }
+    idx.save_to_store_locked(store)?;
     Ok(evicted)
 }
 
@@ -7780,6 +10200,21 @@ impl MongrelKvPageSession {
             auth_generation: 0,
             allow_mla_int4: false,
         }
+    }
+
+    /// Open a `MongrelKvPageSession` hydrated with the persisted `PrefixKvCacheIndex` stored
+    /// in `page_store` so restarting a single-slot runtime and publishing new pages preserves
+    /// previously persisted index entries instead of overwriting them with an empty index.
+    ///
+    /// Fails closed on a corrupt or incompatible `_mindfall_prefix_kv_index.json`.
+    pub fn open_with_store(
+        page_store: &MemoryPageStore,
+        budget: WorkingSetBudget,
+        rope_dim: usize,
+        rope_base: f64,
+    ) -> Result<Self> {
+        let prefix_index = PrefixKvCacheIndex::load_from_store(page_store)?;
+        Ok(Self::with_index(prefix_index, budget, rope_dim, rope_base))
     }
 
     /// Explicitly enable or disable loading historical 4-bit `generic_mla` (`scope_id = 9`)
@@ -9028,6 +11463,46 @@ impl MongrelKvPageSession {
         )
     }
 
+    fn evict_warm_key_if_externally_revoked(
+        &mut self,
+        store: &MemoryPageStore,
+        prefix_key: &str,
+    ) -> Result<bool> {
+        let cross_store = self
+            .prefix_index
+            .origin_store_root
+            .as_deref()
+            .is_some_and(|r| r != store.canonical_root());
+        let check_rev = if cross_store {
+            0
+        } else {
+            self.prefix_index
+                .entry_observed_disk_rev(prefix_key)
+                .map_or(self.prefix_index.reconciled_disk_revision(), |obs| {
+                    obs.min(self.prefix_index.reconciled_disk_revision())
+                })
+        };
+        if !store.prefix_index_may_have_external_tombstones_after(
+            self.prefix_index.writer_id(),
+            check_rev,
+        ) {
+            return Ok(false);
+        }
+        let on_disk = PrefixKvCacheIndex::load_from_store(store)?;
+        let evicted = self.prefix_index.evict_key_if_superseded_by_disk(
+            prefix_key,
+            &on_disk,
+            Some(&mut self.working_set),
+        );
+        if evicted {
+            if let Some(prev) = self.decoded_cache.remove(prefix_key) {
+                self.decoded_cache_bytes =
+                    self.decoded_cache_bytes.saturating_sub(prev.decoded_bytes);
+            }
+        }
+        Ok(evicted)
+    }
+
     /// Prepare one authorized `MongrelKV` v1/v2 page with explicit `PagePrepareMode`.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_page_with_mode(
@@ -9049,6 +11524,9 @@ impl MongrelKvPageSession {
         prepare_mode: PagePrepareMode,
     ) -> Result<PreparedKvPage> {
         validate_positive_tenant_id(req_tenant)?;
+        // Capture on-disk `PrefixKvCacheIndex` revision BEFORE reading/verifying manifest+payload
+        // so a watcher invalidation racing mid-prepare can never be masked by a post-decode stamp.
+        let prep_disk_rev = store.current_prefix_index_disk_revision();
         let effective_mode = if cached_pos_offset != target_pos_offset {
             PagePrepareMode::EagerF32
         } else {
@@ -9177,6 +11655,7 @@ impl MongrelKvPageSession {
                         system_prompt_sha256: manifest.system_prompt_sha256.clone(),
                     };
                     let pk = key_input.compute_hex()?;
+                    let _ = self.evict_warm_key_if_externally_revoked(store, &pk)?;
                     if self
                         .prefix_index
                         .lookup_by_key(&pk, Some(&mut self.working_set))
@@ -9432,6 +11911,7 @@ impl MongrelKvPageSession {
 
         // 5. Warm hit fast path: require exact match on (prefix_key, page_ref, checksum,
         //    cached_pos_offset, target_pos_offset, expected_scope) AND live working-set residency.
+        let _ = self.evict_warm_key_if_externally_revoked(store, &prefix_key)?;
         if let Some(hit_ref) = self
             .prefix_index
             .lookup_by_key(&prefix_key, Some(&mut self.working_set))
@@ -9641,12 +12121,20 @@ impl MongrelKvPageSession {
             )));
         }
 
-        self.prefix_index.insert(
+        // Stamp this freshly verified page with `prep_disk_rev` captured at the START of
+        // `prepare_page_with_mode` so (a) post-watcher re-admissions survive persist while
+        // (b) a watcher invalidation racing mid-prepare still supersedes this page fail-closed.
+        let effective_prep_rev = self
+            .prefix_index
+            .effective_stamp_rev_for_store(store, prep_disk_rev);
+        self.prefix_index.insert_with_class_and_disk_rev(
             &key_input,
             page_ref,
             lat_bytes.len(),
             meta.n_tokens,
+            PrefixObservationClass::PersistentWorkspace,
             Some(&mut self.working_set),
+            effective_prep_rev,
         )?;
         // Always clear any prior decoded variant for this prefix_key after working-set admission
         // succeeds, before pruning/replacing.
@@ -12588,23 +15076,20 @@ pub struct CompositePageIndex {
 pub const COMPOSITE_INDEX_FILENAME: &str = "_mindfall_composite_index.json";
 
 impl CompositePageIndex {
-    /// Build the index from every published manifest in `store`.
+    /// Build the index from every published composite manifest in `store` via its
+    /// rebuildable scoped catalog (avoiding per-query scans over non-composite MKKV pages).
     pub fn build(store: &MemoryPageStore) -> Result<Self> {
+        store.ensure_catalog_fresh()?;
+        let cat = store
+            .catalog
+            .lock()
+            .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
         let mut index = Self::default();
-        for page_ref in store.list_manifest_refs()? {
-            let Ok(manifest) = store.read_manifest(&page_ref) else {
-                continue;
-            };
-            if !manifest.is_composite() {
-                continue;
-            }
-            for rev in &manifest.ordered_revisions {
-                index
-                    .by_memory
-                    .entry(rev.memory_id)
-                    .or_default()
-                    .push(page_ref.clone());
-            }
+        for (&mid, refs) in &cat.composite_by_memory {
+            let mut sorted_refs = refs.clone();
+            sorted_refs.sort();
+            sorted_refs.dedup();
+            index.by_memory.insert(mid, sorted_refs);
         }
         Ok(index)
     }
@@ -12676,12 +15161,27 @@ impl MemoryPageStore {
         Ok(index)
     }
 
+    /// Load ONLY the persisted stale page_ref set from `_mindfall_composite_index.json`
+    /// in O(1) without scanning the page directory (used by explicit `--kv-page` resolution).
+    pub fn load_persisted_composite_stale_set(&self) -> Result<HashSet<String>> {
+        let path = self.root.join(COMPOSITE_INDEX_FILENAME);
+        if !path.exists() {
+            return Ok(HashSet::new());
+        }
+        let bytes = read_bounded_file(&path, MAX_MANIFEST_BYTES)?;
+        let persisted: CompositePageIndex = serde_json::from_slice(&bytes)?;
+        Ok(persisted.stale)
+    }
+
     /// Persist the composite invalidation index atomically under the exclusive page-store lock.
     pub fn persist_composite_index(&self, index: &CompositePageIndex) -> Result<()> {
+        let _dir_guard = DirWriteGuard::enter(self);
         let _lock = self.acquire_page_store_lock()?;
         let path = self.root.join(COMPOSITE_INDEX_FILENAME);
         let json = serde_json::to_vec_pretty(index)?;
-        Self::write_atomic(&path, &json)
+        Self::write_atomic(&path, &json)?;
+        self.sync_catalog_mtime_to_dir_locked();
+        Ok(())
     }
 
     /// Atomically load, merge pre-existing stale marks, mark every composite page referencing
@@ -12691,8 +15191,11 @@ impl MemoryPageStore {
         if memory_ids.is_empty() {
             return Ok(0);
         }
-        let _lock = self.acquire_page_store_lock()?;
+        // Build composite mapping from the scoped catalog before acquiring the exclusive lock
+        // so `ensure_catalog_fresh` never nests `_mindfall_pages.lock`.
         let mut index = CompositePageIndex::build(self)?;
+        let _dir_guard = DirWriteGuard::enter(self);
+        let _lock = self.acquire_page_store_lock()?;
         let path = self.root.join(COMPOSITE_INDEX_FILENAME);
         if path.exists() {
             let bytes = read_bounded_file(&path, MAX_MANIFEST_BYTES)?;
@@ -12705,6 +15208,7 @@ impl MemoryPageStore {
         }
         let json = serde_json::to_vec_pretty(&index)?;
         Self::write_atomic(&path, &json)?;
+        self.sync_catalog_mtime_to_dir_locked();
         Ok(marked)
     }
 
@@ -12717,26 +15221,34 @@ impl MemoryPageStore {
         verify_manifest_and_hybrid_blob(&manifest, &latent)
     }
 
-    /// Family-aware candidate scan: foreign-family pages are skipped and counted, never fatal.
+    /// Family-aware candidate scan via the scoped page catalog: foreign-family pages are
+    /// skipped and counted in O(1) without walking unrelated MKKV manifests.
     pub fn scan_hybrid_page_candidates(
         &self,
         family: HybridFamily,
         stale: &CompositePageIndex,
     ) -> Result<HybridCandidateScan> {
+        self.ensure_catalog_fresh()?;
+        let cat = self
+            .catalog
+            .lock()
+            .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
         let mut scan = HybridCandidateScan::default();
-        let mut refs: Vec<String> = self.list_manifest_refs()?.into_iter().collect();
-        refs.sort();
-        for page_ref in refs {
-            let Ok(manifest) = self.read_manifest(&page_ref) else {
-                continue;
-            };
-            match manifest.hybrid_family() {
-                Some(f) if f == family => {}
-                _ => {
-                    scan.foreign_family_skipped += 1;
-                    continue;
-                }
-            }
+        let fam_key = family.as_str();
+        let fam_refs = cat
+            .hybrid_by_family
+            .get(fam_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        scan.foreign_family_skipped = cat
+            .hybrid_by_family
+            .iter()
+            .filter(|(k, _)| k.as_str() != fam_key)
+            .map(|(_, v)| v.len())
+            .sum();
+        let mut sorted: Vec<String> = fam_refs.to_vec();
+        sorted.sort();
+        for page_ref in sorted {
             if stale.is_stale(&page_ref) {
                 scan.stale_skipped += 1;
                 continue;
@@ -14648,5 +17160,1346 @@ mod hybrid_composite_tests {
         assert_eq!(meta.n_layers, 10);
         // Tighter explicit cap fails closed
         assert!(decode_mongrel_kv_blob_with_max_bytes(&wire, wire.len() - 1).is_err());
+    }
+
+    #[test]
+    fn catalog_compacts_at_max_bytes_on_append_without_unbounded_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+        store.max_catalog_bytes = 900;
+        let raw = b"compact test".to_vec();
+        let raw_hash = sha256_bytes_hex(&raw);
+        let checksum = compute_combined_checksum(&raw, None);
+
+        let mk_manifest = |pref: &str, mid: i64| MemoryPageManifest {
+            memory_id: mid,
+            principal_scope: (1, 1),
+            content_hash: raw_hash.clone(),
+            representation_kind: "mongrel_kv".into(),
+            quantization: "mixed_v2".into(),
+            dtype: "mixed_v2".into(),
+            payload_reference: pref.into(),
+            checksum: checksum.clone(),
+            ..Default::default()
+        };
+
+        // Seed catalog file via initial rebuild after first publish.
+        store
+            .stage_and_publish(
+                &mk_manifest("page_live_0", 1),
+                &PagePayload {
+                    raw_bytes: raw.clone(),
+                    latent_blob: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(store.rebuild_page_catalog().unwrap(), 1);
+        store.reset_metrics();
+
+        // Publish and quarantine pages so append log crosses 900 bytes and triggers compaction.
+        for i in 1..=6i64 {
+            let pref = format!("page_ephemeral_{i}");
+            store
+                .stage_and_publish(
+                    &mk_manifest(&pref, i + 10),
+                    &PagePayload {
+                        raw_bytes: raw.clone(),
+                        latent_blob: None,
+                    },
+                )
+                .unwrap();
+            store.quarantine_raced_page(&pref).unwrap();
+        }
+        let metrics = store.metrics_snapshot();
+        assert!(
+            metrics.catalog_rebuilds >= 1,
+            "append exceeding max_catalog_bytes must trigger compaction rebuild"
+        );
+        let cat_len = fs::metadata(store.catalog_path()).unwrap().len() as usize;
+        assert!(
+            cat_len < store.max_catalog_bytes,
+            "compacted catalog ({cat_len} B) must shrink below max_catalog_bytes ({})",
+            store.max_catalog_bytes
+        );
+        assert_eq!(
+            store.candidate_mkkv_refs_for_memories(1, &[1]).unwrap(),
+            vec!["page_live_0".to_string()]
+        );
+    }
+
+    #[test]
+    fn prefix_index_persist_enforces_max_bytes_before_write_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+        let mut idx = PrefixKvCacheIndex::new();
+        let inp1 = MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(1, 1, "h1".into())],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "mod".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            position_contract: "abs_rope_sw512".into(),
+            format_version: None,
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+        idx.insert(&inp1, "p_valid_1", 64, 4, None).unwrap();
+        idx.save_to_store(&store).unwrap();
+
+        let inp2 = MongrelKvPrefixKeyInput {
+            ordered_revisions: vec![(2, 1, "h2".into())],
+            ..inp1
+        };
+        idx.insert(&inp2, "p_valid_2", 64, 4, None).unwrap();
+        let snap = idx.snapshot_for_persist();
+
+        // Enforce tight cap BEFORE write_atomic: must fail closed and leave prior valid file intact!
+        let _lock = store.acquire_page_store_lock().unwrap();
+        let err = PrefixKvCacheIndex::persist_snapshot_locked(
+            &snap,
+            &store,
+            false,
+            64,
+            MAX_PREFIX_INDEX_TOMBSTONES,
+        )
+        .expect_err("oversized prefix index must fail closed before write_atomic");
+        assert!(
+            err.to_string().contains("exceeds limit 64 bytes"),
+            "unexpected error: {err}"
+        );
+        drop(_lock);
+
+        let reloaded = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert_eq!(
+            reloaded.stats().entries,
+            1,
+            "previous valid persisted prefix index must remain intact and loadable"
+        );
+    }
+
+    #[test]
+    fn tombstone_horizon_prevents_resurrection_after_tombstone_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+        let mk_inp = |mid: i64| MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(mid, 1, format!("h_{mid}"))],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "mod".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            position_contract: "abs_rope_sw512".into(),
+            format_version: None,
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+
+        // 1. Seed A(mem=1) on disk at disk_revision = 1; writer1 captures stale snap_g1={A, B}.
+        let mut seed = PrefixKvCacheIndex::new();
+        let key_a = seed.insert(&mk_inp(1), "page_a", 64, 2, None).unwrap();
+        seed.save_to_store(&store).unwrap();
+
+        let mut writer1 = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        writer1.insert(&mk_inp(2), "page_b", 64, 2, None).unwrap();
+        let stale_snap_g1 = writer1.snapshot_for_persist();
+
+        // 2. External watcher invalidates A(mem=1), then invalidates mem=10, 11, 12 with tight
+        //    max_tombstones = 2 so A's tombstone ages out and advances `tombstone_horizon_disk_revision`!
+        let _ = invalidate_sync_report_kv_cache(&store, 1, &[1]).unwrap();
+        for mid in [10i64, 11, 12] {
+            let mut w = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+            w.record_memory_invalidation_tombstone(1, mid);
+            let s = w.snapshot_for_persist();
+            let _lock = store.acquire_page_store_lock().unwrap();
+            PrefixKvCacheIndex::persist_snapshot_locked(
+                &s,
+                &store,
+                true,
+                MAX_PREFIX_INDEX_BYTES,
+                2,
+            )
+            .unwrap();
+        }
+        let disk_before_g1 = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert!(
+            disk_before_g1.state.tombstone_horizon_disk_revision >= 2,
+            "pruning oldest tombstones must advance tombstone_horizon_disk_revision"
+        );
+        assert!(
+            !disk_before_g1.state.revoked_memories.contains_key("1:1"),
+            "A's explicit tombstone must have been pruned past max_tombstones=2"
+        );
+
+        // 3. Flushing stale_snap_g1 (observed_disk_rev = 1 <= horizon) MUST fail closed and NEVER
+        //    resurrect A even though A's explicit tombstone was pruned!
+        PrefixKvCacheIndex::save_snapshot_to_store(&stale_snap_g1, &store).unwrap();
+        let after_g1 = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert!(
+            after_g1.get_entry(&key_a).is_none(),
+            "tombstone_horizon_disk_revision must prevent stale snapshot from resurrecting pruned tombstone A"
+        );
+
+        // 4. After reconciling past the horizon, a fresh entry inserted at `reconciled_disk_revision`
+        //    persists cleanly!
+        writer1.reconcile_from_store(&store).unwrap();
+        let key_fresh = writer1
+            .insert(&mk_inp(99), "page_fresh_99", 64, 2, None)
+            .unwrap();
+        let fresh_snap = writer1.snapshot_for_persist();
+        PrefixKvCacheIndex::save_snapshot_to_store(&fresh_snap, &store).unwrap();
+        let after_fresh = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert_eq!(
+            after_fresh
+                .get_entry(&key_fresh)
+                .map(|e| e.page_ref.as_str()),
+            Some("page_fresh_99"),
+            "fresh entry inserted after tombstone horizon must persist cleanly"
+        );
+    }
+
+    #[test]
+    fn milestone_b_v4_horizon_equality_clone_writer_id_local_prune_and_cross_process_evict_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+        let mk_inp = |mid: i64| MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(mid, 1, format!("v4_h_{mid}"))],
+            tokenizer_fingerprint: "tok".into(),
+            model_fingerprint: "mod".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            position_contract: "abs_rope_sw512".into(),
+            format_version: None,
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+
+        // 1. Clone allocates a fresh distinct writer_id so stale clones cannot spoof exemptions.
+        let mut w1 = PrefixKvCacheIndex::new();
+        let key_x = w1.insert(&mk_inp(1), "page_x", 64, 2, None).unwrap();
+        let key_a = w1.insert(&mk_inp(2), "page_a", 64, 2, None).unwrap();
+        let w1_stale_clone = w1.clone();
+        assert_ne!(
+            w1.writer_id(),
+            w1_stale_clone.writer_id(),
+            "PrefixKvCacheIndex::clone must allocate a fresh writer_id"
+        );
+        w1.save_to_store(&store).unwrap();
+
+        // 2. W1 evicts A + 3 other keys with tight max_tombstones = 1 -> horizon advances with W1's writer_id & gen.
+        w1.invalidate_memory_revision(1, 2, None);
+        for mid in [10i64, 11, 12] {
+            w1.record_memory_invalidation_tombstone(1, mid);
+        }
+        {
+            let snap = w1.snapshot_for_persist();
+            let _lock = store.acquire_page_store_lock().unwrap();
+            PrefixKvCacheIndex::persist_snapshot_locked(
+                &snap,
+                &store,
+                true,
+                MAX_PREFIX_INDEX_BYTES,
+                1,
+            )
+            .unwrap();
+        }
+        // Harmless unrelated W2 write must NOT break W1's same-writer horizon exemption for X!
+        let mut w2 = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        let key_w2 = w2.insert(&mk_inp(50), "page_w2", 64, 2, None).unwrap();
+        w2.save_to_store(&store).unwrap();
+
+        // Stale clone (fresh writer_id, obs < horizon) MUST NOT resurrect pruned A!
+        w1_stale_clone.save_to_store(&store).unwrap();
+        let after_stale = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert!(
+            after_stale.get_entry(&key_a).is_none(),
+            "stale clone must not resurrect pruned tombstone A"
+        );
+        assert!(
+            after_stale.get_entry(&key_w2).is_some(),
+            "W2's entry must survive stale clone save"
+        );
+
+        // W1's own un-evicted X survives because W1 matches horizon_writer_id & gen >= horizon_writer_generation!
+        let key_w1_new = w1.insert(&mk_inp(51), "page_w1_new", 64, 2, None).unwrap();
+        w1.save_to_store(&store).unwrap();
+        let after_w1 = PrefixKvCacheIndex::load_from_store(&store).unwrap();
+        assert!(
+            after_w1.get_entry(&key_x).is_some(),
+            "W1's own un-evicted X must survive same-writer horizon after harmless W2 write"
+        );
+        assert!(after_w1.get_entry(&key_w1_new).is_some());
+        assert!(after_w1.get_entry(&key_w2).is_some());
+
+        // 3. Horizon equality (`horizon == state.disk_revision`): freshly loaded/inserted entry
+        //    at obs == horizon MUST survive save (strict `<`, NOT `<=`)!
+        let ps_eq = MemoryPageStore::open(dir.path().join("pages_horizon_eq")).unwrap();
+        let mut w_eq = PrefixKvCacheIndex::new();
+        w_eq.record_memory_invalidation_tombstone(1, 200);
+        w_eq.record_memory_invalidation_tombstone(1, 201);
+        {
+            let snap = w_eq.snapshot_for_persist();
+            let _lock = ps_eq.acquire_page_store_lock().unwrap();
+            PrefixKvCacheIndex::persist_snapshot_locked(
+                &snap,
+                &ps_eq,
+                true,
+                MAX_PREFIX_INDEX_BYTES,
+                1,
+            )
+            .unwrap();
+        }
+        let mut loaded_eq = PrefixKvCacheIndex::load_from_store(&ps_eq).unwrap();
+        assert_eq!(
+            loaded_eq.state.tombstone_horizon_disk_revision, loaded_eq.state.disk_revision,
+            "horizon must equal disk_revision on single-save prune"
+        );
+        let key_at_eq = loaded_eq
+            .insert(&mk_inp(205), "page_at_eq", 64, 2, None)
+            .unwrap();
+        assert!(
+            !loaded_eq.has_external_tombstone_for_revisions_after(
+                next_prefix_writer_id(),
+                0,
+                loaded_eq.base_disk_revision(),
+                1,
+                &key_at_eq,
+                &[205]
+            ),
+            "headless job enqueued AT horizon == disk_revision must NOT be falsely rejected"
+        );
+        // Same-writer tombstone pruning with live `writer_generation` is exempted for unrelated
+        // in-flight headless jobs, while an external writer with `enqueued_disk_rev < horizon` is rejected!
+        assert!(
+            !loaded_eq.has_external_tombstone_for_revisions_after(
+                w_eq.writer_id(),
+                w_eq.persist_generation(),
+                0,
+                1,
+                &key_at_eq,
+                &[205]
+            ),
+            "same-writer horizon with live persist_generation must not reject own unrelated headless job"
+        );
+        assert!(
+            loaded_eq.has_external_tombstone_for_revisions_after(
+                next_prefix_writer_id(),
+                10,
+                0,
+                1,
+                &key_at_eq,
+                &[205]
+            ),
+            "external writer with enqueued_disk_rev < horizon must fail closed"
+        );
+        loaded_eq.save_to_store(&ps_eq).unwrap();
+        let reloaded_eq = PrefixKvCacheIndex::load_from_store(&ps_eq).unwrap();
+        assert_eq!(
+            reloaded_eq
+                .get_entry(&key_at_eq)
+                .map(|e| e.page_ref.as_str()),
+            Some("page_at_eq"),
+            "fresh entry at observed_disk_rev == horizon must persist cleanly"
+        );
+
+        // 4. `local_revocations_pruned_gen` fails closed instead of merging back pruned local revocations.
+        let ps_lp = MemoryPageStore::open(dir.path().join("pages_local_prune")).unwrap();
+        let mut wl1 = PrefixKvCacheIndex::new();
+        let key_evicted = wl1.insert(&mk_inp(301), "page_301", 64, 2, None).unwrap();
+        let key_kept = wl1.insert(&mk_inp(302), "page_302", 64, 2, None).unwrap();
+        wl1.save_to_store(&ps_lp).unwrap();
+        let mut wl2 = PrefixKvCacheIndex::load_from_store(&ps_lp).unwrap();
+        wl2.insert(&mk_inp(303), "page_303", 64, 2, None).unwrap();
+        wl2.save_to_store(&ps_lp).unwrap();
+        // Simulate wl1 evicting key_evicted and then pruning its local revocation map.
+        wl1.invalidate_memory_revision(1, 301, None);
+        wl1.local_revoked_prefix_keys.clear();
+        wl1.local_revoked_memories.clear();
+        wl1.local_revocations_pruned_gen = wl1.persist_generation;
+        wl1.save_to_store(&ps_lp).unwrap();
+        let reloaded_lp = PrefixKvCacheIndex::load_from_store(&ps_lp).unwrap();
+        assert!(
+            reloaded_lp.get_entry(&key_evicted).is_none(),
+            "pruned local revocation must fail closed and NEVER resurrect key_evicted from on_disk.entries"
+        );
+        assert!(reloaded_lp.get_entry(&key_kept).is_some());
+        assert!(reloaded_lp.state.tombstone_horizon_disk_revision >= 3);
+
+        // 5. Cross-process store lock prevents `evict_missing_catalog_ref` while publisher holds `_mindfall_pages.lock`.
+        let ps_ev = MemoryPageStore::open(dir.path().join("pages_evict_lock")).unwrap();
+        {
+            let mut cat = ps_ev.catalog.lock().unwrap();
+            cat.loaded = true;
+            cat.insert_entry(PageCatalogEntry {
+                page_ref: "in_flight_cross_proc".into(),
+                tenant_id: 1,
+                repo_id: 1,
+                memory_id: 777,
+                constituent_memory_ids: vec![777],
+                representation_kind: "mongrel_kv".into(),
+                quantization: "mixed_v2".into(),
+                hybrid_family: None,
+                is_composite: false,
+            });
+        }
+        // Hold exclusive OS lock on `_mindfall_pages.lock` as a separate handle/process would.
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(ps_ev.root().join("_mindfall_pages.lock"))
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        ps_ev.evict_missing_catalog_ref("in_flight_cross_proc");
+        assert!(
+            ps_ev
+                .catalog
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key("in_flight_cross_proc"),
+            "evict_missing_catalog_ref must skip eviction while cross-process store lock is held"
+        );
+        drop(lock_file);
+        // Once store lock is released and manifest is truly absent, eviction proceeds cleanly.
+        ps_ev.evict_missing_catalog_ref("in_flight_cross_proc");
+        assert!(
+            !ps_ev
+                .catalog
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key("in_flight_cross_proc"),
+            "evict_missing_catalog_ref must evict missing entry once store lock is free"
+        );
+
+        // 6. P1 #3 (`#3350`): `insert_with_class` preserves `local_revoked_memories` so a foreign
+        //    stale entry on disk referencing the same memory_id is NOT merged back, and the memory
+        //    tombstone persists while our fresh entry survives!
+        let ps_keep_tomb = MemoryPageStore::open(dir.path().join("pages_keep_mem_tomb")).unwrap();
+        let mut wk1 = PrefixKvCacheIndex::new();
+        let key_old_1 = wk1.insert(&mk_inp(401), "p_401_old", 64, 2, None).unwrap();
+        wk1.save_to_store(&ps_keep_tomb).unwrap();
+
+        // Peer writes a DIFFERENT prefix key `key_foreign_stale` also referencing memory 401.
+        let mut wk2 = PrefixKvCacheIndex::load_from_store(&ps_keep_tomb).unwrap();
+        let inp_foreign_401 = MongrelKvPrefixKeyInput {
+            ordered_revisions: vec![(401, 1, "foreign_stale_401".into())],
+            ..mk_inp(401)
+        };
+        let key_foreign_stale = wk2
+            .insert(&inp_foreign_401, "p_401_foreign_stale", 64, 2, None)
+            .unwrap();
+        wk2.save_to_store(&ps_keep_tomb).unwrap();
+
+        // wk1 invalidates memory 401 AND immediately inserts fresh C(mem=401, new hash) BEFORE saving!
+        assert_eq!(wk1.invalidate_memory_revision(1, 401, None), 1);
+        let inp_fresh_401 = MongrelKvPrefixKeyInput {
+            ordered_revisions: vec![(401, 2, "fresh_c_401".into())],
+            ..mk_inp(401)
+        };
+        let key_fresh_401 = wk1
+            .insert(&inp_fresh_401, "p_401_fresh_c", 64, 2, None)
+            .unwrap();
+        wk1.save_to_store(&ps_keep_tomb).unwrap();
+
+        let reloaded_keep = PrefixKvCacheIndex::load_from_store(&ps_keep_tomb).unwrap();
+        assert!(reloaded_keep.get_entry(&key_old_1).is_none());
+        assert!(
+            reloaded_keep.get_entry(&key_foreign_stale).is_none(),
+            "preserving local_revoked_memories on insert must suppress foreign stale entry referencing memory 401"
+        );
+        assert_eq!(
+            reloaded_keep
+                .get_entry(&key_fresh_401)
+                .map(|e| e.page_ref.as_str()),
+            Some("p_401_fresh_c"),
+            "fresh C inserted after local memory invalidation must persist cleanly"
+        );
+        assert!(
+            reloaded_keep.state.revoked_memories.contains_key("1:401"),
+            "memory tombstone 1:401 must still be durably persisted on disk"
+        );
+    }
+
+    #[test]
+    fn milestone_b_v6_persisted_local_revocations_never_replay_after_external_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk_inp = |mid: i64, rev: i64, tag: &str| MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(mid, rev, tag.into())],
+            tokenizer_fingerprint: "tok_fp".into(),
+            model_fingerprint: "model_fp".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            position_contract: "zero_based_v1".into(),
+            format_version: Some(MONGREL_KV_VERSION_V2),
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+
+        // 1. P1-1 (`#3356`): W2's legitimate post-tombstone readmission D MUST survive W1's
+        //    subsequent unrelated save even though W2 reset on_disk.last_writer_id!
+        let ps1 = MemoryPageStore::open(dir.path().join("pages_p1_1")).unwrap();
+        let mut w1 = PrefixKvCacheIndex::new();
+        let key_a = w1
+            .insert(&mk_inp(501, 1, "a_old"), "p_501_a", 64, 2, None)
+            .unwrap();
+        w1.save_to_store(&ps1).unwrap();
+        assert_eq!(w1.invalidate_memory_revision(1, 501, None), 1);
+        w1.save_to_store(&ps1).unwrap();
+        let tomb_after_w1 = PrefixKvCacheIndex::load_from_store(&ps1)
+            .unwrap()
+            .state
+            .revoked_memories
+            .get("1:501")
+            .copied()
+            .expect("W1 tombstone persisted");
+        assert_eq!(tomb_after_w1.disk_revision, 2);
+
+        // W2 loads disk_rev = 2 and legitimately readmits D(mem=501, rev=2).
+        let mut w2 = PrefixKvCacheIndex::load_from_store(&ps1).unwrap();
+        let key_d = w2
+            .insert(&mk_inp(501, 2, "d_readmit"), "p_501_d", 64, 2, None)
+            .unwrap();
+        w2.save_to_store(&ps1).unwrap();
+
+        // W1 inserts unrelated E(mem=502) and saves; already-persisted local revocation of 501
+        // MUST NOT drop W2's D or re-stamp tombstone 1:501 to disk_rev = 4!
+        let key_e = w1
+            .insert(&mk_inp(502, 1, "e_other"), "p_502_e", 64, 2, None)
+            .unwrap();
+        w1.save_to_store(&ps1).unwrap();
+
+        let disk1 = PrefixKvCacheIndex::load_from_store(&ps1).unwrap();
+        assert!(disk1.get_entry(&key_a).is_none());
+        assert_eq!(
+            disk1.get_entry(&key_d).map(|e| e.page_ref.as_str()),
+            Some("p_501_d"),
+            "W2's post-tombstone readmission D must survive W1's subsequent unrelated save"
+        );
+        assert_eq!(
+            disk1.get_entry(&key_e).map(|e| e.page_ref.as_str()),
+            Some("p_502_e")
+        );
+        assert_eq!(
+            disk1
+                .state
+                .revoked_memories
+                .get("1:501")
+                .map(|t| t.disk_revision),
+            Some(2),
+            "already-persisted tombstone 1:501 must NOT be re-stamped to a newer disk_revision"
+        );
+
+        // 2. P1-2 (`#3356`): Newer external watcher tombstone MUST survive W1's already-persisted
+        //    local revocation so a 2nd unreconciled save by W1 NEVER resurrects watcher-revoked C!
+        let ps2 = MemoryPageStore::open(dir.path().join("pages_p1_2")).unwrap();
+        let mut w1b = PrefixKvCacheIndex::new();
+        w1b.insert(&mk_inp(601, 1, "old_601"), "p_601_old", 64, 2, None)
+            .unwrap();
+        w1b.save_to_store(&ps2).unwrap();
+        assert_eq!(w1b.invalidate_memory_revision(1, 601, None), 1);
+        let key_c = w1b
+            .insert(&mk_inp(601, 2, "c_601"), "p_601_c", 64, 2, None)
+            .unwrap();
+        w1b.save_to_store(&ps2).unwrap();
+
+        // External watcher revokes memory 601 on disk.
+        assert_eq!(invalidate_sync_report_kv_cache(&ps2, 1, &[601]).unwrap(), 1);
+        let watcher_tomb = PrefixKvCacheIndex::load_from_store(&ps2)
+            .unwrap()
+            .state
+            .revoked_memories
+            .get("1:601")
+            .copied()
+            .expect("watcher tombstone");
+        assert_ne!(watcher_tomb.writer_id, w1b.writer_id());
+
+        // W1 (unreconciled!) performs save #1 and save #2 with unrelated entries F and G.
+        let key_f = w1b
+            .insert(&mk_inp(602, 1, "f_602"), "p_602_f", 64, 2, None)
+            .unwrap();
+        w1b.save_to_store(&ps2).unwrap();
+        let after_save1 = PrefixKvCacheIndex::load_from_store(&ps2).unwrap();
+        assert!(after_save1.get_entry(&key_c).is_none());
+        assert_eq!(
+            after_save1.state.revoked_memories.get("1:601").copied(),
+            Some(watcher_tomb),
+            "W1 save #1 must preserve the newer watcher tombstone verbatim"
+        );
+
+        let key_g = w1b
+            .insert(&mk_inp(603, 1, "g_603"), "p_603_g", 64, 2, None)
+            .unwrap();
+        w1b.save_to_store(&ps2).unwrap();
+        let after_save2 = PrefixKvCacheIndex::load_from_store(&ps2).unwrap();
+        assert!(
+            after_save2.get_entry(&key_c).is_none(),
+            "W1 save #2 must NEVER resurrect watcher-revoked entry C"
+        );
+        assert!(after_save2.get_entry(&key_f).is_some());
+        assert!(after_save2.get_entry(&key_g).is_some());
+
+        // 3. Unpersisted local revocation + local reinsert H racing with a concurrent watcher
+        //    tombstone must preserve foreign barrier (writer_id=0) so W1 save #2 cannot resurrect H.
+        let ps3 = MemoryPageStore::open(dir.path().join("pages_p1_2_concurrent")).unwrap();
+        let mut w1c = PrefixKvCacheIndex::new();
+        w1c.insert(&mk_inp(701, 1, "old_701"), "p_701_old", 64, 2, None)
+            .unwrap();
+        w1c.save_to_store(&ps3).unwrap();
+        // Watcher revokes 701 on disk while W1 is unreconciled.
+        assert_eq!(invalidate_sync_report_kv_cache(&ps3, 1, &[701]).unwrap(), 1);
+        // W1 locally revokes 701 (unpersisted!) AND reinserts H(701) before saving.
+        assert_eq!(w1c.invalidate_memory_revision(1, 701, None), 1);
+        let key_h = w1c
+            .insert(&mk_inp(701, 2, "h_701"), "p_701_h", 64, 2, None)
+            .unwrap();
+        w1c.save_to_store(&ps3).unwrap();
+        let key_j = w1c
+            .insert(&mk_inp(702, 1, "j_702"), "p_702_j", 64, 2, None)
+            .unwrap();
+        w1c.save_to_store(&ps3).unwrap();
+        let after_c2 = PrefixKvCacheIndex::load_from_store(&ps3).unwrap();
+        assert!(
+            after_c2.get_entry(&key_h).is_none(),
+            "concurrent unpersisted local revocation + reinsert must never defeat watcher tombstone on save #2"
+        );
+        assert!(after_c2.get_entry(&key_j).is_some());
+    }
+
+    #[test]
+    fn milestone_b_v7_stale_snapshot_across_foreign_write_and_per_store_persisted_gen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk_inp = |mid: i64, rev: i64, tag: &str| MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(mid, rev, tag.into())],
+            tokenizer_fingerprint: "tok_fp".into(),
+            model_fingerprint: "model_fp".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            position_contract: "zero_based_v1".into(),
+            format_version: Some(MONGREL_KV_VERSION_V2),
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+
+        // 1. P1-1 (`#3360`): Stale snapshot S5 captured before persisted S6 MUST be rejected even
+        //    after an intervening foreign write W2 overwrites `on_disk.last_writer_id`!
+        let ps1 = MemoryPageStore::open(dir.path().join("pages_v7_stale_foreign")).unwrap();
+        let inp_k = mk_inp(801, 1, "same_k");
+        let mut w1 = PrefixKvCacheIndex::new();
+        let key_k = w1.insert(&inp_k, "page_k_old_a", 64, 2, None).unwrap();
+        let stale_snap_s5 = w1.snapshot_for_persist();
+        // Advance W1 to K -> B and persist S6.
+        w1.insert(&inp_k, "page_k_new_b", 64, 2, None).unwrap();
+        let fresh_snap_s6 = w1.snapshot_for_persist();
+        PrefixKvCacheIndex::save_snapshot_to_store(&fresh_snap_s6, &ps1).unwrap();
+        // Intervening foreign write W2 saves unrelated U (resetting on_disk.last_writer_id = W2).
+        let mut w2 = PrefixKvCacheIndex::load_from_store(&ps1).unwrap();
+        let key_u = w2
+            .insert(&mk_inp(802, 1, "u_foreign"), "page_u", 64, 2, None)
+            .unwrap();
+        w2.save_to_store(&ps1).unwrap();
+        // Out-of-order stale S5 MUST be rejected and NEVER overwrite K -> B with obsolete K -> A!
+        let err = PrefixKvCacheIndex::save_snapshot_to_store(&stale_snap_s5, &ps1).expect_err(
+            "stale W1 snapshot S5 must be rejected even after intervening foreign write W2",
+        );
+        assert!(matches!(err, MindfallError::Validation(_)));
+        let disk1 = PrefixKvCacheIndex::load_from_store(&ps1).unwrap();
+        assert_eq!(
+            disk1.get_entry(&key_k).map(|e| e.page_ref.as_str()),
+            Some("page_k_new_b"),
+            "K -> B must survive rejected stale snapshot S5"
+        );
+        assert_eq!(
+            disk1.get_entry(&key_u).map(|e| e.page_ref.as_str()),
+            Some("page_u")
+        );
+
+        // 2. P1-2 (`#3360` + `#3361`): Per-store persisted-gen tracking isolates distinct stores X
+        //    and Y while `Clone` preserves X's persisted-gen so already-persisted revocations do
+        //    NOT replay onto X.
+        let ps_x = MemoryPageStore::open(dir.path().join("pages_v7_store_x")).unwrap();
+        let ps_y = MemoryPageStore::open(dir.path().join("pages_v7_store_y")).unwrap();
+        let inp_m = mk_inp(810, 1, "m_old");
+        let mut wm = PrefixKvCacheIndex::new();
+        let key_m = wm.insert(&inp_m, "page_m_old", 64, 2, None).unwrap();
+        wm.save_to_store(&ps_x).unwrap();
+        wm.save_to_store(&ps_y).unwrap();
+
+        // Invalidate 810 on `wm` and persist ONLY to store X first.
+        assert_eq!(wm.invalidate_memory_revision(1, 810, None), 1);
+        wm.save_to_store(&ps_x).unwrap();
+        assert!(PrefixKvCacheIndex::load_from_store(&ps_x)
+            .unwrap()
+            .get_entry(&key_m)
+            .is_none());
+
+        // Saving `wm` to DIFFERENT store Y MUST NOT treat X's persist as covering Y:
+        // stale `page_m_old` on Y MUST be evicted and tombstoned!
+        wm.save_to_store(&ps_y).unwrap();
+        let disk_y = PrefixKvCacheIndex::load_from_store(&ps_y).unwrap();
+        assert!(
+            disk_y.get_entry(&key_m).is_none(),
+            "persisting invalidation to store X must NOT mask invalidating stale entry on store Y"
+        );
+        assert!(
+            disk_y.state.revoked_memories.contains_key("1:810"),
+            "store Y must receive durable tombstone 1:810"
+        );
+
+        // Meanwhile on X, peer W2 legitimately readmits D(810), and a clone of `wm` saves
+        // unrelated Z to X -> `Clone` preserves per-store persisted-gen for X, so D survives!
+        let mut wx2 = PrefixKvCacheIndex::load_from_store(&ps_x).unwrap();
+        let key_d = wx2
+            .insert(&mk_inp(810, 2, "d_readmit"), "page_m_readmit", 64, 2, None)
+            .unwrap();
+        wx2.save_to_store(&ps_x).unwrap();
+
+        let mut wm_clone = wm.clone();
+        let key_z = wm_clone
+            .insert(&mk_inp(811, 1, "z_other"), "page_z", 64, 2, None)
+            .unwrap();
+        wm_clone.save_to_store(&ps_x).unwrap();
+
+        let disk_x = PrefixKvCacheIndex::load_from_store(&ps_x).unwrap();
+        assert_eq!(
+            disk_x.get_entry(&key_d).map(|e| e.page_ref.as_str()),
+            Some("page_m_readmit"),
+            "cloned handle must NOT replay already-persisted local revocation onto store X"
+        );
+        assert_eq!(
+            disk_x.get_entry(&key_z).map(|e| e.page_ref.as_str()),
+            Some("page_z")
+        );
+    }
+
+    #[test]
+    fn milestone_b_v8_gen0_replay_cross_store_obs_rev_seq_guarded_rollback_and_same_store_warm_eviction(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mk_inp = |mid: i64, rev: i64, tag: &str| MongrelKvPrefixKeyInput {
+            tenant_id: 1,
+            repo_id: 1,
+            snapshot_epoch: 1,
+            policy_generation: 1,
+            ordered_revisions: vec![(mid, rev, tag.into())],
+            tokenizer_fingerprint: "tok_fp".into(),
+            model_fingerprint: "model_fp".into(),
+            adapter_fingerprint: None,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            position_contract: "zero_based_v1".into(),
+            format_version: Some(MONGREL_KV_VERSION_V2),
+            layer_quants: None,
+            system_prompt_sha256: None,
+        };
+
+        // 1. P1-1 (`#3364`): Persisted generation 0 (`Some(0)`) MUST NOT conflate with absent
+        //    destination (`None`) — replaying S0 after W2 updates K -> B MUST fail closed!
+        let ps0 = MemoryPageStore::open(dir.path().join("pages_v8_gen0")).unwrap();
+        let inp_k = mk_inp(900, 1, "gen0_k");
+        let mut seed0 = PrefixKvCacheIndex::new();
+        let key_k = seed0.insert(&inp_k, "page_k_a", 64, 2, None).unwrap();
+        seed0.save_to_store(&ps0).unwrap();
+
+        let w1 = PrefixKvCacheIndex::load_from_store(&ps0).unwrap();
+        assert_eq!(w1.persist_generation(), 0);
+        let snap_s0 = w1.snapshot_for_persist();
+        PrefixKvCacheIndex::save_snapshot_to_store(&snap_s0, &ps0).unwrap();
+
+        let mut w2 = PrefixKvCacheIndex::load_from_store(&ps0).unwrap();
+        w2.insert(&inp_k, "page_k_b", 64, 2, None).unwrap();
+        w2.save_to_store(&ps0).unwrap();
+
+        let replay_err = PrefixKvCacheIndex::save_snapshot_to_store(&snap_s0, &ps0)
+            .expect_err("replaying gen-0 snapshot S0 after W2 updated K -> B must fail closed");
+        assert!(matches!(replay_err, MindfallError::Validation(_)));
+        assert_eq!(
+            PrefixKvCacheIndex::load_from_store(&ps0)
+                .unwrap()
+                .get_entry(&key_k)
+                .map(|e| e.page_ref.as_str()),
+            Some("page_k_b"),
+            "K -> B must survive rejected gen-0 replay S0"
+        );
+
+        // 2. P1-2 (`#3364`): Loading from store X at disk_rev = 10 and saving to store Y where
+        //    watcher invalidated A at disk_rev = 2 MUST treat observed_disk_rev as 0 fail-closed!
+        let ps_x = MemoryPageStore::open(dir.path().join("pages_v8_cross_x")).unwrap();
+        let ps_y = MemoryPageStore::open(dir.path().join("pages_v8_cross_y")).unwrap();
+        let inp_a = mk_inp(901, 1, "cross_a");
+        let mut wx_seed = PrefixKvCacheIndex::new();
+        let key_a = wx_seed.insert(&inp_a, "page_a_901", 64, 2, None).unwrap();
+        wx_seed.save_to_store(&ps_x).unwrap();
+        for step in 2..=10i64 {
+            wx_seed
+                .insert(
+                    &mk_inp(9000 + step, 1, "pad"),
+                    format!("page_pad_{step}"),
+                    64,
+                    2,
+                    None,
+                )
+                .unwrap();
+            wx_seed.save_to_store(&ps_x).unwrap();
+        }
+        let wx_loaded = PrefixKvCacheIndex::load_from_store(&ps_x).unwrap();
+        assert_eq!(wx_loaded.reconciled_disk_revision(), 10);
+        assert_eq!(wx_loaded.entry_observed_disk_rev(&key_a), Some(10));
+
+        let mut wy_seed = PrefixKvCacheIndex::new();
+        wy_seed.insert(&inp_a, "page_a_901", 64, 2, None).unwrap();
+        wy_seed.save_to_store(&ps_y).unwrap(); // disk_rev = 1
+        assert_eq!(
+            invalidate_sync_report_kv_cache(&ps_y, 1, &[901]).unwrap(),
+            1
+        ); // disk_rev = 2!
+
+        wx_loaded.save_to_store(&ps_y).unwrap();
+        assert!(
+            PrefixKvCacheIndex::load_from_store(&ps_y)
+                .unwrap()
+                .get_entry(&key_a)
+                .is_none(),
+            "cross-store save from X(rev=10) to Y(tombstone rev=2) must NOT resurrect A on Y"
+        );
+
+        // 3. P1-3 (`#3364`): `apply_entry_rollback` guarded by `inserted_seq` must NOT undo a
+        //    concurrent invalidation or clear its local revocation!
+        let inp_rb = mk_inp(902, 1, "seq_rb");
+        let mut idx_rb = PrefixKvCacheIndex::new();
+        let key_rb = idx_rb
+            .insert(&inp_rb, "page_prior_902", 64, 2, None)
+            .unwrap();
+        let mut tok = idx_rb.capture_entry_rollback(&key_rb);
+        idx_rb.insert(&inp_rb, "page_new_902", 64, 2, None).unwrap();
+        tok.set_inserted_state(
+            idx_rb.entry_inserted_seq(&key_rb).unwrap(),
+            idx_rb.origin_store_root(),
+        );
+        // Concurrent invalidation evicts key_rb and records local revocation before rollback runs.
+        assert_eq!(idx_rb.invalidate_memory_revision(1, 902, None), 1);
+        assert!(
+            !idx_rb.apply_entry_rollback(tok),
+            "stale rollback must return false after concurrent invalidation"
+        );
+        assert!(
+            idx_rb.get_entry(&key_rb).is_none(),
+            "stale rollback must NOT resurrect concurrently invalidated entry"
+        );
+        assert!(
+            idx_rb.local_revoked_prefix_keys.contains_key(&key_rb),
+            "stale rollback must NOT erase concurrent local revocation"
+        );
+
+        // 3b. P1-1 / P1-2 / P1-3 / P1-4 (`#3369`): Cross-store origin binding, no foreign
+        //     tombstone namespace import into empty/existing Y, eff_reconciled_rev == 0 cross-store,
+        //     and origin_store_root guard on apply_entry_rollback.
+        let ps_v9_x = MemoryPageStore::open(dir.path().join("pages_v9_x")).unwrap();
+        let ps_v9_y_empty = MemoryPageStore::open(dir.path().join("pages_v9_y_empty")).unwrap();
+        let ps_v9_y_tomb = MemoryPageStore::open(dir.path().join("pages_v9_y_tomb")).unwrap();
+        let mut vx = PrefixKvCacheIndex::new();
+        assert_eq!(vx.effective_stamp_rev_for_store(&ps_v9_x, 0), 0);
+        assert_eq!(
+            vx.origin_store_root().as_deref(),
+            Some(ps_v9_x.canonical_root()),
+            "effective_stamp_rev_for_store must bind origin_store_root even when rev == 0"
+        );
+        let inp_v9 = mk_inp(950, 1, "v9_950");
+        let key_v9 = vx.insert(&inp_v9, "p_v9_950", 64, 2, None).unwrap();
+        vx.save_to_store(&ps_v9_x).unwrap();
+        // Record memory tombstone (`1:950`), prefix-key tombstone (`key_v9`), AND a nonzero
+        // `tombstone_horizon_disk_revision` on X so X has high-revision tombstones/horizon in its
+        // own namespace.
+        let inp_v9_pk = mk_inp(949, 1, "v9_949");
+        let key_v9_pk = vx.insert(&inp_v9_pk, "p_v9_949", 64, 2, None).unwrap();
+        vx.save_to_store(&ps_v9_x).unwrap();
+        for step in 2..=8i64 {
+            vx.insert(
+                &mk_inp(9500 + step, 1, "p"),
+                format!("p_pad_{step}"),
+                64,
+                2,
+                None,
+            )
+            .unwrap();
+            vx.save_to_store(&ps_v9_x).unwrap();
+        }
+        assert_eq!(
+            invalidate_sync_report_kv_cache(&ps_v9_x, 1, &[950]).unwrap(),
+            1
+        ); // X disk_rev = 10!
+        let mut vx_loaded = PrefixKvCacheIndex::load_from_store(&ps_v9_x).unwrap();
+        // Also simulate a pruned horizon + prefix-key tombstone in X's loaded state.
+        vx_loaded.state.tombstone_horizon_disk_revision = 9;
+        vx_loaded.state.revoked_prefix_keys.insert(
+            key_v9_pk.clone(),
+            PrefixTombstone {
+                disk_revision: 10,
+                writer_id: vx_loaded.writer_id(),
+                writer_generation: 1,
+            },
+        );
+        assert_eq!(vx_loaded.reconciled_disk_revision(), 10);
+        assert!(vx_loaded.state.revoked_memories.contains_key("1:950"));
+
+        // P1-3 (empty Y): saving X-loaded index to empty Y MUST NOT import X's rev-10 memory
+        // tombstone, prefix-key tombstone, or nonzero horizon!
+        vx_loaded.save_to_store(&ps_v9_y_empty).unwrap();
+        let disk_y_empty = PrefixKvCacheIndex::load_from_store(&ps_v9_y_empty).unwrap();
+        assert!(
+            disk_y_empty.state.revoked_memories.is_empty(),
+            "cross-store save to empty Y must NOT import X's rev-10 memory tombstones"
+        );
+        assert!(
+            disk_y_empty.state.revoked_prefix_keys.is_empty(),
+            "cross-store save to empty Y must NOT import X's rev-10 prefix-key tombstones"
+        );
+        assert_eq!(
+            disk_y_empty.state.tombstone_horizon_disk_revision, 0,
+            "cross-store save to empty Y must NOT import X's nonzero tombstone horizon"
+        );
+
+        // P1-2 + P1-3 (existing Y with watcher rev-2 tombstone): X (reconciled_disk_rev = 10)
+        // with an unpersisted local revocation + reinsert of 951 MUST NOT overwrite Y's rev-2
+        // watcher tombstone with X's own writer_id AND must NOT import X's `1:950` / `key_v9_pk`
+        // tombstones or nonzero horizon into existing Y!
+        let inp_951 = mk_inp(951, 1, "v9_951");
+        let mut vy = PrefixKvCacheIndex::new();
+        vy.insert(&inp_951, "p_y_951", 64, 2, None).unwrap();
+        vy.save_to_store(&ps_v9_y_tomb).unwrap(); // Y disk_rev = 1
+        assert_eq!(
+            invalidate_sync_report_kv_cache(&ps_v9_y_tomb, 1, &[951]).unwrap(),
+            1
+        ); // Y disk_rev = 2
+
+        vx_loaded
+            .insert(&inp_951, "p_x_951_old", 64, 2, None)
+            .unwrap();
+        assert_eq!(vx_loaded.invalidate_memory_revision(1, 951, None), 1);
+        let key_951_new = vx_loaded
+            .insert(&mk_inp(951, 2, "v9_951_new"), "p_x_951_new", 64, 2, None)
+            .unwrap();
+        vx_loaded.save_to_store(&ps_v9_y_tomb).unwrap(); // Save #1 onto Y
+        let y_after_s1 = PrefixKvCacheIndex::load_from_store(&ps_v9_y_tomb).unwrap();
+        assert!(
+            !y_after_s1.state.revoked_memories.contains_key("1:950"),
+            "cross-store save to existing Y must NOT import X's rev-10 memory tombstone 1:950"
+        );
+        assert!(
+            !y_after_s1
+                .state
+                .revoked_prefix_keys
+                .contains_key(&key_v9_pk),
+            "cross-store save to existing Y must NOT import X's rev-10 prefix-key tombstone"
+        );
+        assert_eq!(
+            y_after_s1.state.tombstone_horizon_disk_revision, 0,
+            "cross-store save to existing Y must NOT import X's nonzero tombstone horizon"
+        );
+        let y_tomb = y_after_s1
+            .state
+            .revoked_memories
+            .get("1:951")
+            .copied()
+            .expect("Y tombstone 1:951");
+        assert_eq!(
+            y_tomb.writer_id, 0,
+            "cross-store save with foreign reconciled_disk_rev=10 must preserve writer_id=0 over Y's rev-2 watcher tombstone"
+        );
+        // Save #2 onto Y must NOT resurrect p_x_951_new!
+        vx_loaded
+            .insert(&mk_inp(952, 1, "v9_952"), "p_x_952", 64, 2, None)
+            .unwrap();
+        vx_loaded.save_to_store(&ps_v9_y_tomb).unwrap();
+        assert!(
+            PrefixKvCacheIndex::load_from_store(&ps_v9_y_tomb)
+                .unwrap()
+                .get_entry(&key_951_new)
+                .is_none(),
+            "cross-store save #2 must NEVER resurrect entry defeated by Y's watcher tombstone"
+        );
+
+        // `#3372` P1: Cross-store `reconcile_from_store(&Y)` -> `save_to_store(&Y)` MUST replace
+        // X's `state.revoked_*` and `tombstone_horizon_*` with Y's state so saving after rebinding
+        // `origin_store_root` to Y NEVER imports X's `1:950` / `key_v9_pk` / horizon into Y!
+        let ps_v9_y_rec = MemoryPageStore::open(dir.path().join("pages_v9_y_rec")).unwrap();
+        let mut vy_rec_seed = PrefixKvCacheIndex::new();
+        vy_rec_seed
+            .insert(&mk_inp(953, 1, "y_rec_953"), "p_y_rec_953", 64, 2, None)
+            .unwrap();
+        vy_rec_seed.save_to_store(&ps_v9_y_rec).unwrap(); // Y disk_rev = 1, 0 tombstones
+        let mut vx_reconcile = PrefixKvCacheIndex::load_from_store(&ps_v9_x).unwrap();
+        vx_reconcile.state.tombstone_horizon_disk_revision = 9;
+        vx_reconcile.state.revoked_prefix_keys.insert(
+            key_v9_pk.clone(),
+            PrefixTombstone {
+                disk_revision: 10,
+                writer_id: vx_reconcile.writer_id(),
+                writer_generation: 1,
+            },
+        );
+        vx_reconcile.reconcile_from_store(&ps_v9_y_rec).unwrap();
+        assert_eq!(
+            vx_reconcile.origin_store_root().as_deref(),
+            Some(ps_v9_y_rec.canonical_root())
+        );
+        assert!(!vx_reconcile.state.revoked_memories.contains_key("1:950"));
+        assert!(!vx_reconcile
+            .state
+            .revoked_prefix_keys
+            .contains_key(&key_v9_pk));
+        assert_eq!(vx_reconcile.state.tombstone_horizon_disk_revision, 0);
+        vx_reconcile
+            .insert(&mk_inp(954, 1, "after_rec"), "p_after_rec", 64, 2, None)
+            .unwrap();
+        vx_reconcile.save_to_store(&ps_v9_y_rec).unwrap();
+        let y_rec_disk = PrefixKvCacheIndex::load_from_store(&ps_v9_y_rec).unwrap();
+        assert!(
+            !y_rec_disk.state.revoked_memories.contains_key("1:950"),
+            "reconcile_from_store(&Y) -> save_to_store(&Y) must NEVER import X's rev-10 tombstone 1:950"
+        );
+        assert!(!y_rec_disk
+            .state
+            .revoked_prefix_keys
+            .contains_key(&key_v9_pk));
+        assert_eq!(y_rec_disk.state.tombstone_horizon_disk_revision, 0);
+
+        // `#3372` P2: Warm-hit binding from `None` in `evict_key_if_superseded_by_disk` binds
+        // `origin_store_root` before promoting `observed_disk_rev` and refuses cross-store promotion!
+        let mut idx_bind = PrefixKvCacheIndex::new();
+        assert!(idx_bind.origin_store_root().is_none());
+        let key_bind = idx_bind
+            .insert(&mk_inp(955, 1, "bind_955"), "p_bind_955", 64, 2, None)
+            .unwrap();
+        let disk_x_10 = PrefixKvCacheIndex::load_from_store(&ps_v9_x).unwrap();
+        assert!(!idx_bind.evict_key_if_superseded_by_disk(&key_bind, &disk_x_10, None));
+        assert_eq!(
+            idx_bind.origin_store_root().as_deref(),
+            Some(ps_v9_x.canonical_root()),
+            "warm check from None must bind origin_store_root to X before promoting observed_disk_rev"
+        );
+        assert_eq!(idx_bind.entry_observed_disk_rev(&key_bind), Some(10));
+        // Now check against a DIFFERENT store Y (disk_rev = 12) -> cross-store must NOT promote!
+        let mut disk_y_12 = PrefixKvCacheIndex::load_from_store(&ps_v9_y_rec).unwrap();
+        disk_y_12.state.disk_revision = 12;
+        assert!(!idx_bind.evict_key_if_superseded_by_disk(&key_bind, &disk_y_12, None));
+        assert_eq!(
+            idx_bind.entry_observed_disk_rev(&key_bind),
+            Some(10),
+            "cross-store warm check must NOT promote observed_disk_rev from foreign store Y"
+        );
+
+        // `#3372` P2 / P1-4: `apply_entry_rollback` refuses restoring an actual prior entry when
+        // `origin_store_root` changed!
+        let mut idx_root_rb = PrefixKvCacheIndex::new();
+        idx_root_rb.origin_store_root = Some(ps_v9_x.canonical_root().to_path_buf());
+        idx_root_rb
+            .insert_with_class_and_disk_rev(
+                &inp_v9,
+                "p_v9_prior_foreign",
+                64,
+                2,
+                PrefixObservationClass::PersistentWorkspace,
+                None,
+                10,
+            )
+            .unwrap();
+        let mut tok_orig = idx_root_rb.capture_entry_rollback(&key_v9);
+        idx_root_rb.insert(&inp_v9, "p_v9_re", 64, 2, None).unwrap();
+        tok_orig.set_inserted_state(
+            idx_root_rb.entry_inserted_seq(&key_v9).unwrap(),
+            idx_root_rb.origin_store_root(),
+        );
+        idx_root_rb.origin_store_root = Some(ps_v9_y_tomb.canonical_root().to_path_buf());
+        assert!(
+            !idx_root_rb.apply_entry_rollback(tok_orig),
+            "apply_entry_rollback must reject rollback when origin_store_root changed"
+        );
+        assert_eq!(
+            idx_root_rb.get_entry(&key_v9).map(|e| e.page_ref.as_str()),
+            Some("p_v9_re"),
+            "changed-root rollback must NOT restore prior foreign-observed entry p_v9_prior_foreign"
+        );
+
+        // 4. P1-4 (`#3364`): Same-store verified warm hit (`cache_hit == true` + populated
+        //    `decoded_cache`) with `observed_disk_rev = 1` and live `reconciled_disk_revision = 2`
+        //    MUST be evicted fail-closed on a rev-2 watcher tombstone!
+        let ps_same = MemoryPageStore::open(dir.path().join("pages_v8_same_warm")).unwrap();
+        let raw_903 = b"same store warm hit payload 903".to_vec();
+        let geom = BoltKvGeometry::nemotron_bolt_e4b();
+        let n_el = 2usize * geom.global_nkv * geom.global_head_dim;
+        let mut layers_903 = Vec::new();
+        for (lid, q) in [
+            (5u16, KvQuantKind::Int4Group32),
+            (11, KvQuantKind::Int4Group32),
+            (17, KvQuantKind::Int4Group32),
+            (23, KvQuantKind::Int8Group32),
+        ] {
+            let kv = vec![0.25f32; n_el];
+            let (k_data, k_scales_f16) = quantize_tensor_to_mongrel_kv(&kv, q).unwrap();
+            let (v_data, v_scales_f16) = quantize_tensor_to_mongrel_kv(&kv, q).unwrap();
+            layers_903.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: geom.global_head_dim as u16,
+                is_global: true,
+                quant: Some(q),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let lat_903 = encode_mongrel_kv_blob_v2(&MongrelKvPageBlob {
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: 2,
+            n_kv_heads: geom.global_nkv as u16,
+            is_mixed_v2: true,
+            layers: layers_903,
+        })
+        .unwrap();
+        let man_903 = MemoryPageManifest {
+            memory_id: 903,
+            revision_id: 1_000,
+            parent_id: None,
+            lineage_id: 903,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1_000,
+            valid_to_ts: crate::schema::VALID_OPEN_END,
+            content_hash: sha256_bytes_hex(&raw_903),
+            source_byte_ranges: vec![(0, raw_903.len())],
+            tokenizer_fingerprint: "tok_fp".into(),
+            token_ids: Vec::new(),
+            byte_token_map: Vec::new(),
+            embedder_fingerprint: String::new(),
+            representation_kind: "mongrel_kv".into(),
+            model_fingerprint: "model_fp".into(),
+            adapter_fingerprint: None,
+            layer_set: vec![5, 11, 17, 23],
+            shape: vec![4, 2, geom.global_nkv],
+            dtype: "mixed_v2".into(),
+            quantization: "mixed_v2".into(),
+            position_contract: "zero_based_v1".into(),
+            payload_reference: "page_warm_903".into(),
+            checksum: compute_combined_checksum(&raw_903, Some(&lat_903)),
+            manifest_hmac_hex: None,
+            manifest_schema: None,
+            ordered_revisions: Vec::new(),
+            prefix_token_sha256: None,
+            n_pos: None,
+            tmax: None,
+            enable_thinking: None,
+            separator: None,
+            family: None,
+            question_sha256: None,
+            system_prompt_sha256: None,
+            chunk_spans: Vec::new(),
+            rank0_chunk_id: None,
+            chunk_layout_unknown: false,
+            constituent_memory_ids: Vec::new(),
+            captured_token_origin: None,
+        };
+        ps_same
+            .stage_and_publish(
+                &man_903,
+                &PagePayload {
+                    raw_bytes: raw_903,
+                    latent_blob: Some(lat_903),
+                },
+            )
+            .unwrap();
+        let mut s_seed = PrefixKvCacheIndex::new();
+        s_seed
+            .insert(&mk_inp(903, 1_000, "seed903"), "page_warm_903", 64, 2, None)
+            .unwrap();
+        s_seed.save_to_store(&ps_same).unwrap(); // disk_rev = 1
+
+        let mut sess_same =
+            MongrelKvPageSession::new(WorkingSetBudget::default(), 128, 1_000_000.0);
+        // Call 1 (cold): populates exact prefix_key at observed_disk_rev = 1 + decoded_cache.
+        let p1 = sess_same
+            .prepare_page_with_mode(
+                &ps_same,
+                "page_warm_903",
+                1,
+                1,
+                1,
+                1,
+                1_500,
+                "tok_fp",
+                "model_fp",
+                None,
+                MongrelKvScope::Fa5To23GlobalOnly,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+                PagePrepareMode::WireOnly,
+            )
+            .unwrap();
+        assert!(!p1.cache_hit);
+        let exact_pk = p1.prefix_key.clone();
+        assert_eq!(
+            sess_same.prefix_index.entry_observed_disk_rev(&exact_pk),
+            Some(1)
+        );
+        // Call 2 (warm): proves cache_hit == true on exact_pk + populated decoded_cache!
+        let p2 = sess_same
+            .prepare_page_with_mode(
+                &ps_same,
+                "page_warm_903",
+                1,
+                1,
+                1,
+                1,
+                1_500,
+                "tok_fp",
+                "model_fp",
+                None,
+                MongrelKvScope::Fa5To23GlobalOnly,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+                PagePrepareMode::WireOnly,
+            )
+            .unwrap();
+        assert!(
+            p2.cache_hit,
+            "second prepare on same store must be a verified warm cache_hit"
+        );
+        assert!(sess_same.decoded_cache.contains_key(&exact_pk));
+
+        // Simulate concurrent reconcile advancing live `reconciled_disk_revision` to 2 on the SAME
+        // store while `exact_pk` remains stamped at `observed_disk_rev = 1`, and apply a rev-2
+        // watcher tombstone on `ps_same`.
+        sess_same.prefix_index.reconciled_disk_revision = 2;
+        assert_eq!(
+            invalidate_sync_report_kv_cache(&ps_same, 1, &[903]).unwrap(),
+            1
+        ); // disk_rev = 2!
+
+        // Direct eviction assertion: proves BOTH exact prefix_key eviction AND decoded_cache drop!
+        assert!(
+            sess_same
+                .evict_warm_key_if_externally_revoked(&ps_same, &exact_pk)
+                .unwrap(),
+            "evict_warm_key_if_externally_revoked must catch observed_disk_rev (1) < tombstone (2) even when reconciled_disk_revision == 2"
+        );
+        assert!(
+            sess_same.prefix_index.get_entry(&exact_pk).is_none(),
+            "revoked exact_pk must be removed from prefix_index"
+        );
+        assert!(
+            !sess_same.decoded_cache.contains_key(&exact_pk),
+            "revoked exact_pk must be removed from decoded_cache"
+        );
+
+        // Also verify end-to-end `prepare_page_with_mode` returns `!cache_hit` on the exact same
+        // populated warm state when rev-2 tombstone is present!
+        let ps_same2 = MemoryPageStore::open(dir.path().join("pages_v8_same_warm2")).unwrap();
+        for ext in ["manifest.json", "raw", "lat"] {
+            fs::copy(
+                ps_same.root().join(format!("page_warm_903.{ext}")),
+                ps_same2.root().join(format!("page_warm_903.{ext}")),
+            )
+            .unwrap();
+        }
+        s_seed.save_to_store(&ps_same2).unwrap(); // disk_rev = 1
+        let mut sess_same2 =
+            MongrelKvPageSession::new(WorkingSetBudget::default(), 128, 1_000_000.0);
+        let _ = sess_same2
+            .prepare_page_with_mode(
+                &ps_same2,
+                "page_warm_903",
+                1,
+                1,
+                1,
+                1,
+                1_500,
+                "tok_fp",
+                "model_fp",
+                None,
+                MongrelKvScope::Fa5To23GlobalOnly,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+                PagePrepareMode::WireOnly,
+            )
+            .unwrap();
+        let warm_ok = sess_same2
+            .prepare_page_with_mode(
+                &ps_same2,
+                "page_warm_903",
+                1,
+                1,
+                1,
+                1,
+                1_500,
+                "tok_fp",
+                "model_fp",
+                None,
+                MongrelKvScope::Fa5To23GlobalOnly,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+                PagePrepareMode::WireOnly,
+            )
+            .unwrap();
+        assert!(warm_ok.cache_hit);
+        sess_same2.prefix_index.reconciled_disk_revision = 2;
+        assert_eq!(
+            invalidate_sync_report_kv_cache(&ps_same2, 1, &[903]).unwrap(),
+            1
+        ); // disk_rev = 2!
+        let p3 = sess_same2
+            .prepare_page_with_mode(
+                &ps_same2,
+                "page_warm_903",
+                1,
+                1,
+                1,
+                1,
+                1_500,
+                "tok_fp",
+                "model_fp",
+                None,
+                MongrelKvScope::Fa5To23GlobalOnly,
+                ExpectedPageQuant::MixedV2,
+                0,
+                0,
+                PagePrepareMode::WireOnly,
+            )
+            .unwrap();
+        assert!(
+            !p3.cache_hit,
+            "prepare_page_with_mode must deny warm cache_hit against rev-2 tombstone even when reconciled_disk_revision == 2"
+        );
     }
 }

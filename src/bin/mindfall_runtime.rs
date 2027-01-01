@@ -206,6 +206,12 @@ fn print_usage() {
         "  --async-compile-prewarm-only    Explicitly opt in to background page prewarming when --max-concurrent-turns > 1 disables live KV injection"
     );
     println!(
+        "  --async-compile-idle-grace-ms <MS>  Wait <MS> idle after last active turn before launching async compile (default: 0; interruptible by new turns)"
+    );
+    println!(
+        "  --async-compile-min-hits <N>    Require <N> requests of an evidence bundle before async compiling (default: 1; e.g. 2 = 2nd-hit selective admission)"
+    );
+    println!(
         "  --kv-expected-model-fp <FP> Expected model fingerprint for --kv-page-dir auto-resolution"
     );
     println!(
@@ -627,6 +633,8 @@ struct CliArgs {
     async_compile_queue_cap: usize,
     async_compile_drop_oldest: bool,
     async_compile_prewarm_only: bool,
+    async_compile_idle_grace_ms: u64,
+    async_compile_min_hits: u32,
     api_key: Option<String>,
     allow_writes: bool,
     allow_retire: bool,
@@ -796,6 +804,8 @@ where
         async_compile_queue_cap: mindfall::async_page_compile::DEFAULT_ASYNC_COMPILE_QUEUE_CAP,
         async_compile_drop_oldest: false,
         async_compile_prewarm_only: false,
+        async_compile_idle_grace_ms: 0,
+        async_compile_min_hits: 1,
         api_key: std::env::var("MINDFALL_API_KEY")
             .ok()
             .filter(|v| !v.is_empty()),
@@ -1729,6 +1739,30 @@ where
             }
             "--async-compile-prewarm-only" => {
                 cli.async_compile_prewarm_only = true;
+            }
+            "--async-compile-idle-grace-ms" => {
+                let v = args.next().ok_or(
+                    "--async-compile-idle-grace-ms requires a non-negative integer in milliseconds",
+                )?;
+                let ms: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --async-compile-idle-grace-ms '{v}'"))?;
+                if ms > 60_000 {
+                    return Err("--async-compile-idle-grace-ms must be in 0..=60000".into());
+                }
+                cli.async_compile_idle_grace_ms = ms;
+            }
+            "--async-compile-min-hits" => {
+                let v = args
+                    .next()
+                    .ok_or("--async-compile-min-hits requires an integer >= 1")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --async-compile-min-hits '{v}'"))?;
+                if n == 0 || n > 1000 {
+                    return Err("--async-compile-min-hits must be in 1..=1000".into());
+                }
+                cli.async_compile_min_hits = n;
             }
             "--api-key" => {
                 let v = args.next().ok_or("--api-key requires a secret value")?;
@@ -4861,14 +4895,15 @@ fn build_runtime_kv_attachments(
                     })
                     .unwrap_or(DEFAULT_AUTO_KV_DECODED_CACHE_BYTES);
                 let page_store = Arc::new(MemoryPageStore::open(&auto_dir)?);
-                let mut sess = MongrelKvPageSession::new(
+                let mut sess = MongrelKvPageSession::open_with_store(
+                    &page_store,
                     WorkingSetBudget {
                         max_bytes: auto_cap.max(1024 * 1024),
                         max_entries: 64,
                     },
                     128,
                     1_000_000.0,
-                )
+                )?
                 .with_max_decoded_cache_bytes(auto_cap);
                 if hmac_key.is_some() {
                     sess.set_hmac_key(hmac_key);
@@ -4891,14 +4926,15 @@ fn build_runtime_kv_attachments(
 
     if let Some(ref page_dir) = cli.kv_page_dir {
         let page_store = Arc::new(MemoryPageStore::open(page_dir)?);
-        let mut sess = MongrelKvPageSession::new(
+        let mut sess = MongrelKvPageSession::open_with_store(
+            &page_store,
             WorkingSetBudget {
                 max_bytes: max_decoded_cache_bytes.max(1024 * 1024),
                 max_entries: 64,
             },
             128,
             1_000_000.0,
-        )
+        )?
         .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
         if hmac_key.is_some() {
             sess.set_hmac_key(hmac_key);
@@ -4943,7 +4979,8 @@ fn build_runtime_kv_attachments(
                 }
                 let page_store = Arc::new(MemoryPageStore::open(&dir)?);
                 let _manifest = page_store.read_manifest(stem)?;
-                let mut sess = MongrelKvPageSession::new(
+                let mut sess = MongrelKvPageSession::open_with_store(
+                    &page_store,
                     WorkingSetBudget {
                         max_bytes: raw_mongrel_kv_len
                             .saturating_mul(4)
@@ -4953,7 +4990,7 @@ fn build_runtime_kv_attachments(
                     },
                     128,
                     1_000_000.0,
-                )
+                )?
                 .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
                 if hmac_key.is_some() {
                     sess.set_hmac_key(hmac_key);
@@ -5171,6 +5208,8 @@ fn main() {
             || cli.async_compile_pages
             || cli.async_compile_endpoint.is_some()
             || cli.async_compile_prewarm_only
+            || cli.async_compile_idle_grace_ms != 0
+            || cli.async_compile_min_hits != 1
         {
             eprintln!(
                 "error: --mcp-connect is a thin stdio bridge and cannot be combined with --db, --mcp, --mcp-socket, --serve, --allow-writes, concurrency/pool flags, repo sync, or backend flags"
@@ -5199,7 +5238,9 @@ fn main() {
         && !cli.allow_writes
         && (cli.async_compile_pages
             || cli.async_compile_endpoint.is_some()
-            || cli.async_compile_prewarm_only)
+            || cli.async_compile_prewarm_only
+            || cli.async_compile_idle_grace_ms != 0
+            || cli.async_compile_min_hits != 1)
     {
         eprintln!("error: --async-compile-pages is disabled in read-only --mcp-socket mode without --allow-writes");
         process::exit(2);
@@ -5207,6 +5248,16 @@ fn main() {
 
     if cli.async_compile_prewarm_only && !cli.async_compile_pages {
         eprintln!("error: --async-compile-prewarm-only requires --async-compile-pages");
+        process::exit(2);
+    }
+
+    if cli.async_compile_idle_grace_ms != 0 && !cli.async_compile_pages {
+        eprintln!("error: --async-compile-idle-grace-ms requires --async-compile-pages");
+        process::exit(2);
+    }
+
+    if cli.async_compile_min_hits != 1 && !cli.async_compile_pages {
+        eprintln!("error: --async-compile-min-hits requires --async-compile-pages");
         process::exit(2);
     }
 
@@ -5295,7 +5346,9 @@ fn main() {
             || cli.route_shards.is_some()
             || cli.async_compile_pages
             || cli.async_compile_endpoint.is_some()
-            || cli.async_compile_prewarm_only)
+            || cli.async_compile_prewarm_only
+            || cli.async_compile_idle_grace_ms != 0
+            || cli.async_compile_min_hits != 1)
     {
         eprintln!(
             "error: --mcp cannot be combined with page/MongrelKV/cartridge/evidence/qualify/bridge/media/routing CLI flags (stdout must remain pure JSON-RPC 2.0)"
@@ -7387,15 +7440,23 @@ fn main() {
                         if cli.max_concurrent_turns == 1 {
                             kv_page_store = Some(Arc::clone(&ps));
                             if kv_session.is_none() {
-                                let mut sess = MongrelKvPageSession::new(
+                                let mut sess = match MongrelKvPageSession::open_with_store(
+                                    &ps,
                                     WorkingSetBudget {
                                         max_bytes: max_decoded_cache_bytes.max(1024 * 1024),
                                         max_entries: 64,
                                     },
                                     128,
                                     1_000_000.0,
-                                )
-                                .with_max_decoded_cache_bytes(max_decoded_cache_bytes);
+                                ) {
+                                    Ok(s) => {
+                                        s.with_max_decoded_cache_bytes(max_decoded_cache_bytes)
+                                    }
+                                    Err(e) => {
+                                        eprintln!("async compile prefix index load error: {e}");
+                                        process::exit(1);
+                                    }
+                                };
                                 if let Some(ref key) = cfg.page_hmac_key {
                                     sess.set_hmac_key(Some(key.as_bytes().to_vec()));
                                 }
@@ -7443,10 +7504,17 @@ fn main() {
                 mindfall::async_page_compile::DEFAULT_ASYNC_COMPILE_HTTP_TIMEOUT_SECS,
             ),
             page_hmac_key: cfg.page_hmac_key.clone(),
+            idle_grace_ms: cli.async_compile_idle_grace_ms,
+            min_evidence_hits: cli.async_compile_min_hits,
         };
         let standalone_idx = if kv_session.is_none() {
-            let loaded = PrefixKvCacheIndex::load_from_store(&compile_page_store)
-                .unwrap_or_else(|_| PrefixKvCacheIndex::new());
+            let loaded = match PrefixKvCacheIndex::load_from_store(&compile_page_store) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    eprintln!("async compile standalone prefix index load error: {e}");
+                    process::exit(1);
+                }
+            };
             Some(Arc::new(Mutex::new(loaded)))
         } else {
             None

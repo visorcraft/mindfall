@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -32,8 +32,8 @@ use crate::memory_page::{
     resolve_max_mongrel_kv_blob_bytes, sha256_bytes_hex, verify_manifest_and_hybrid_blob,
     verify_manifest_and_mongrel_kv_blob, CompletedPageProbe, MemoryPageManifest, MemoryPageStore,
     MongrelKvPageSession, MongrelKvPrefixKeyInput, OrderedRevision, PageArtifactStatSnapshot,
-    PagePayload, PageTransport, PrefixKvCacheIndex, PrefixObservationClass,
-    COMPOSITE_MANIFEST_SCHEMA, MAX_MANIFEST_BYTES, MONGREL_KV_VERSION_V2,
+    PagePayload, PageTransport, PrefixKvCacheIndex, PrefixKvCachePersistSnapshot,
+    PrefixObservationClass, COMPOSITE_MANIFEST_SCHEMA, MAX_MANIFEST_BYTES, MONGREL_KV_VERSION_V2,
 };
 use crate::runtime::PageHmacKey;
 use crate::store::{MemoryRecord, MindfallStore};
@@ -67,6 +67,13 @@ pub struct AsyncPageCompileConfig {
     pub http_timeout: Duration,
     /// Optional HMAC key used to sign compiled page manifests before publication.
     pub page_hmac_key: Option<PageHmacKey>,
+    /// Optional idle-grace delay (ms) after the last active turn ends before launching a
+    /// background compile (`0` = immediate, backwards-compatible default). Interruptible
+    /// immediately when a new turn enters `enter_turn()` or on `shutdown()`.
+    pub idle_grace_ms: u64,
+    /// Optional N-hit selective admission threshold (`1` = compile on first miss, backwards-
+    /// compatible default; `2` = compile only once an identical bundle is requested a 2nd time).
+    pub min_evidence_hits: u32,
 }
 
 impl Default for AsyncPageCompileConfig {
@@ -81,6 +88,8 @@ impl Default for AsyncPageCompileConfig {
             compile_endpoint_url: None,
             http_timeout: Duration::from_secs(DEFAULT_ASYNC_COMPILE_HTTP_TIMEOUT_SECS),
             page_hmac_key: None,
+            idle_grace_ms: 0,
+            min_evidence_hits: 1,
         }
     }
 }
@@ -97,6 +106,11 @@ impl AsyncPageCompileConfig {
                 "async_compile_pages max_inflight must be 1 to prevent single-GPU contention (got {})",
                 self.max_inflight
             )));
+        }
+        if self.min_evidence_hits == 0 {
+            return Err(MindfallError::Validation(
+                "async_compile_pages min_evidence_hits must be >= 1".into(),
+            ));
         }
         Ok(())
     }
@@ -1854,6 +1868,7 @@ pub enum AsyncCompileEnqueueOutcome {
     DroppedQueueFull,
     DisabledOrShutdown,
     RejectedStaleOrInvalid(String),
+    SkippedBelowMinHits { seen: u32, required: u32 },
 }
 
 /// Live telemetry snapshot for [`AsyncPageCompileScheduler`].
@@ -1876,6 +1891,18 @@ pub struct AsyncCompileTelemetry {
     pub pending_queue_len: usize,
     pub in_flight: usize,
     pub current_scope_epoch: u64,
+    #[serde(default)]
+    pub persist_writes: u64,
+    #[serde(default)]
+    pub persist_bytes_written: u64,
+    #[serde(default)]
+    pub persist_failures: u64,
+    #[serde(default)]
+    pub max_session_lock_hold_us: u64,
+    #[serde(default)]
+    pub skipped_below_min_hits: u64,
+    #[serde(default)]
+    pub deferred_idle_grace: u64,
 }
 
 // Work with identical evidence in different scope epochs cannot share a
@@ -1916,9 +1943,7 @@ fn manifest_matches_compile_request(
         {
             return false;
         }
-        if !manifest.family.as_deref().is_some_and(|f| {
-            f.eq_ignore_ascii_case(req_fam) || f.eq_ignore_ascii_case(man_fam.route_segment())
-        }) {
+        if manifest.family.as_deref() != Some(man_fam.as_str()) {
             return false;
         }
         if let Some(req_tmax) = req.hybrid_tmax {
@@ -2018,12 +2043,20 @@ fn manifest_matches_compile_request(
 }
 
 #[derive(Debug)]
+struct QueuedCompileJob {
+    req: AsyncPageCompileRequest,
+    enqueued_disk_rev: u64,
+}
+
+#[derive(Debug)]
 struct SchedulerState {
-    queue: VecDeque<AsyncPageCompileRequest>,
+    queue: VecDeque<QueuedCompileJob>,
     queued_keys: HashSet<CompileJobKey>,
     in_flight_key: Option<CompileJobKey>,
     completed_keys: HashMap<CompileJobKey, CompletedPageEntry>,
     completed_order: VecDeque<CompileJobKey>,
+    evidence_hit_counts: HashMap<CompileJobKey, u32>,
+    evidence_hit_order: VecDeque<CompileJobKey>,
     shutdown: bool,
     epoch_seq: u64,
     global_epoch: u64,
@@ -2036,9 +2069,13 @@ struct SchedulerState {
     completed_mhsp: u64,
     completed_chsp: u64,
     discarded_stale_epoch: u64,
-    quarantine_failures: u64,
     failed: u64,
     dropped_queue_full: u64,
+    max_session_lock_hold_us: u64,
+    skipped_below_min_hits: u64,
+    deferred_idle_grace: u64,
+    last_turn_ended_at: Option<Instant>,
+    last_deferred_turn_end: Option<Instant>,
     last_error: Option<String>,
     last_published_page_ref: Option<String>,
     last_compiled_format: Option<CompiledPageFormat>,
@@ -2054,6 +2091,8 @@ impl SchedulerState {
             in_flight_key: None,
             completed_keys: HashMap::new(),
             completed_order: VecDeque::new(),
+            evidence_hit_counts: HashMap::new(),
+            evidence_hit_order: VecDeque::new(),
             shutdown: false,
             epoch_seq: 1,
             global_epoch: 1,
@@ -2066,9 +2105,13 @@ impl SchedulerState {
             completed_mhsp: 0,
             completed_chsp: 0,
             discarded_stale_epoch: 0,
-            quarantine_failures: 0,
             failed: 0,
             dropped_queue_full: 0,
+            max_session_lock_hold_us: 0,
+            skipped_below_min_hits: 0,
+            deferred_idle_grace: 0,
+            last_turn_ended_at: None,
+            last_deferred_turn_end: None,
             last_error: None,
             last_published_page_ref: None,
             last_compiled_format: None,
@@ -2101,6 +2144,32 @@ impl SchedulerState {
         });
         self.completed_order
             .retain(|k| self.completed_keys.contains_key(k));
+        self.evidence_hit_counts.retain(|((tid, rid, _), ep), _| {
+            let t_ep = tenant_epochs.get(tid).copied().unwrap_or(1);
+            let s_ep = scope_epochs.get(&(*tid, *rid)).copied().unwrap_or(1);
+            *ep == global.max(t_ep).max(s_ep)
+        });
+        self.evidence_hit_order
+            .retain(|k| self.evidence_hit_counts.contains_key(k));
+    }
+
+    fn record_evidence_hit(&mut self, key: &CompileJobKey) -> u32 {
+        if let Some(count) = self.evidence_hit_counts.get_mut(key) {
+            *count = count.saturating_add(1);
+            return *count;
+        }
+        if self.evidence_hit_counts.len() >= Self::MAX_COMPLETED_KEYS {
+            self.prune_stale_completed();
+            while self.evidence_hit_counts.len() >= Self::MAX_COMPLETED_KEYS {
+                let Some(oldest) = self.evidence_hit_order.pop_front() else {
+                    break;
+                };
+                self.evidence_hit_counts.remove(&oldest);
+            }
+        }
+        self.evidence_hit_counts.insert(key.clone(), 1);
+        self.evidence_hit_order.push_back(key.clone());
+        1
     }
 
     fn record_completed(
@@ -2169,6 +2238,8 @@ impl SchedulerState {
         self.global_epoch = next;
         self.completed_keys.clear();
         self.completed_order.clear();
+        self.evidence_hit_counts.clear();
+        self.evidence_hit_order.clear();
         next
     }
 
@@ -2179,10 +2250,11 @@ impl SchedulerState {
             let Some(job) = self.queue.pop_front() else {
                 break;
             };
-            if job.scope_epoch == self.effective_scope_epoch(job.tenant_id, job.repo_id) {
+            if job.req.scope_epoch == self.effective_scope_epoch(job.req.tenant_id, job.req.repo_id)
+            {
                 self.queue.push_back(job);
             } else {
-                self.queued_keys.remove(&compile_job_key(&job));
+                self.queued_keys.remove(&compile_job_key(&job.req));
                 self.discarded_stale_epoch = self.discarded_stale_epoch.saturating_add(1);
             }
         }
@@ -2190,6 +2262,170 @@ impl SchedulerState {
 
     fn is_idle(&self) -> bool {
         self.queue.is_empty() && self.in_flight_key.is_none()
+    }
+}
+
+#[derive(Debug, Default)]
+struct PersistWriterState {
+    pending: Option<PrefixKvCachePersistSnapshot>,
+    latest_submitted_gen: u64,
+    in_flight_gen: Option<u64>,
+    last_persisted_gen: u64,
+    writes: u64,
+    bytes_written: u64,
+    failures: u64,
+    last_error: Option<String>,
+    shutdown: bool,
+}
+
+impl PersistWriterState {
+    fn is_idle(&self) -> bool {
+        self.pending.is_none() && self.in_flight_gen.is_none()
+    }
+}
+
+/// Generation-ordered background persistence writer for `_mindfall_prefix_kv_index.json`.
+///
+/// Moves JSON serialization, exclusive store-lock waits, and file/dir `fsync` completely out
+/// of the `kv_page_session` mutex while preserving strict generation ordering (older
+/// snapshots can never overwrite newer registrations or invalidations) and surfacing write
+/// errors in telemetry rather than discarding them.
+struct PrefixIndexPersistWriter {
+    page_store: Arc<MemoryPageStore>,
+    state: Mutex<PersistWriterState>,
+    work_cv: Condvar,
+    idle_cv: Condvar,
+}
+
+impl PrefixIndexPersistWriter {
+    fn spawn(page_store: Arc<MemoryPageStore>) -> Result<(Arc<Self>, JoinHandle<()>)> {
+        let writer = Arc::new(Self {
+            page_store,
+            state: Mutex::new(PersistWriterState::default()),
+            work_cv: Condvar::new(),
+            idle_cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&writer);
+        let handle = thread::Builder::new()
+            .name("mindfall-prefix-index-persist".into())
+            .spawn(move || bg.writer_loop())
+            .map_err(|e| {
+                MindfallError::Runtime(format!("spawn prefix index persist writer failed: {e}"))
+            })?;
+        Ok((writer, handle))
+    }
+
+    fn submit(&self, snapshot: PrefixKvCachePersistSnapshot) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.shutdown {
+            return false;
+        }
+        let gen = snapshot.generation();
+        if gen == 0 || gen <= state.latest_submitted_gen {
+            return false;
+        }
+        state.latest_submitted_gen = gen;
+        state.pending = Some(snapshot);
+        self.work_cv.notify_one();
+        true
+    }
+
+    fn wait_for_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        while !state.is_idle() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_dur = deadline.saturating_duration_since(now);
+            match self.idle_cv.wait_timeout(state, wait_dur) {
+                Ok((g, res)) => {
+                    state = g;
+                    if !state.is_idle() && res.timed_out() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn signal_shutdown(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.shutdown = true;
+            self.work_cv.notify_all();
+            self.idle_cv.notify_all();
+        }
+    }
+
+    fn stats(&self) -> (u64, u64, u64, u64, Option<String>) {
+        let Ok(state) = self.state.lock() else {
+            return (0, 0, 0, 0, None);
+        };
+        (
+            state.writes,
+            state.bytes_written,
+            state.failures,
+            state.last_persisted_gen,
+            state.last_error.clone(),
+        )
+    }
+
+    fn writer_loop(self: Arc<Self>) {
+        loop {
+            let snap = {
+                let Ok(mut state) = self.state.lock() else {
+                    return;
+                };
+                loop {
+                    if let Some(next_snap) = state.pending.take() {
+                        state.in_flight_gen = Some(next_snap.generation());
+                        break next_snap;
+                    }
+                    if state.shutdown {
+                        state.in_flight_gen = None;
+                        self.idle_cv.notify_all();
+                        return;
+                    }
+                    if state.is_idle() {
+                        self.idle_cv.notify_all();
+                    }
+                    state = match self.work_cv.wait(state) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+            };
+
+            let gen = snap.generation();
+            let res = PrefixKvCacheIndex::save_snapshot_to_store(&snap, &self.page_store);
+
+            if let Ok(mut state) = self.state.lock() {
+                state.in_flight_gen = None;
+                match res {
+                    Ok((_path, nbytes)) => {
+                        state.writes = state.writes.saturating_add(1);
+                        state.bytes_written = state.bytes_written.saturating_add(nbytes as u64);
+                        state.last_persisted_gen = state.last_persisted_gen.max(gen);
+                    }
+                    Err(err) => {
+                        state.failures = state.failures.saturating_add(1);
+                        let msg = format!("prefix index persistence failed (gen={gen}): {err}");
+                        eprintln!("[mindfall] warning: {msg}");
+                        state.last_error = Some(msg);
+                    }
+                }
+                if state.is_idle() {
+                    self.idle_cv.notify_all();
+                }
+            }
+        }
     }
 }
 
@@ -2203,6 +2439,12 @@ struct SchedulerInner {
     page_store: Option<Arc<MemoryPageStore>>,
     kv_page_session: Option<Arc<Mutex<MongrelKvPageSession>>>,
     standalone_prefix_index: Option<Arc<Mutex<PrefixKvCacheIndex>>>,
+    persist_writer: Option<Arc<PrefixIndexPersistWriter>>,
+    session_writer_id: u64,
+    session_reconciled_disk_rev: AtomicU64,
+    standalone_writer_id: u64,
+    standalone_reconciled_disk_rev: AtomicU64,
+    quarantine_failures: AtomicU64,
     after_publish_hook: Mutex<Option<AfterPublishHook>>,
     state: Mutex<SchedulerState>,
     work_cv: Condvar,
@@ -2419,6 +2661,7 @@ impl SchedulerInner {
     fn publish_and_register(
         &self,
         req: &AsyncPageCompileRequest,
+        enqueued_disk_rev: u64,
         mut artifact: CompiledPageArtifact,
     ) -> std::result::Result<(CompiledPageFormat, String), CompileRejectReason> {
         self.validate_artifact_and_store(req, &mut artifact)?;
@@ -2517,6 +2760,7 @@ impl SchedulerInner {
             if newly_pub {
                 if let Some(ref page_store) = self.page_store {
                     if let Err(err) = page_store.quarantine_raced_page(page_ref) {
+                        self.quarantine_failures.fetch_add(1, Ordering::AcqRel);
                         return CompileRejectReason::StaleEpochQuarantineFailed(format!(
                             "stale epoch quarantine cleanup failed for '{page_ref}': {err}"
                         ));
@@ -2525,32 +2769,36 @@ impl SchedulerInner {
             }
             CompileRejectReason::StaleEpoch
         };
+        let fail_and_quarantine =
+            |newly_pub: bool, page_ref: &str, err_msg: String| -> CompileRejectReason {
+                if let q @ CompileRejectReason::StaleEpochQuarantineFailed(_) =
+                    quarantine_raced(newly_pub, page_ref)
+                {
+                    return q;
+                }
+                CompileRejectReason::Failed(err_msg)
+            };
 
         // Check epoch immediately after disk publish; if an epoch bump raced during
         // `stage_and_publish`, quarantine our newly published artifact before reporting
         // `StaleEpoch` so stale hybrid/MKKV files are never left discoverable on disk.
         let raced_stale_after_publish = {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| CompileRejectReason::Failed("scheduler mutex poisoned".into()))?;
+            let guard = self.state.lock().map_err(|_| {
+                fail_and_quarantine(
+                    newly_published,
+                    &artifact.page_ref,
+                    "scheduler mutex poisoned".into(),
+                )
+            })?;
             guard.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch
         };
         if raced_stale_after_publish {
             return Err(quarantine_raced(newly_published, &artifact.page_ref));
         }
         if hook_panicked {
-            if newly_published {
-                if let Some(ref page_store) = self.page_store {
-                    if let Err(err) = page_store.quarantine_raced_page(&artifact.page_ref) {
-                        return Err(CompileRejectReason::Failed(format!(
-                            "after_publish_hook panicked and quarantine failed for '{}': {err}",
-                            artifact.page_ref
-                        )));
-                    }
-                }
-            }
-            return Err(CompileRejectReason::Failed(
+            return Err(fail_and_quarantine(
+                newly_published,
+                &artifact.page_ref,
                 "after_publish_hook panicked".into(),
             ));
         }
@@ -2558,31 +2806,349 @@ impl SchedulerInner {
         // Register MKKV v2 pages into attached MongrelKvPageSession / standalone PrefixKvCacheIndex.
         // Hybrid-state (MHSP/CHSP) pages are schema-2 composites discovered directly via
         // MemoryPageStore + CompositePageIndex during `select_hybrid_page`.
+        //
+        // Persistence I/O (compact JSON serialization, store lockfile wait, file/dir fsync)
+        // is dispatched off-lock to the generation-ordered `PrefixIndexPersistWriter` so the
+        // `kv_page_session` mutex is held ONLY for in-memory insert + O(1) Arc snapshot.
         if let Some(ref prefix_key_input) = artifact.prefix_key_input {
-            if let Some(ref session_arc) = self.kv_page_session {
-                let mut sess = session_arc.lock().map_err(|_| {
-                    CompileRejectReason::Failed("kv_page_session mutex poisoned".into())
-                })?;
+            let cache_prefix_key = match prefix_key_input.compute_hex() {
+                Ok(k) => k,
+                Err(e) => {
+                    return Err(fail_and_quarantine(
+                        newly_published,
+                        &artifact.page_ref,
+                        e.to_string(),
+                    ));
+                }
+            };
+            let artifact_mem_ids: Vec<i64> =
+                req.evidence_items.iter().map(|i| i.memory_id).collect();
+
+            // Phase 0: Load authoritative on-disk tombstones ONCE (zero mutexes held) before
+            // mutating either `standalone_prefix_index` or `kv_page_session`.
+            let mut need_session_load = false;
+            let mut need_standalone_load = false;
+            if let Some(ref ps) = self.page_store {
+                if self.kv_page_session.is_some() {
+                    let reconciled_rev = self.session_reconciled_disk_rev.load(Ordering::Acquire);
+                    let check_rev = if self.store.is_none() {
+                        reconciled_rev.min(enqueued_disk_rev)
+                    } else {
+                        reconciled_rev
+                    };
+                    need_session_load = ps.prefix_index_may_have_external_tombstones_after(
+                        self.session_writer_id,
+                        check_rev,
+                    );
+                }
+                if self.standalone_prefix_index.is_some() {
+                    let reconciled_rev =
+                        self.standalone_reconciled_disk_rev.load(Ordering::Acquire);
+                    let check_rev = if self.store.is_none() {
+                        reconciled_rev.min(enqueued_disk_rev)
+                    } else {
+                        reconciled_rev
+                    };
+                    need_standalone_load = ps.prefix_index_may_have_external_tombstones_after(
+                        self.standalone_writer_id,
+                        check_rev,
+                    );
+                }
+            }
+            let shared_on_disk = if need_session_load || need_standalone_load {
+                if let Some(ref ps) = self.page_store {
+                    match PrefixKvCacheIndex::load_from_store(ps) {
+                        Ok(idx) => Some(idx),
+                        Err(err) if self.store.is_none() => {
+                            return Err(fail_and_quarantine(
+                                newly_published,
+                                &artifact.page_ref,
+                                format!("headless prefix index tombstone check failed: {err}"),
+                            ));
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // For headless (`store: None`) compiles, stamp inserted entries with the highest
+            // disk revision actually validated in Phase 0 (never live `reconciled_disk_revision`),
+            // so a concurrent watcher invalidation + external reconcile between Phase 0 and
+            // Phase 2 can never stamp a pre-watcher artifact with a post-watcher revision.
+            let headless_stamp_rev = shared_on_disk.as_ref().map_or(enqueued_disk_rev, |d| {
+                d.reconciled_disk_revision().max(enqueued_disk_rev)
+            });
+
+            // Phase 1: Reconcile external tombstones and check headless revocation across BOTH
+            // attached indexes BEFORE inserting the new artifact into EITHER index, so a
+            // rejection on one can never leave a dangling entry or queued persist snapshot in
+            // the other.
+            let mut persist_snap: Option<PrefixKvCachePersistSnapshot> = None;
+            let mut headless_revoked_any = false;
+            if let (Some(ref session_arc), Some(on_disk)) =
+                (&self.kv_page_session, shared_on_disk.as_ref())
+            {
+                let lock_start = Instant::now();
+                let mut sess = match session_arc.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return Err(fail_and_quarantine(
+                            newly_published,
+                            &artifact.page_ref,
+                            "kv_page_session mutex poisoned".into(),
+                        ));
+                    }
+                };
+                let writer_gen = sess.prefix_index.persist_generation();
+                if self.store.is_none()
+                    && on_disk.has_external_tombstone_for_revisions_after(
+                        self.session_writer_id,
+                        writer_gen,
+                        enqueued_disk_rev,
+                        req.tenant_id,
+                        &cache_prefix_key,
+                        &artifact_mem_ids,
+                    )
+                {
+                    headless_revoked_any = true;
+                }
                 let mut ws = std::mem::replace(
                     &mut sess.working_set,
                     crate::working_set::WorkingSetController::new(
                         crate::working_set::WorkingSetBudget::default(),
                     ),
                 );
-                let ins_res = sess.prefix_index.insert_with_class(
-                    prefix_key_input,
-                    &artifact.page_ref,
-                    artifact.blob_bytes,
-                    artifact.n_tokens,
-                    artifact.observation_class,
-                    Some(&mut ws),
-                );
+                let dropped = sess
+                    .prefix_index
+                    .reconcile_external_tombstones_with_working_set(on_disk, Some(&mut ws));
                 sess.working_set = ws;
-                let inserted_key =
-                    ins_res.map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+                self.session_reconciled_disk_rev.store(
+                    sess.prefix_index.reconciled_disk_revision(),
+                    Ordering::Release,
+                );
+                if dropped > 0 && self.config.persist_prefix_index {
+                    persist_snap = Some(sess.prefix_index.snapshot_for_persist());
+                }
+                let hold_us = lock_start.elapsed().as_micros() as u64;
+                drop(sess);
+                self.record_session_lock_hold_us(hold_us);
+            }
+            if let (Some(ref idx_arc), Some(on_disk)) =
+                (&self.standalone_prefix_index, shared_on_disk.as_ref())
+            {
+                let mut idx = match idx_arc.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        if let Some(snap) = persist_snap {
+                            self.submit_persist_snapshot(snap);
+                        }
+                        return Err(fail_and_quarantine(
+                            newly_published,
+                            &artifact.page_ref,
+                            "prefix_index mutex poisoned".into(),
+                        ));
+                    }
+                };
+                let writer_gen = idx.persist_generation();
+                if self.store.is_none()
+                    && on_disk.has_external_tombstone_for_revisions_after(
+                        self.standalone_writer_id,
+                        writer_gen,
+                        enqueued_disk_rev,
+                        req.tenant_id,
+                        &cache_prefix_key,
+                        &artifact_mem_ids,
+                    )
+                {
+                    headless_revoked_any = true;
+                }
+                let dropped = idx.reconcile_external_tombstones(on_disk);
+                self.standalone_reconciled_disk_rev
+                    .store(idx.reconciled_disk_revision(), Ordering::Release);
+                if dropped > 0 && self.config.persist_prefix_index && self.kv_page_session.is_none()
+                {
+                    persist_snap = Some(idx.snapshot_for_persist());
+                }
+                drop(idx);
+            }
+            if headless_revoked_any {
+                if let Some(snap) = persist_snap {
+                    self.submit_persist_snapshot(snap);
+                }
+                return Err(quarantine_raced(newly_published, &artifact.page_ref));
+            }
+
+            // Phase 2: Register `standalone_prefix_index` FIRST (capturing its exact prior
+            // per-key state for rollback; standalone has no `working_set` and never owns
+            // persistence when `kv_page_session` is attached) and `kv_page_session` SECOND so
+            // live session readers/snapshots NEVER observe provisional state if standalone fails.
+            let mut standalone_rollback = None;
+            if let Some(ref idx_arc) = self.standalone_prefix_index {
+                let mut idx = match idx_arc.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        if let Some(snap) = persist_snap {
+                            self.submit_persist_snapshot(snap);
+                        }
+                        return Err(fail_and_quarantine(
+                            newly_published,
+                            &artifact.page_ref,
+                            "prefix_index mutex poisoned".into(),
+                        ));
+                    }
+                };
+                let mut rollback_token = idx.capture_entry_rollback(&cache_prefix_key);
+                let ins_res = if self.store.is_none() {
+                    let eff_rev = self.page_store.as_ref().map_or(0, |ps| {
+                        idx.effective_stamp_rev_for_store(ps, headless_stamp_rev)
+                    });
+                    idx.insert_with_class_and_disk_rev(
+                        prefix_key_input,
+                        &artifact.page_ref,
+                        artifact.blob_bytes,
+                        artifact.n_tokens,
+                        artifact.observation_class,
+                        None,
+                        eff_rev,
+                    )
+                } else {
+                    idx.insert_with_class(
+                        prefix_key_input,
+                        &artifact.page_ref,
+                        artifact.blob_bytes,
+                        artifact.n_tokens,
+                        artifact.observation_class,
+                        None,
+                    )
+                };
+                let inserted_standalone_key = match ins_res {
+                    Ok(k) => k,
+                    Err(e) => {
+                        drop(idx);
+                        if let Some(snap) = persist_snap {
+                            self.submit_persist_snapshot(snap);
+                        }
+                        return Err(fail_and_quarantine(
+                            newly_published,
+                            &artifact.page_ref,
+                            e.to_string(),
+                        ));
+                    }
+                };
+                rollback_token.set_inserted_state(
+                    idx.entry_inserted_seq(&inserted_standalone_key)
+                        .unwrap_or(0),
+                    idx.origin_store_root(),
+                );
+
+                let raced_stale = self
+                    .state
+                    .lock()
+                    .map(|g| g.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch)
+                    .unwrap_or(true);
+                if raced_stale {
+                    let _ = idx.invalidate_repo_all(req.tenant_id, req.repo_id);
+                    if self.config.persist_prefix_index && self.kv_page_session.is_none() {
+                        persist_snap = Some(idx.snapshot_for_persist());
+                    }
+                    drop(idx);
+                    if let Some(snap) = persist_snap {
+                        self.submit_persist_snapshot(snap);
+                    }
+                    return Err(quarantine_raced(newly_published, &artifact.page_ref));
+                }
+                standalone_rollback = Some(rollback_token);
+                if self.config.persist_prefix_index && self.kv_page_session.is_none() {
+                    persist_snap = Some(idx.snapshot_for_persist());
+                }
+                drop(idx);
+            }
+
+            if let Some(ref session_arc) = self.kv_page_session {
+                let rollback_standalone = |stale_race: bool,
+                                           token: Option<
+                    crate::memory_page::PrefixEntryRollbackToken,
+                >| {
+                    if let (Some(ref idx_arc), Some(tok)) = (&self.standalone_prefix_index, token) {
+                        if let Ok(mut idx) = idx_arc.lock() {
+                            if stale_race {
+                                let _ = idx.invalidate_repo_all(req.tenant_id, req.repo_id);
+                            } else {
+                                idx.apply_entry_rollback(tok);
+                            }
+                        }
+                    }
+                };
+                let lock_start = Instant::now();
+                let mut sess = match session_arc.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        rollback_standalone(false, standalone_rollback.take());
+                        if let Some(snap) = persist_snap {
+                            self.submit_persist_snapshot(snap);
+                        }
+                        return Err(fail_and_quarantine(
+                            newly_published,
+                            &artifact.page_ref,
+                            "kv_page_session mutex poisoned".into(),
+                        ));
+                    }
+                };
+                let mut ws = std::mem::replace(
+                    &mut sess.working_set,
+                    crate::working_set::WorkingSetController::new(
+                        crate::working_set::WorkingSetBudget::default(),
+                    ),
+                );
+                let ins_res = if self.store.is_none() {
+                    let eff_rev = self.page_store.as_ref().map_or(0, |ps| {
+                        sess.prefix_index
+                            .effective_stamp_rev_for_store(ps, headless_stamp_rev)
+                    });
+                    sess.prefix_index.insert_with_class_and_disk_rev(
+                        prefix_key_input,
+                        &artifact.page_ref,
+                        artifact.blob_bytes,
+                        artifact.n_tokens,
+                        artifact.observation_class,
+                        Some(&mut ws),
+                        eff_rev,
+                    )
+                } else {
+                    sess.prefix_index.insert_with_class(
+                        prefix_key_input,
+                        &artifact.page_ref,
+                        artifact.blob_bytes,
+                        artifact.n_tokens,
+                        artifact.observation_class,
+                        Some(&mut ws),
+                    )
+                };
+                sess.working_set = ws;
+                let inserted_key = match ins_res {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let hold_us = lock_start.elapsed().as_micros() as u64;
+                        drop(sess);
+                        self.record_session_lock_hold_us(hold_us);
+                        rollback_standalone(false, standalone_rollback.take());
+                        if let Some(snap) = persist_snap {
+                            self.submit_persist_snapshot(snap);
+                        }
+                        return Err(fail_and_quarantine(
+                            newly_published,
+                            &artifact.page_ref,
+                            e.to_string(),
+                        ));
+                    }
+                };
 
                 // Re-verify epoch after insertion; if a mutation raced concurrently, immediately
-                // evict the newly inserted key fail-closed!
+                // evict the newly inserted key fail-closed and submit the post-eviction higher
+                // generation snapshot so an older snapshot can never resurrect it on disk!
                 let raced_stale = self
                     .state
                     .lock()
@@ -2595,54 +3161,53 @@ impl SchedulerInner {
                     let _ = sess
                         .prefix_index
                         .invalidate_repo_all(req.tenant_id, req.repo_id);
+                    if self.config.persist_prefix_index {
+                        persist_snap = Some(sess.prefix_index.snapshot_for_persist());
+                    }
+                    let hold_us = lock_start.elapsed().as_micros() as u64;
                     drop(sess);
+                    self.record_session_lock_hold_us(hold_us);
+                    rollback_standalone(true, standalone_rollback.take());
+                    if let Some(snap) = persist_snap {
+                        self.submit_persist_snapshot(snap);
+                    }
                     return Err(quarantine_raced(newly_published, &artifact.page_ref));
                 }
                 if self.config.persist_prefix_index {
-                    if let Some(ref page_store) = self.page_store {
-                        let _ = sess.prefix_index.save_to_store(page_store);
-                    }
+                    persist_snap = Some(sess.prefix_index.snapshot_for_persist());
                 }
+                let hold_us = lock_start.elapsed().as_micros() as u64;
+                drop(sess);
+                self.record_session_lock_hold_us(hold_us);
             }
 
-            if let Some(ref idx_arc) = self.standalone_prefix_index {
-                let mut idx = idx_arc.lock().map_err(|_| {
-                    CompileRejectReason::Failed("prefix_index mutex poisoned".into())
-                })?;
-                idx.insert_with_class(
-                    prefix_key_input,
-                    &artifact.page_ref,
-                    artifact.blob_bytes,
-                    artifact.n_tokens,
-                    artifact.observation_class,
-                    None,
-                )
-                .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
-
-                let raced_stale = self
-                    .state
-                    .lock()
-                    .map(|g| g.effective_scope_epoch(req.tenant_id, req.repo_id) != req.scope_epoch)
-                    .unwrap_or(true);
-                if raced_stale {
-                    let _ = idx.invalidate_repo_all(req.tenant_id, req.repo_id);
-                    drop(idx);
-                    return Err(quarantine_raced(newly_published, &artifact.page_ref));
-                }
-                if self.config.persist_prefix_index && self.kv_page_session.is_none() {
-                    if let Some(ref page_store) = self.page_store {
-                        let _ = idx.save_to_store(page_store);
-                    }
-                }
+            if let Some(snap) = persist_snap {
+                self.submit_persist_snapshot(snap);
             }
         }
 
         Ok((artifact.format, artifact.page_ref))
     }
 
+    fn record_session_lock_hold_us(&self, hold_us: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            if hold_us > state.max_session_lock_hold_us {
+                state.max_session_lock_hold_us = hold_us;
+            }
+        }
+    }
+
+    fn submit_persist_snapshot(&self, snapshot: PrefixKvCachePersistSnapshot) -> bool {
+        if let Some(ref writer) = self.persist_writer {
+            writer.submit(snapshot)
+        } else {
+            false
+        }
+    }
+
     fn worker_loop(self: Arc<Self>) {
         loop {
-            let req = {
+            let job = {
                 let Ok(mut state) = self.state.lock() else {
                     return;
                 };
@@ -2654,12 +3219,34 @@ impl SchedulerInner {
                     }
                     let blocked_by_turn = self.config.wait_for_idle_turn
                         && self.active_turns.load(Ordering::Acquire) > 0;
-                    if !blocked_by_turn {
-                        if let Some(next_req) = state.queue.pop_front() {
-                            let dkey = compile_job_key(&next_req);
+                    if !blocked_by_turn && !state.queue.is_empty() {
+                        // Optional idle-grace delay after the last active turn ended:
+                        // interruptible immediately if a new turn enters `enter_turn()` or on shutdown.
+                        if self.config.idle_grace_ms > 0 {
+                            if let Some(ended_at) = state.last_turn_ended_at {
+                                let grace = Duration::from_millis(self.config.idle_grace_ms);
+                                let elapsed = ended_at.elapsed();
+                                if elapsed < grace {
+                                    if state.last_deferred_turn_end != Some(ended_at) {
+                                        state.last_deferred_turn_end = Some(ended_at);
+                                        state.deferred_idle_grace =
+                                            state.deferred_idle_grace.saturating_add(1);
+                                    }
+                                    let wait_dur = grace.saturating_sub(elapsed);
+                                    state = match self.work_cv.wait_timeout(state, wait_dur) {
+                                        Ok((g, _)) => g,
+                                        Err(_) => return,
+                                    };
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(next_job) = state.queue.pop_front() {
+                            let dkey = compile_job_key(&next_job.req);
                             state.queued_keys.remove(&dkey);
-                            if state.effective_scope_epoch(next_req.tenant_id, next_req.repo_id)
-                                != next_req.scope_epoch
+                            if state
+                                .effective_scope_epoch(next_job.req.tenant_id, next_job.req.repo_id)
+                                != next_job.req.scope_epoch
                             {
                                 state.discarded_stale_epoch =
                                     state.discarded_stale_epoch.saturating_add(1);
@@ -2669,7 +3256,7 @@ impl SchedulerInner {
                                 continue;
                             }
                             state.in_flight_key = Some(dkey);
-                            break next_req;
+                            break next_job;
                         }
                     }
                     if state.is_idle() {
@@ -2681,10 +3268,14 @@ impl SchedulerInner {
                     };
                 }
             };
+            let QueuedCompileJob {
+                req,
+                enqueued_disk_rev,
+            } = job;
 
             let compile_res = catch_unwind(AssertUnwindSafe(|| self.compiler.compile_page(&req)));
             let outcome = match compile_res {
-                Ok(Ok(artifact)) => self.publish_and_register(&req, artifact),
+                Ok(Ok(artifact)) => self.publish_and_register(&req, enqueued_disk_rev, artifact),
                 Ok(Err(err)) => Err(CompileRejectReason::Failed(err.to_string())),
                 Err(_) => Err(CompileRejectReason::Failed("page compiler panicked".into())),
             };
@@ -2726,7 +3317,6 @@ impl SchedulerInner {
                     }
                     Err(CompileRejectReason::StaleEpochQuarantineFailed(reason)) => {
                         state.discarded_stale_epoch = state.discarded_stale_epoch.saturating_add(1);
-                        state.quarantine_failures = state.quarantine_failures.saturating_add(1);
                         state.failed = state.failed.saturating_add(1);
                         state.last_error = Some(reason);
                     }
@@ -2757,12 +3347,17 @@ pub struct ActiveTurnGuard {
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        let prev = self.inner.active_turns.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            // Backend just transitioned to idle -> wake worker if a compile job is queued.
-            if let Ok(_guard) = self.inner.state.lock() {
+        // Hold `state` mutex across `active_turns` decrement + `last_turn_ended_at` update so
+        // the worker thread (which also inspects `active_turns` under `state`) can NEVER observe
+        // `active_turns == 0` before `last_turn_ended_at` is recorded for the idle-grace window.
+        if let Ok(mut guard) = self.inner.state.lock() {
+            let prev = self.inner.active_turns.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                guard.last_turn_ended_at = Some(Instant::now());
                 self.inner.work_cv.notify_one();
             }
+        } else {
+            self.inner.active_turns.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -2773,6 +3368,7 @@ impl Drop for ActiveTurnGuard {
 pub struct AsyncPageCompileScheduler {
     inner: Arc<SchedulerInner>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    persist_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AsyncPageCompileScheduler {
@@ -2807,7 +3403,69 @@ impl AsyncPageCompileScheduler {
         standalone_prefix_index: Option<Arc<Mutex<PrefixKvCacheIndex>>>,
     ) -> Result<Self> {
         config.validate()?;
+        // Restart durability guard: if an untouched empty `kv_page_session` is attached
+        // alongside a populated `page_store`, hydrate its `prefix_index` from disk so
+        // publishing a new page after restart never wipes previously persisted index entries.
+        let (session_writer_id, session_reconciled_disk_rev) =
+            if let Some(ref sess_arc) = kv_page_session {
+                let mut sess = sess_arc
+                    .lock()
+                    .map_err(|_| MindfallError::Runtime("kv_page_session mutex poisoned".into()))?;
+                if let Some(ref ps) = page_store {
+                    let stats = sess.prefix_index.stats();
+                    if sess.prefix_index.is_empty()
+                        && sess.prefix_index.persist_generation() == 0
+                        && stats.hits == 0
+                        && stats.misses == 0
+                        && stats.invalidations == 0
+                    {
+                        let loaded = PrefixKvCacheIndex::load_from_store(ps)?;
+                        if !loaded.is_empty() || loaded.base_disk_revision() > 0 {
+                            sess.prefix_index = loaded;
+                        }
+                    }
+                }
+                (
+                    sess.prefix_index.writer_id(),
+                    sess.prefix_index.reconciled_disk_revision(),
+                )
+            } else {
+                (0, 0)
+            };
+        let (standalone_writer_id, standalone_reconciled_disk_rev) =
+            if let Some(ref idx_arc) = standalone_prefix_index {
+                let mut idx = idx_arc
+                    .lock()
+                    .map_err(|_| MindfallError::Runtime("prefix_index mutex poisoned".into()))?;
+                if let Some(ref ps) = page_store {
+                    let stats = idx.stats();
+                    if idx.is_empty()
+                        && idx.persist_generation() == 0
+                        && stats.hits == 0
+                        && stats.misses == 0
+                        && stats.invalidations == 0
+                    {
+                        let loaded = PrefixKvCacheIndex::load_from_store(ps)?;
+                        if !loaded.is_empty() || loaded.base_disk_revision() > 0 {
+                            *idx = loaded;
+                        }
+                    }
+                }
+                (idx.writer_id(), idx.reconciled_disk_revision())
+            } else {
+                (0, 0)
+            };
         let enabled = config.enabled;
+        let (persist_writer, persist_handle) = if enabled && config.persist_prefix_index {
+            if let Some(ref ps) = page_store {
+                let (w, h) = PrefixIndexPersistWriter::spawn(Arc::clone(ps))?;
+                (Some(w), Some(h))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let inner = Arc::new(SchedulerInner {
             config,
             compiler,
@@ -2815,6 +3473,12 @@ impl AsyncPageCompileScheduler {
             page_store,
             kv_page_session,
             standalone_prefix_index,
+            persist_writer,
+            session_writer_id,
+            session_reconciled_disk_rev: AtomicU64::new(session_reconciled_disk_rev),
+            standalone_writer_id,
+            standalone_reconciled_disk_rev: AtomicU64::new(standalone_reconciled_disk_rev),
+            quarantine_failures: AtomicU64::new(0),
             after_publish_hook: Mutex::new(None),
             state: Mutex::new(SchedulerState::new()),
             work_cv: Condvar::new(),
@@ -2827,6 +3491,9 @@ impl AsyncPageCompileScheduler {
                 .name("mindfall-async-page-compile".into())
                 .spawn(move || worker_inner.worker_loop())
                 .map_err(|e| {
+                    if let Some(ref pw) = inner.persist_writer {
+                        pw.signal_shutdown();
+                    }
                     MindfallError::Runtime(format!("spawn async page compile worker failed: {e}"))
                 })?;
             Some(h)
@@ -2836,6 +3503,7 @@ impl AsyncPageCompileScheduler {
         Ok(Self {
             inner,
             worker: Mutex::new(handle),
+            persist_worker: Mutex::new(persist_handle),
         })
     }
 
@@ -2849,7 +3517,13 @@ impl AsyncPageCompileScheduler {
 
     /// Mark an inference turn as active on this backend until the returned guard is dropped.
     pub fn enter_turn(&self) -> ActiveTurnGuard {
-        self.inner.active_turns.fetch_add(1, Ordering::AcqRel);
+        let prev = self.inner.active_turns.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 && self.inner.config.idle_grace_ms > 0 {
+            // Wake worker immediately if it is sleeping in idle-grace wait so it resets cleanly.
+            if let Ok(_guard) = self.inner.state.lock() {
+                self.inner.work_cv.notify_one();
+            }
+        }
         ActiveTurnGuard {
             inner: Arc::clone(&self.inner),
         }
@@ -2908,6 +3582,15 @@ impl AsyncPageCompileScheduler {
             );
         }
 
+        let enqueued_disk_rev = if self.inner.store.is_none() {
+            self.inner
+                .page_store
+                .as_ref()
+                .map(|ps| ps.current_prefix_index_disk_revision())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let dkey = compile_job_key(&req);
         let mut verified_probe: Option<(String, Option<PageArtifactStatSnapshot>)> = None;
         let mut probes = 0usize;
@@ -2992,13 +3675,25 @@ impl AsyncPageCompileScheduler {
             break state;
         };
 
+        // Optional N-hit selective admission (`min_evidence_hits > 1`): admit a novel bundle
+        // into the compile queue only once it has been requested at least `min_evidence_hits`
+        // times within the current scope epoch, eliminating wasted compiles on one-off queries.
+        if self.inner.config.min_evidence_hits > 1 {
+            let seen = state.record_evidence_hit(&dkey);
+            let required = self.inner.config.min_evidence_hits;
+            if seen < required {
+                state.skipped_below_min_hits = state.skipped_below_min_hits.saturating_add(1);
+                return AsyncCompileEnqueueOutcome::SkippedBelowMinHits { seen, required };
+            }
+        }
+
         if state.queue.len() >= self.inner.config.max_queue_len {
             state.reclaim_stale_slots();
         }
         if state.queue.len() >= self.inner.config.max_queue_len {
             if self.inner.config.drop_oldest_on_full {
                 if let Some(evicted) = state.queue.pop_front() {
-                    state.queued_keys.remove(&compile_job_key(&evicted));
+                    state.queued_keys.remove(&compile_job_key(&evicted.req));
                 }
                 state.dropped_queue_full = state.dropped_queue_full.saturating_add(1);
             } else {
@@ -3008,7 +3703,10 @@ impl AsyncPageCompileScheduler {
         }
 
         state.queued_keys.insert(dkey);
-        state.queue.push_back(req);
+        state.queue.push_back(QueuedCompileJob {
+            req,
+            enqueued_disk_rev,
+        });
         state.enqueued = state.enqueued.saturating_add(1);
         self.inner.work_cv.notify_one();
         AsyncCompileEnqueueOutcome::Enqueued
@@ -3070,11 +3768,106 @@ impl AsyncPageCompileScheduler {
             .and_then(|s| s.last_compiled_format)
     }
 
+    /// Whether a background generation-ordered prefix-index persistence writer is active.
+    pub fn has_persist_writer(&self) -> bool {
+        self.inner.persist_writer.is_some()
+    }
+
+    /// Submit an off-lock, generation-tagged `PrefixKvCachePersistSnapshot` to the background
+    /// persistence writer (strictly ignoring snapshots with generation <= latest submitted).
+    pub fn submit_prefix_index_snapshot(&self, snapshot: PrefixKvCachePersistSnapshot) -> bool {
+        self.inner.submit_persist_snapshot(snapshot)
+    }
+
+    /// Invalidate entries referencing any memory ID in `memory_ids` for `tenant_id` in the
+    /// scheduler's attached `standalone_prefix_index` (e.g. multi-slot prewarm mode where
+    /// `kv_page_session` is `None`), and persist the post-invalidation snapshot when
+    /// `standalone_prefix_index` owns persistence.
+    pub fn invalidate_standalone_memories(
+        &self,
+        tenant_id: i64,
+        memory_ids: &[i64],
+    ) -> Result<usize> {
+        if tenant_id <= 0 || memory_ids.is_empty() {
+            return Ok(0);
+        }
+        let Some(ref idx_arc) = self.inner.standalone_prefix_index else {
+            return Ok(0);
+        };
+        let (evicted, persist_snap) = {
+            let mut idx = idx_arc
+                .lock()
+                .map_err(|_| MindfallError::Runtime("prefix_index mutex poisoned".into()))?;
+            let mut total = 0usize;
+            for &mid in memory_ids {
+                total = total.saturating_add(idx.invalidate_memory_revision(tenant_id, mid, None));
+            }
+            let snap = if total > 0
+                && self.inner.config.persist_prefix_index
+                && self.inner.kv_page_session.is_none()
+            {
+                Some(idx.snapshot_for_persist())
+            } else {
+                None
+            };
+            (total, snap)
+        };
+        if let Some(snap) = persist_snap {
+            if self.inner.persist_writer.is_some() {
+                let _ = self.inner.submit_persist_snapshot(snap);
+            } else if let Some(ref ps) = self.inner.page_store {
+                if ps
+                    .root()
+                    .join(crate::memory_page::PREFIX_KV_INDEX_FILENAME)
+                    .is_file()
+                {
+                    let _ = PrefixKvCacheIndex::save_snapshot_to_store(&snap, ps)?;
+                }
+            }
+        }
+        Ok(evicted)
+    }
+
+    /// Wait until all queued and in-flight prefix-index persistence writes finish.
+    pub fn wait_for_persist_idle(&self, timeout: Duration) -> bool {
+        match self.inner.persist_writer {
+            Some(ref pw) => pw.wait_for_idle(timeout),
+            None => true,
+        }
+    }
+
+    /// Most recent prefix-index persistence error message, if any.
+    pub fn last_persist_error(&self) -> Option<String> {
+        self.inner
+            .persist_writer
+            .as_ref()
+            .and_then(|pw| pw.stats().4)
+    }
+
+    /// Highest `PrefixKvCacheIndex` mutation generation durably written to disk so far.
+    pub fn last_persisted_generation(&self) -> u64 {
+        self.inner
+            .persist_writer
+            .as_ref()
+            .map(|pw| pw.stats().3)
+            .unwrap_or(0)
+    }
+
     /// Snapshot current scheduler counters and state.
     pub fn telemetry(&self) -> AsyncCompileTelemetry {
         let Ok(state) = self.inner.state.lock() else {
-            return AsyncCompileTelemetry::default();
+            return AsyncCompileTelemetry {
+                quarantine_failures: self.inner.quarantine_failures.load(Ordering::Acquire),
+                ..AsyncCompileTelemetry::default()
+            };
         };
+        let quarantine_failures = self.inner.quarantine_failures.load(Ordering::Acquire);
+        let (persist_writes, persist_bytes_written, persist_failures, _, _) = self
+            .inner
+            .persist_writer
+            .as_ref()
+            .map(|pw| pw.stats())
+            .unwrap_or((0, 0, 0, 0, None));
         AsyncCompileTelemetry {
             enqueued: state.enqueued,
             deduped: state.deduped,
@@ -3083,42 +3876,59 @@ impl AsyncPageCompileScheduler {
             completed_mhsp: state.completed_mhsp,
             completed_chsp: state.completed_chsp,
             discarded_stale_epoch: state.discarded_stale_epoch,
-            quarantine_failures: state.quarantine_failures,
+            quarantine_failures,
             failed: state.failed,
             dropped_queue_full: state.dropped_queue_full,
             pending_queue_len: state.queue.len(),
             in_flight: usize::from(state.in_flight_key.is_some()),
             current_scope_epoch: state.epoch_seq,
+            persist_writes,
+            persist_bytes_written,
+            persist_failures,
+            max_session_lock_hold_us: state.max_session_lock_hold_us,
+            skipped_below_min_hits: state.skipped_below_min_hits,
+            deferred_idle_grace: state.deferred_idle_grace,
         }
     }
 
-    /// Wait until all queued and in-flight compile jobs finish, or until `timeout` elapses.
-    /// Returns `true` if idle was reached before `timeout`.
+    /// Wait until all queued and in-flight compile jobs AND off-lock prefix-index persistence
+    /// writes finish, or until `timeout` elapses. Returns `true` if idle was reached before `timeout`.
     pub fn wait_for_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let Ok(mut state) = self.inner.state.lock() else {
-            return false;
-        };
-        while !state.is_idle() && !state.shutdown {
-            let now = Instant::now();
-            if now >= deadline {
+        let compile_idle = {
+            let Ok(mut state) = self.inner.state.lock() else {
                 return false;
-            }
-            let wait_dur = deadline.saturating_duration_since(now);
-            match self.inner.idle_cv.wait_timeout(state, wait_dur) {
-                Ok((g, res)) => {
-                    state = g;
-                    if !state.is_idle() && res.timed_out() {
-                        return false;
-                    }
+            };
+            while !state.is_idle() && !state.shutdown {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
                 }
-                Err(_) => return false,
+                let wait_dur = deadline.saturating_duration_since(now);
+                match self.inner.idle_cv.wait_timeout(state, wait_dur) {
+                    Ok((g, res)) => {
+                        state = g;
+                        if !state.is_idle() && res.timed_out() {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
             }
+            state.is_idle()
+        };
+        if !compile_idle {
+            return false;
         }
-        state.is_idle()
+        if let Some(ref pw) = self.inner.persist_writer {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            return pw.wait_for_idle(remaining);
+        }
+        true
     }
 
-    /// Signal the background worker to stop and join it cleanly (idempotent).
+    /// Signal the background worker to stop, join it, and then drain & join the persistence
+    /// writer cleanly so the latest registered generation is durably flushed (idempotent).
     pub fn shutdown(&self) {
         if let Ok(mut state) = self.inner.state.lock() {
             state.shutdown = true;
@@ -3126,6 +3936,14 @@ impl AsyncPageCompileScheduler {
             self.inner.idle_cv.notify_all();
         }
         if let Ok(mut guard) = self.worker.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Some(ref pw) = self.inner.persist_writer {
+            pw.signal_shutdown();
+        }
+        if let Ok(mut guard) = self.persist_worker.lock() {
             if let Some(handle) = guard.take() {
                 let _ = handle.join();
             }
@@ -3256,4 +4074,46 @@ fn decode_base64_rfc4648_bounded(input: &str, max_decoded_bytes: usize) -> Resul
         out.push((c << 6) | d);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod v8_tests {
+    use super::*;
+
+    #[test]
+    fn quarantine_failures_atomic_remains_visible_when_state_mutex_poisoned() {
+        struct NoopCompiler;
+        impl PageCompiler for NoopCompiler {
+            fn compile_page(&self, _req: &AsyncPageCompileRequest) -> Result<CompiledPageArtifact> {
+                Err(MindfallError::Runtime("unused".into()))
+            }
+        }
+        let sched = AsyncPageCompileScheduler::new(
+            AsyncPageCompileConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            Arc::new(NoopCompiler),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        sched
+            .inner
+            .quarantine_failures
+            .fetch_add(1, Ordering::AcqRel);
+        let inner = Arc::clone(&sched.inner);
+        let _ = std::thread::spawn(move || {
+            let _g = inner.state.lock().unwrap();
+            panic!("poison scheduler state mutex");
+        })
+        .join();
+        assert!(sched.inner.state.lock().is_err());
+        assert_eq!(
+            sched.telemetry().quarantine_failures,
+            1,
+            "telemetry().quarantine_failures must remain visible via AtomicU64 even when state mutex is poisoned"
+        );
+    }
 }

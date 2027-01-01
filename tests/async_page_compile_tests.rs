@@ -358,6 +358,7 @@ fn fix5_zero_critical_path_blocking_on_turn0_and_warm_hydrated_hit_on_turn1() {
                 compile_endpoint_url: None,
                 http_timeout: Duration::from_secs(5),
                 page_hmac_key: None,
+                ..Default::default()
             },
             compiler,
             Some(Arc::clone(&store)),
