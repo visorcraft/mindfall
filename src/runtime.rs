@@ -4628,16 +4628,28 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
 
         // Explicit `--kv-page <ref>`: O(1) direct validated manifest read without listing or
         // sorting the page directory, preserving missing-page and path-confinement behavior.
-        let mut explicit_manifest: Option<(String, crate::memory_page::MemoryPageManifest)> = None;
-        let (refs, rank_by_memory_id): (
-            Vec<String>,
-            Option<std::collections::HashMap<i64, usize>>,
-        ) = if let Some(ref target_ref) = self.kv_page_ref {
+        let mut explicit_queue: std::collections::VecDeque<(
+            String,
+            crate::memory_page::MemoryPageManifest,
+        )> = std::collections::VecDeque::new();
+        let mut auto_cursor: Option<crate::memory_page::MkkvCandidateCursor> = None;
+        let mut auto_batch_queue: std::collections::VecDeque<String> =
+            std::collections::VecDeque::new();
+        let mut auto_batch_size: usize = 1;
+        let mut rank_by_memory_id: Option<std::collections::HashMap<i64, usize>> = None;
+
+        if let Some(ref target_ref) = self.kv_page_ref {
             let Some(manifest) = page_store.try_read_manifest(target_ref)? else {
                 return Ok(None);
             };
-            explicit_manifest = Some((target_ref.clone(), manifest));
-            (vec![target_ref.clone()], None)
+            if manifest.representation_kind == "mongrel_kv"
+                && manifest.quantization == "mixed_v2"
+                && manifest.resolve_constituent_memory_ids(&[], &[]).is_ok()
+            {
+                explicit_queue.push_back((target_ref.clone(), manifest));
+            } else {
+                return Ok(None);
+            }
         } else {
             if prompt.trim().is_empty()
                 || self.config.tenant_id <= 0
@@ -4722,155 +4734,24 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             if rank_map.is_empty() && inactive_hit_ids.is_empty() {
                 return Ok(None);
             }
-            // Automatic resolution via rebuildable scoped catalog: O(|lookup_ids|) lookup
-            // without walking all stored manifests on disk.
-            let mut lookup_ids =
-                Vec::with_capacity(desired_memory_ids.len() + inactive_hit_ids.len());
-            lookup_ids.extend_from_slice(&desired_memory_ids);
-            lookup_ids.extend(inactive_hit_ids.iter().copied());
-            let cand_refs =
-                page_store.candidate_mkkv_refs_for_memories(self.config.tenant_id, &lookup_ids)?;
-            if cand_refs.is_empty() {
+            // Automatic resolution via O(1) exact-bundle + branch-and-bound constituent catalog
+            // cursor, opening disk manifests lazily only for candidates actually attempted.
+            let mut cursor = page_store.open_mkkv_candidate_cursor(
+                self.config.tenant_id,
+                desired_memory_ids.clone(),
+                desired_records.first().map(|r| r.valid_from_ts),
+                inactive_hit_ids.clone(),
+            )?;
+            let initial_batch =
+                page_store.next_ranked_mkkv_candidates(&mut cursor, auto_batch_size)?;
+            if initial_batch.is_empty() {
                 return Ok(None);
             }
-            (cand_refs, Some(rank_map))
-        };
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        struct CandidateCoverageScore {
-            exact_ordered_match: bool,
-            weighted_coverage: u64,
-            matched_count: usize,
-            unwanted_count: usize,
-            exact_prefix_match: bool,
-            ordered_prefix_len: usize,
-            primary_rank: usize,
+            auto_batch_queue.extend(initial_batch);
+            auto_batch_size = 2;
+            auto_cursor = Some(cursor);
+            rank_by_memory_id = Some(rank_map);
         }
-
-        let score_candidate = |manifest: &crate::memory_page::MemoryPageManifest,
-                               constituents: &[i64]|
-         -> Option<CandidateCoverageScore> {
-            let Some(ref rank_map) = rank_by_memory_id else {
-                return Some(CandidateCoverageScore {
-                    exact_ordered_match: true,
-                    weighted_coverage: u64::MAX,
-                    matched_count: constituents.len(),
-                    unwanted_count: 0,
-                    exact_prefix_match: true,
-                    ordered_prefix_len: constituents.len(),
-                    primary_rank: 0,
-                });
-            };
-            // Deduplicate constituent IDs so repeated IDs (e.g. `[1, 1, 2]`) cannot inflate
-            // weighted coverage or match count.
-            let mut seen_ids = HashSet::with_capacity(constituents.len());
-            let mut matched_count = 0usize;
-            let mut weighted_coverage = 0u64;
-            let mut hits_inactive = false;
-            for &cid in constituents {
-                if seen_ids.insert(cid) {
-                    if let Some(&rank) = rank_map.get(&cid) {
-                        matched_count = matched_count.saturating_add(1);
-                        weighted_coverage = weighted_coverage
-                            .saturating_add(1_000_000u64 / ((rank as u64).saturating_add(1)));
-                    } else if inactive_hit_ids.contains(&cid) {
-                        hits_inactive = true;
-                    }
-                }
-            }
-            if matched_count == 0 {
-                if hits_inactive {
-                    // Retain inactive/superseded candidates at strictly lowest score so
-                    // downstream snapshot validation still fails closed when no active page
-                    // exists, without ever skewing or outranking active candidates.
-                    return Some(CandidateCoverageScore {
-                        exact_ordered_match: false,
-                        weighted_coverage: 0,
-                        matched_count: 0,
-                        unwanted_count: constituents.len(),
-                        exact_prefix_match: false,
-                        ordered_prefix_len: 0,
-                        primary_rank: usize::MAX,
-                    });
-                }
-                return None;
-            }
-            let unwanted_count = constituents.len().saturating_sub(matched_count);
-            let ordered_prefix_len = constituents
-                .iter()
-                .zip(desired_memory_ids.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let exact_ordered_match = !desired_memory_ids.is_empty()
-                && constituents == desired_memory_ids.as_slice()
-                && desired_records
-                    .first()
-                    .is_none_or(|r| manifest.valid_from_ts == r.valid_from_ts);
-            let exact_prefix_match = !constituents.is_empty()
-                && constituents.len() <= desired_memory_ids.len()
-                && ordered_prefix_len == constituents.len();
-            let primary_rank = rank_map
-                .get(&manifest.memory_id)
-                .copied()
-                .unwrap_or(usize::MAX);
-            Some(CandidateCoverageScore {
-                exact_ordered_match,
-                weighted_coverage,
-                matched_count,
-                unwanted_count,
-                exact_prefix_match,
-                ordered_prefix_len,
-                primary_rank,
-            })
-        };
-
-        let mut candidates = Vec::new();
-        if let Some((page_ref, manifest)) = explicit_manifest {
-            if manifest.representation_kind == "mongrel_kv" && manifest.quantization == "mixed_v2" {
-                if let Ok(constituents) = manifest.resolve_constituent_memory_ids(&[], &[]) {
-                    if let Some(cov) = score_candidate(&manifest, &constituents) {
-                        candidates.push((page_ref, manifest, cov));
-                    }
-                }
-            }
-        } else {
-            for page_ref in refs {
-                let Some(manifest) = page_store.try_read_manifest(&page_ref)? else {
-                    page_store.evict_missing_catalog_ref(&page_ref);
-                    continue;
-                };
-                if manifest.representation_kind != "mongrel_kv"
-                    || manifest.quantization != "mixed_v2"
-                {
-                    continue;
-                }
-                let constituents = match manifest.resolve_constituent_memory_ids(&[], &[]) {
-                    Ok(ids) => ids,
-                    Err(_) => continue,
-                };
-                let Some(cov) = score_candidate(&manifest, &constituents) else {
-                    continue;
-                };
-                candidates.push((page_ref, manifest, cov));
-            }
-        }
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        candidates.sort_by(|a, b| {
-            b.2.exact_ordered_match
-                .cmp(&a.2.exact_ordered_match)
-                .then_with(|| b.2.weighted_coverage.cmp(&a.2.weighted_coverage))
-                .then_with(|| b.2.matched_count.cmp(&a.2.matched_count))
-                .then_with(|| a.2.unwanted_count.cmp(&b.2.unwanted_count))
-                .then_with(|| b.2.exact_prefix_match.cmp(&a.2.exact_prefix_match))
-                .then_with(|| b.2.ordered_prefix_len.cmp(&a.2.ordered_prefix_len))
-                .then_with(|| a.2.primary_rank.cmp(&b.2.primary_rank))
-                .then_with(|| b.1.policy_generation.cmp(&a.1.policy_generation))
-                .then_with(|| b.1.revision_id.cmp(&a.1.revision_id))
-                .then_with(|| b.1.valid_from_ts.cmp(&a.1.valid_from_ts))
-                .then_with(|| a.0.cmp(&b.0))
-        });
 
         let single_page_mode =
             self.kv_page_ref.is_some() || self.config.kv_max_superpage_pages <= 1;
@@ -4938,10 +4819,52 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             }
         };
 
-        for (page_ref, manifest, _cov) in candidates {
+        loop {
             if selected.len() >= max_pages {
                 break;
             }
+            let (page_ref, manifest) = if let Some(pair) = explicit_queue.pop_front() {
+                pair
+            } else if let Some(ref mut cursor) = auto_cursor {
+                let next_ref = loop {
+                    if let Some(pref) = auto_batch_queue.pop_front() {
+                        break Some(pref);
+                    }
+                    let batch = page_store.next_ranked_mkkv_candidates(cursor, auto_batch_size)?;
+                    if batch.is_empty() {
+                        break None;
+                    }
+                    auto_batch_queue.extend(batch);
+                    auto_batch_size = (auto_batch_size * 2).min(32);
+                };
+                let Some(page_ref) = next_ref else {
+                    break;
+                };
+                let Some(manifest) = page_store.try_read_manifest(&page_ref)? else {
+                    page_store.evict_missing_catalog_ref(&page_ref);
+                    continue;
+                };
+                if manifest.representation_kind != "mongrel_kv"
+                    || manifest.quantization != "mixed_v2"
+                {
+                    continue;
+                }
+                let constituents = match manifest.resolve_constituent_memory_ids(&[], &[]) {
+                    Ok(ids) => ids,
+                    Err(_) => continue,
+                };
+                if let Some(ref rank_map) = rank_by_memory_id {
+                    let hits_any = constituents
+                        .iter()
+                        .any(|cid| rank_map.contains_key(cid) || inactive_hit_ids.contains(cid));
+                    if !hits_any {
+                        continue;
+                    }
+                }
+                (page_ref, manifest)
+            } else {
+                break;
+            };
             if !single_page_mode && selected_memory_ids.contains(&manifest.memory_id) {
                 continue;
             }
@@ -5211,6 +5134,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 for &cid in page.constituent_memory_ids() {
                                     selected_memory_ids.insert(cid);
                                 }
+                                if let Some(ref mut cursor) = auto_cursor {
+                                    cursor.exclude_memory_ids(
+                                        std::iter::once(page.memory_id())
+                                            .chain(page.constituent_memory_ids().iter().copied()),
+                                    );
+                                }
                                 selected.push(page);
                             } else {
                                 if page.n_tokens > self.config.kv_superpage_max_tokens {
@@ -5269,6 +5198,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                 selected_memory_ids.insert(page.memory_id());
                                 for &cid in page.constituent_memory_ids() {
                                     selected_memory_ids.insert(cid);
+                                }
+                                if let Some(ref mut cursor) = auto_cursor {
+                                    cursor.exclude_memory_ids(
+                                        std::iter::once(page.memory_id())
+                                            .chain(page.constituent_memory_ids().iter().copied()),
+                                    );
                                 }
                                 selected.push(page);
                             }
@@ -9314,8 +9249,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 )
             }
             None => {
-                let index = page_store.load_composite_index()?;
-                let scan = page_store.scan_hybrid_page_candidates(family, &index)?;
+                let stale_refs = page_store.load_persisted_composite_stale_set()?;
+                let scan = page_store.scan_hybrid_exact_bundle_candidates(
+                    family,
+                    self.config.tenant_id,
+                    &packed.ordered_revisions,
+                    &stale_refs,
+                )?;
                 let c = HybridScanCounts {
                     candidates: scan.candidates.len(),
                     foreign_family_skipped: scan.foreign_family_skipped,

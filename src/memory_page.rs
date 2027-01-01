@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cascade_state_page::CascadeStatePage;
 use crate::error::{MindfallError, Result};
@@ -4631,8 +4632,43 @@ pub fn plan_authorized_kv_injection_any_with_hmac_and_system_prompt(
 ///
 /// Rebuildable at any time from published `*.manifest.json` files on disk.
 pub const PAGE_CATALOG_FILENAME: &str = "_mindfall_page_catalog.jsonl";
-const PAGE_CATALOG_VERSION: u32 = 1;
+const PAGE_CATALOG_VERSION: u32 = 2;
 const MAX_PAGE_CATALOG_BYTES: usize = 64 * 1024 * 1024;
+
+fn default_true() -> bool {
+    true
+}
+
+fn hash_mkkv_exact_bundle(tenant_id: i64, constituents: &[i64]) -> u64 {
+    let mut buf = Vec::with_capacity(24 + constituents.len().saturating_mul(8));
+    buf.extend_from_slice(b"mkkv_exact_v1\0");
+    buf.extend_from_slice(&tenant_id.to_le_bytes());
+    buf.extend_from_slice(&(constituents.len() as u64).to_le_bytes());
+    for &cid in constituents {
+        buf.extend_from_slice(&cid.to_le_bytes());
+    }
+    xxh3_64(&buf)
+}
+
+fn hash_hybrid_exact_bundle(
+    family: &str,
+    tenant_id: i64,
+    ordered_revisions: &[OrderedRevision],
+) -> u64 {
+    let mut buf = Vec::with_capacity(64 + ordered_revisions.len().saturating_mul(88));
+    buf.extend_from_slice(b"hybrid_exact_v1\0");
+    buf.extend_from_slice(&(family.len() as u64).to_le_bytes());
+    buf.extend_from_slice(family.as_bytes());
+    buf.extend_from_slice(&tenant_id.to_le_bytes());
+    buf.extend_from_slice(&(ordered_revisions.len() as u64).to_le_bytes());
+    for rev in ordered_revisions {
+        buf.extend_from_slice(&rev.memory_id.to_le_bytes());
+        buf.extend_from_slice(&rev.revision_id.to_le_bytes());
+        buf.extend_from_slice(&(rev.content_hash.len() as u64).to_le_bytes());
+        buf.extend_from_slice(rev.content_hash.as_bytes());
+    }
+    xxh3_64(&buf)
+}
 
 /// Snapshot of `MemoryPageStore` filesystem / catalog I/O counters for observability
 /// and scaling regression verification.
@@ -4643,6 +4679,8 @@ pub struct PageStoreMetricsSnapshot {
     pub json_parses: u64,
     pub catalog_hits: u64,
     pub catalog_rebuilds: u64,
+    #[serde(default)]
+    pub catalog_candidates_examined: u64,
 }
 
 #[derive(Debug, Default)]
@@ -4652,6 +4690,7 @@ struct PageStoreMetrics {
     json_parses: AtomicU64,
     catalog_hits: AtomicU64,
     catalog_rebuilds: AtomicU64,
+    catalog_candidates_examined: AtomicU64,
 }
 
 impl PageStoreMetrics {
@@ -4662,6 +4701,7 @@ impl PageStoreMetrics {
             json_parses: self.json_parses.load(Ordering::Relaxed),
             catalog_hits: self.catalog_hits.load(Ordering::Relaxed),
             catalog_rebuilds: self.catalog_rebuilds.load(Ordering::Relaxed),
+            catalog_candidates_examined: self.catalog_candidates_examined.load(Ordering::Relaxed),
         }
     }
 
@@ -4671,6 +4711,7 @@ impl PageStoreMetrics {
         self.json_parses.store(0, Ordering::Relaxed);
         self.catalog_hits.store(0, Ordering::Relaxed);
         self.catalog_rebuilds.store(0, Ordering::Relaxed);
+        self.catalog_candidates_examined.store(0, Ordering::Relaxed);
     }
 }
 
@@ -4781,19 +4822,36 @@ fn is_readonly_or_permission_io_err(err: &std::io::Error) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InFlightPrefixWalAppend {
+    writer_id: u64,
+    wal_identity: FileIdentity,
+    min_len: u64,
+    max_len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PrefixIndexDiskCache {
-    identity: FileIdentity,
-    len: u64,
+    ckpt_identity: FileIdentity,
+    ckpt_len: u64,
+    wal_identity: Option<FileIdentity>,
+    wal_len: u64,
+    wal_records: usize,
+    tombstone_count: usize,
     disk_revision: u64,
     last_writer_id: u64,
     last_writer_generation: u64,
     max_tombstone_rev: u64,
     tombstone_horizon_rev: u64,
+    max_foreign_tombstone_rev: u64,
+    foreign_horizon_rev: u64,
     has_external_merged_entries: bool,
     /// If `Some(w)`, every tombstone currently persisted on disk was written solely by writer `w`.
     /// When `None` (or `Some(other != w)`), writer `w` must reconcile against on-disk tombstones
-    /// until `w.reconciled_disk_revision >= max_tombstone_rev`.
+    /// until `w.reconciled_disk_revision >= max_foreign_tombstone_rev`.
     tombstones_only_from_writer: Option<u64>,
+    /// Bounded in-flight WAL append window owned by this process under `_lock` so the same
+    /// writer's concurrent foreground readers do not false-miss and cold-reload during `fsync`.
+    in_flight_wal: Option<InFlightPrefixWalAppend>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4809,12 +4867,23 @@ struct PageCatalogEntry {
     hybrid_family: Option<String>,
     #[serde(default)]
     is_composite: bool,
+    #[serde(default)]
+    policy_generation: u64,
+    #[serde(default)]
+    revision_id: i64,
+    #[serde(default)]
+    valid_from_ts: i64,
+    #[serde(default = "default_true")]
+    constituents_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exact_bundle_hash: Option<u64>,
 }
 
 impl PageCatalogEntry {
     fn from_manifest(manifest: &MemoryPageManifest) -> Self {
         let mut constituents = Vec::new();
         let mut seen = HashSet::new();
+        let mut constituents_valid = true;
         if manifest.is_composite() && !manifest.ordered_revisions.is_empty() {
             for rev in &manifest.ordered_revisions {
                 if seen.insert(rev.memory_id) {
@@ -4828,8 +4897,28 @@ impl PageCatalogEntry {
                 }
             }
         } else {
+            constituents_valid = false;
             constituents.push(manifest.memory_id);
         }
+        let hybrid_family = manifest.hybrid_family().map(|f| f.as_str().to_string());
+        let is_mkkv =
+            manifest.representation_kind == "mongrel_kv" && manifest.quantization == "mixed_v2";
+        let exact_bundle_hash = if is_mkkv && constituents_valid {
+            Some(hash_mkkv_exact_bundle(
+                manifest.principal_scope.0,
+                &constituents,
+            ))
+        } else if manifest.is_composite() {
+            hybrid_family.as_ref().map(|fam| {
+                hash_hybrid_exact_bundle(
+                    fam,
+                    manifest.principal_scope.0,
+                    &manifest.ordered_revisions,
+                )
+            })
+        } else {
+            None
+        };
         Self {
             page_ref: manifest.payload_reference.clone(),
             tenant_id: manifest.principal_scope.0,
@@ -4838,13 +4927,277 @@ impl PageCatalogEntry {
             constituent_memory_ids: constituents,
             representation_kind: manifest.representation_kind.clone(),
             quantization: manifest.quantization.clone(),
-            hybrid_family: manifest.hybrid_family().map(|f| f.as_str().to_string()),
+            hybrid_family,
             is_composite: manifest.is_composite(),
+            policy_generation: manifest.policy_generation,
+            revision_id: manifest.revision_id,
+            valid_from_ts: manifest.valid_from_ts,
+            constituents_valid,
+            exact_bundle_hash,
         }
     }
 
     fn is_mkkv_v2(&self) -> bool {
         self.representation_kind == "mongrel_kv" && self.quantization == "mixed_v2"
+    }
+
+    fn effective_mkkv_exact_hash(&self) -> u64 {
+        self.exact_bundle_hash
+            .unwrap_or_else(|| hash_mkkv_exact_bundle(self.tenant_id, &self.constituent_memory_ids))
+    }
+}
+
+/// Static ranking key for an MKKV catalog entry: higher static quality sorts FIRST
+/// (`constituent_len ASC`, `policy_generation DESC`, `revision_id DESC`, `valid_from_ts DESC`,
+/// `page_ref ASC`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MkkvStaticRankKey {
+    constituent_len: usize,
+    rev_policy_generation: std::cmp::Reverse<u64>,
+    rev_revision_id: std::cmp::Reverse<i64>,
+    rev_valid_from_ts: std::cmp::Reverse<i64>,
+    page_ref: String,
+}
+
+impl MkkvStaticRankKey {
+    fn from_entry(entry: &PageCatalogEntry) -> Self {
+        Self {
+            constituent_len: entry.constituent_memory_ids.len(),
+            rev_policy_generation: std::cmp::Reverse(entry.policy_generation),
+            rev_revision_id: std::cmp::Reverse(entry.revision_id),
+            rev_valid_from_ts: std::cmp::Reverse(entry.valid_from_ts),
+            page_ref: entry.page_ref.clone(),
+        }
+    }
+
+    fn min_for_len(len: usize) -> Self {
+        Self {
+            constituent_len: len,
+            rev_policy_generation: std::cmp::Reverse(u64::MAX),
+            rev_revision_id: std::cmp::Reverse(i64::MAX),
+            rev_valid_from_ts: std::cmp::Reverse(i64::MAX),
+            page_ref: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HybridStaticRankKey {
+    rev_policy_generation: std::cmp::Reverse<u64>,
+    page_ref: String,
+}
+
+impl HybridStaticRankKey {
+    fn from_entry(entry: &PageCatalogEntry) -> Self {
+        Self {
+            rev_policy_generation: std::cmp::Reverse(entry.policy_generation),
+            page_ref: entry.page_ref.clone(),
+        }
+    }
+}
+
+/// Complete ranking key mirroring `MindfallRuntime::resolve_kv_page_from_store`'s exact
+/// 11-tuple candidate ordering (`Ord` places higher-ranked candidates GREATER for `BinaryHeap`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MkkvFullRankKey {
+    exact_ordered_match: bool,
+    weighted_coverage: u64,
+    matched_count: usize,
+    unwanted_count: usize,
+    exact_prefix_match: bool,
+    ordered_prefix_len: usize,
+    primary_rank: usize,
+    policy_generation: u64,
+    revision_id: i64,
+    valid_from_ts: i64,
+    page_ref_is_max_bound: bool,
+    page_ref: String,
+}
+
+impl Ord for MkkvFullRankKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.exact_ordered_match
+            .cmp(&other.exact_ordered_match)
+            .then_with(|| self.weighted_coverage.cmp(&other.weighted_coverage))
+            .then_with(|| self.matched_count.cmp(&other.matched_count))
+            .then_with(|| other.unwanted_count.cmp(&self.unwanted_count))
+            .then_with(|| self.exact_prefix_match.cmp(&other.exact_prefix_match))
+            .then_with(|| self.ordered_prefix_len.cmp(&other.ordered_prefix_len))
+            .then_with(|| other.primary_rank.cmp(&self.primary_rank))
+            .then_with(|| self.policy_generation.cmp(&other.policy_generation))
+            .then_with(|| self.revision_id.cmp(&other.revision_id))
+            .then_with(|| self.valid_from_ts.cmp(&other.valid_from_ts))
+            .then_with(|| self.page_ref_is_max_bound.cmp(&other.page_ref_is_max_bound))
+            .then_with(|| other.page_ref.cmp(&self.page_ref))
+    }
+}
+
+impl PartialOrd for MkkvFullRankKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTermBucket {
+    Long,
+    Short(usize),
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTermScan {
+    rank: usize,
+    mem_id: i64,
+    long_start_len: usize,
+    bucket: ActiveTermBucket,
+    last_key: Option<MkkvStaticRankKey>,
+}
+
+/// Stateful, zero-lock-held-I/O streaming candidate ranker for automatic MKKV page resolution.
+///
+/// Yields candidate `page_ref`s in provably identical global rank order to scanning and sorting
+/// every manifest on disk, while resolving exact-bundle queries and hot-key partial-coverage
+/// queries in O(1) examined entries and O(1) manifest opens.
+#[derive(Debug, Clone)]
+pub struct MkkvCandidateCursor {
+    tenant_id: i64,
+    desired_memory_ids: Vec<i64>,
+    desired_first_valid_from_ts: Option<i64>,
+    rank_map: HashMap<i64, usize>,
+    inactive_hit_ids: HashSet<i64>,
+    catalog_version: u64,
+    initialized: bool,
+    foreign_mode: bool,
+    foreign_queue: VecDeque<String>,
+    exact_checked: bool,
+    /// Remaining unscanned active term ranks (indices into `desired_memory_ids`).
+    unscanned_ranks: Vec<usize>,
+    active_scan: Option<ActiveTermScan>,
+    inactive_scanned: bool,
+    seen_refs: HashSet<String>,
+    yielded_refs: HashSet<String>,
+    excluded_memory_ids: HashSet<i64>,
+    heap: BinaryHeap<MkkvFullRankKey>,
+}
+
+impl MkkvCandidateCursor {
+    /// Exclude additional memory IDs (already covered by previously selected superpage sources)
+    /// so subsequent candidate batches skip overlapping pages and hot buckets in O(1).
+    pub fn exclude_memory_ids(&mut self, ids: impl IntoIterator<Item = i64>) {
+        let mut changed = false;
+        for id in ids {
+            if self.excluded_memory_ids.insert(id) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.unscanned_ranks.retain(|&r| {
+                !self
+                    .excluded_memory_ids
+                    .contains(&self.desired_memory_ids[r])
+            });
+            if let Some(ref active) = self.active_scan {
+                if self.excluded_memory_ids.contains(&active.mem_id) {
+                    self.active_scan = None;
+                }
+            }
+        }
+    }
+
+    fn reset_scan_preserving_yielded(&mut self, new_version: u64) {
+        self.catalog_version = new_version;
+        self.initialized = false;
+        self.foreign_mode = false;
+        self.foreign_queue.clear();
+        self.exact_checked = false;
+        self.unscanned_ranks.clear();
+        self.active_scan = None;
+        self.inactive_scanned = false;
+        self.seen_refs.clear();
+        self.heap.clear();
+    }
+
+    fn score_entry(&self, entry: &PageCatalogEntry) -> Option<MkkvFullRankKey> {
+        if !entry.is_mkkv_v2() || !entry.constituents_valid {
+            return None;
+        }
+        if !self.excluded_memory_ids.is_empty()
+            && (self.excluded_memory_ids.contains(&entry.memory_id)
+                || entry
+                    .constituent_memory_ids
+                    .iter()
+                    .any(|cid| self.excluded_memory_ids.contains(cid)))
+        {
+            return None;
+        }
+        let constituents = &entry.constituent_memory_ids;
+        let mut seen_ids = HashSet::with_capacity(constituents.len());
+        let mut matched_count = 0usize;
+        let mut weighted_coverage = 0u64;
+        let mut hits_inactive = false;
+        for &cid in constituents {
+            if seen_ids.insert(cid) {
+                if let Some(&rank) = self.rank_map.get(&cid) {
+                    matched_count = matched_count.saturating_add(1);
+                    weighted_coverage = weighted_coverage
+                        .saturating_add(1_000_000u64 / ((rank as u64).saturating_add(1)));
+                } else if self.inactive_hit_ids.contains(&cid) {
+                    hits_inactive = true;
+                }
+            }
+        }
+        if matched_count == 0 {
+            if hits_inactive {
+                return Some(MkkvFullRankKey {
+                    exact_ordered_match: false,
+                    weighted_coverage: 0,
+                    matched_count: 0,
+                    unwanted_count: constituents.len(),
+                    exact_prefix_match: false,
+                    ordered_prefix_len: 0,
+                    primary_rank: usize::MAX,
+                    policy_generation: entry.policy_generation,
+                    revision_id: entry.revision_id,
+                    valid_from_ts: entry.valid_from_ts,
+                    page_ref_is_max_bound: false,
+                    page_ref: entry.page_ref.clone(),
+                });
+            }
+            return None;
+        }
+        let unwanted_count = constituents.len().saturating_sub(matched_count);
+        let ordered_prefix_len = constituents
+            .iter()
+            .zip(self.desired_memory_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let exact_ordered_match = !self.desired_memory_ids.is_empty()
+            && constituents.as_slice() == self.desired_memory_ids.as_slice()
+            && self
+                .desired_first_valid_from_ts
+                .is_none_or(|ts| entry.valid_from_ts == ts);
+        let exact_prefix_match = !constituents.is_empty()
+            && constituents.len() <= self.desired_memory_ids.len()
+            && ordered_prefix_len == constituents.len();
+        let primary_rank = self
+            .rank_map
+            .get(&entry.memory_id)
+            .copied()
+            .unwrap_or(usize::MAX);
+        Some(MkkvFullRankKey {
+            exact_ordered_match,
+            weighted_coverage,
+            matched_count,
+            unwanted_count,
+            exact_prefix_match,
+            ordered_prefix_len,
+            primary_rank,
+            policy_generation: entry.policy_generation,
+            revision_id: entry.revision_id,
+            valid_from_ts: entry.valid_from_ts,
+            page_ref_is_max_bound: false,
+            page_ref: entry.page_ref.clone(),
+        })
     }
 }
 
@@ -4859,13 +5212,17 @@ enum PageCatalogRecord {
 #[derive(Debug, Default)]
 struct ScopedPageCatalogState {
     loaded: bool,
+    catalog_version: u64,
     log_len: u64,
     log_identity: Option<FileIdentity>,
     known_dir_stamp: Option<DirStamp>,
     entries: HashMap<String, PageCatalogEntry>,
-    mkkv_by_memory: HashMap<i64, Vec<String>>,
-    hybrid_by_family: HashMap<String, Vec<String>>,
-    composite_by_memory: HashMap<i64, Vec<String>>,
+    mkkv_by_memory: HashMap<i64, BTreeSet<String>>,
+    mkkv_by_tenant_memory: HashMap<(i64, i64), BTreeSet<MkkvStaticRankKey>>,
+    mkkv_exact_by_scope_hash: HashMap<(i64, u64), BTreeSet<MkkvStaticRankKey>>,
+    hybrid_by_family: HashMap<String, BTreeSet<String>>,
+    hybrid_exact_by_scope_hash: HashMap<(String, i64, u64), BTreeSet<HybridStaticRankKey>>,
+    composite_by_memory: HashMap<i64, BTreeSet<String>>,
 }
 
 impl ScopedPageCatalogState {
@@ -4873,27 +5230,48 @@ impl ScopedPageCatalogState {
         if self.entries.contains_key(&entry.page_ref) {
             self.remove_entry(&entry.page_ref);
         }
+        self.catalog_version = self.catalog_version.saturating_add(1);
         let pref = entry.page_ref.clone();
         if entry.is_mkkv_v2() {
+            let rank_key = MkkvStaticRankKey::from_entry(&entry);
             for &mid in &entry.constituent_memory_ids {
-                let bucket = self.mkkv_by_memory.entry(mid).or_default();
-                if !bucket.iter().any(|r| r == &pref) {
-                    bucket.push(pref.clone());
-                }
+                self.mkkv_by_memory
+                    .entry(mid)
+                    .or_default()
+                    .insert(pref.clone());
+                self.mkkv_by_tenant_memory
+                    .entry((entry.tenant_id, mid))
+                    .or_default()
+                    .insert(rank_key.clone());
+            }
+            if entry.constituents_valid && !entry.constituent_memory_ids.is_empty() {
+                let h = entry.effective_mkkv_exact_hash();
+                self.mkkv_exact_by_scope_hash
+                    .entry((entry.tenant_id, h))
+                    .or_default()
+                    .insert(rank_key);
             }
         }
         if let Some(ref fam) = entry.hybrid_family {
-            let bucket = self.hybrid_by_family.entry(fam.clone()).or_default();
-            if !bucket.iter().any(|r| r == &pref) {
-                bucket.push(pref.clone());
+            self.hybrid_by_family
+                .entry(fam.clone())
+                .or_default()
+                .insert(pref.clone());
+            if entry.is_composite {
+                if let Some(h) = entry.exact_bundle_hash {
+                    self.hybrid_exact_by_scope_hash
+                        .entry((fam.clone(), entry.tenant_id, h))
+                        .or_default()
+                        .insert(HybridStaticRankKey::from_entry(&entry));
+                }
             }
         }
         if entry.is_composite {
             for &mid in &entry.constituent_memory_ids {
-                let bucket = self.composite_by_memory.entry(mid).or_default();
-                if !bucket.iter().any(|r| r == &pref) {
-                    bucket.push(pref.clone());
-                }
+                self.composite_by_memory
+                    .entry(mid)
+                    .or_default()
+                    .insert(pref.clone());
             }
         }
         self.entries.insert(pref, entry);
@@ -4903,30 +5281,65 @@ impl ScopedPageCatalogState {
         let Some(old) = self.entries.remove(page_ref) else {
             return;
         };
+        self.catalog_version = self.catalog_version.saturating_add(1);
         if old.is_mkkv_v2() {
-            for mid in &old.constituent_memory_ids {
-                if let Some(bucket) = self.mkkv_by_memory.get_mut(mid) {
-                    bucket.retain(|r| r != page_ref);
+            let rank_key = MkkvStaticRankKey::from_entry(&old);
+            for &mid in &old.constituent_memory_ids {
+                if let Some(bucket) = self.mkkv_by_memory.get_mut(&mid) {
+                    bucket.remove(page_ref);
                     if bucket.is_empty() {
-                        self.mkkv_by_memory.remove(mid);
+                        self.mkkv_by_memory.remove(&mid);
+                    }
+                }
+                if let Some(bucket) = self.mkkv_by_tenant_memory.get_mut(&(old.tenant_id, mid)) {
+                    bucket.remove(&rank_key);
+                    if bucket.is_empty() {
+                        self.mkkv_by_tenant_memory.remove(&(old.tenant_id, mid));
+                    }
+                }
+            }
+            if old.constituents_valid && !old.constituent_memory_ids.is_empty() {
+                let h = old.effective_mkkv_exact_hash();
+                if let Some(bucket) = self.mkkv_exact_by_scope_hash.get_mut(&(old.tenant_id, h)) {
+                    bucket.remove(&rank_key);
+                    if bucket.is_empty() {
+                        self.mkkv_exact_by_scope_hash.remove(&(old.tenant_id, h));
                     }
                 }
             }
         }
         if let Some(ref fam) = old.hybrid_family {
             if let Some(bucket) = self.hybrid_by_family.get_mut(fam) {
-                bucket.retain(|r| r != page_ref);
+                bucket.remove(page_ref);
                 if bucket.is_empty() {
                     self.hybrid_by_family.remove(fam);
                 }
             }
+            if old.is_composite {
+                if let Some(h) = old.exact_bundle_hash {
+                    let hkey = HybridStaticRankKey::from_entry(&old);
+                    if let Some(bucket) =
+                        self.hybrid_exact_by_scope_hash
+                            .get_mut(&(fam.clone(), old.tenant_id, h))
+                    {
+                        bucket.remove(&hkey);
+                        if bucket.is_empty() {
+                            self.hybrid_exact_by_scope_hash.remove(&(
+                                fam.clone(),
+                                old.tenant_id,
+                                h,
+                            ));
+                        }
+                    }
+                }
+            }
         }
         if old.is_composite {
-            for mid in &old.constituent_memory_ids {
-                if let Some(bucket) = self.composite_by_memory.get_mut(mid) {
-                    bucket.retain(|r| r != page_ref);
+            for &mid in &old.constituent_memory_ids {
+                if let Some(bucket) = self.composite_by_memory.get_mut(&mid) {
+                    bucket.remove(page_ref);
                     if bucket.is_empty() {
-                        self.composite_by_memory.remove(mid);
+                        self.composite_by_memory.remove(&mid);
                     }
                 }
             }
@@ -5058,54 +5471,92 @@ impl MemoryPageStore {
         let _ = f.set_modified(target);
     }
 
-    /// Return `true` iff on-disk `_mindfall_prefix_kv_index.json` may contain tombstones or a
-    /// pruned tombstone horizon from an external writer newer than `reconciled_disk_revision`
-    /// (O(1) fast check on uncontended Unix path).
+    /// Return `true` iff on-disk `_mindfall_prefix_kv_index.json` (+ companion delta WAL)
+    /// may contain tombstones or a pruned tombstone horizon from an external writer newer
+    /// than `reconciled_disk_revision` (O(1) fast check on uncontended Unix path).
     pub(crate) fn prefix_index_may_have_external_tombstones_after(
         &self,
         writer_id: u64,
         reconciled_disk_revision: u64,
     ) -> bool {
         let target = self.root.join(PREFIX_KV_INDEX_FILENAME);
+        let wal_target = self.root.join(PREFIX_KV_INDEX_WAL_FILENAME);
         let Some((cur_id, cur_len)) = file_identity_and_len(&target) else {
-            return false;
+            // If an orphan WAL exists without a base checkpoint, return true so load_from_store
+            // fails closed rather than silently treating the store as clean.
+            return wal_target.exists();
         };
+        let cur_wal = file_identity_and_len(&wal_target);
+        let cur_wal_id = cur_wal.map(|(id, _)| id);
+        let cur_wal_len = cur_wal.map_or(0, |(_, len)| len);
         #[cfg(unix)]
         if let Ok(guard) = self.prefix_index_cache.lock() {
             if let Some(cached) = *guard {
-                if cached.identity == cur_id
-                    && cached.len == cur_len
+                let wal_matches_committed =
+                    cached.wal_identity == cur_wal_id && cached.wal_len == cur_wal_len;
+                let wal_matches_in_flight = cached.in_flight_wal.is_some_and(|inf| {
+                    inf.writer_id == writer_id
+                        && cur_wal_id == Some(inf.wal_identity)
+                        && cur_wal_len >= inf.min_len
+                        && cur_wal_len <= inf.max_len
+                });
+                if cached.ckpt_identity == cur_id
+                    && cached.ckpt_len == cur_len
+                    && (wal_matches_committed || wal_matches_in_flight)
                     && cached.last_writer_id == writer_id
                     && (cached.tombstones_only_from_writer == Some(writer_id)
-                        || (cached.max_tombstone_rev <= reconciled_disk_revision
-                            && cached.tombstone_horizon_rev <= reconciled_disk_revision))
+                        || (cached.max_foreign_tombstone_rev <= reconciled_disk_revision
+                            && cached.foreign_horizon_rev <= reconciled_disk_revision))
                 {
                     return false;
                 }
             }
         }
         #[cfg(not(unix))]
-        let _ = (cur_id, cur_len, writer_id, reconciled_disk_revision);
+        let _ = (
+            cur_id,
+            cur_len,
+            cur_wal_id,
+            cur_wal_len,
+            writer_id,
+            reconciled_disk_revision,
+        );
         true
     }
 
     /// Observe the current on-disk `PrefixKvCacheIndex` `disk_revision` (O(1) stat-cached on
-    /// Unix; falls back to bounded read if cache is cold or file changed).
+    /// Unix; falls back to bounded read if cache is cold or checkpoint/WAL files changed).
     pub(crate) fn current_prefix_index_disk_revision(&self) -> u64 {
         let target = self.root.join(PREFIX_KV_INDEX_FILENAME);
+        let wal_target = self.root.join(PREFIX_KV_INDEX_WAL_FILENAME);
         let Some((cur_id, cur_len)) = file_identity_and_len(&target) else {
             return 0;
         };
+        let cur_wal = file_identity_and_len(&wal_target);
+        let cur_wal_id = cur_wal.map(|(id, _)| id);
+        let cur_wal_len = cur_wal.map_or(0, |(_, len)| len);
         #[cfg(unix)]
         if let Ok(guard) = self.prefix_index_cache.lock() {
             if let Some(cached) = *guard {
-                if cached.identity == cur_id && cached.len == cur_len {
+                let wal_matches_committed =
+                    cached.wal_identity == cur_wal_id && cached.wal_len == cur_wal_len;
+                let wal_matches_in_flight = cached.in_flight_wal.is_some_and(|inf| {
+                    cur_wal_id == Some(inf.wal_identity)
+                        && cur_wal_len >= inf.min_len
+                        && cur_wal_len <= inf.max_len
+                });
+                if cached.ckpt_identity == cur_id
+                    && cached.ckpt_len == cur_len
+                    && (wal_matches_committed || wal_matches_in_flight)
+                {
+                    // Conservative lower bound: returns the already-committed `disk_revision`
+                    // strictly below any in-flight WAL append so concurrent tombstones always supersede.
                     return cached.disk_revision;
                 }
             }
         }
         #[cfg(not(unix))]
-        let _ = (cur_id, cur_len);
+        let _ = (cur_id, cur_len, cur_wal_id, cur_wal_len);
         PrefixKvCacheIndex::load_from_store(self)
             .map(|idx| idx.base_disk_revision())
             .unwrap_or(0)
@@ -5457,6 +5908,601 @@ impl MemoryPageStore {
             foreign_refs.into_iter().collect()
         };
         out.sort();
+        Ok(out)
+    }
+
+    /// Open a streaming, provably-exact candidate ranker for automatic MKKV page resolution.
+    ///
+    /// Performs O(1) exact-bundle lookup first and O(1) rarest-constituent + length-bucketed
+    /// branch-and-bound partial coverage ranking without scanning hot-key posting lists or
+    /// opening non-winning manifests from disk.
+    pub fn open_mkkv_candidate_cursor(
+        &self,
+        tenant_id: i64,
+        desired_memory_ids: Vec<i64>,
+        desired_first_valid_from_ts: Option<i64>,
+        inactive_hit_ids: HashSet<i64>,
+    ) -> Result<MkkvCandidateCursor> {
+        self.ensure_catalog_fresh()?;
+        let mut dedup_desired = Vec::with_capacity(desired_memory_ids.len());
+        let mut rank_map = HashMap::with_capacity(desired_memory_ids.len());
+        for mid in desired_memory_ids {
+            let next_rank = dedup_desired.len();
+            if let std::collections::hash_map::Entry::Vacant(e) = rank_map.entry(mid) {
+                e.insert(next_rank);
+                dedup_desired.push(mid);
+            }
+        }
+        let catalog_version = self
+            .catalog
+            .lock()
+            .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?
+            .catalog_version;
+        Ok(MkkvCandidateCursor {
+            tenant_id,
+            desired_memory_ids: dedup_desired,
+            desired_first_valid_from_ts,
+            rank_map,
+            inactive_hit_ids,
+            catalog_version,
+            initialized: false,
+            foreign_mode: false,
+            foreign_queue: VecDeque::new(),
+            exact_checked: false,
+            unscanned_ranks: Vec::new(),
+            active_scan: None,
+            inactive_scanned: false,
+            seen_refs: HashSet::new(),
+            yielded_refs: HashSet::new(),
+            excluded_memory_ids: HashSet::new(),
+            heap: BinaryHeap::new(),
+        })
+    }
+
+    /// Fetch the next `batch_size` highest-ranked candidate MKKV `page_ref`s from `cursor`
+    /// completely in memory (holding `self.catalog` briefly with zero disk I/O).
+    pub fn next_ranked_mkkv_candidates(
+        &self,
+        cursor: &mut MkkvCandidateCursor,
+        batch_size: usize,
+    ) -> Result<Vec<String>> {
+        if batch_size == 0
+            || (cursor.desired_memory_ids.is_empty() && cursor.inactive_hit_ids.is_empty())
+        {
+            return Ok(Vec::new());
+        }
+        let cat = self
+            .catalog
+            .lock()
+            .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
+        if cursor.initialized && cursor.catalog_version != cat.catalog_version {
+            cursor.reset_scan_preserving_yielded(cat.catalog_version);
+        }
+
+        let mut examined: u64 = 0;
+
+        if !cursor.initialized {
+            cursor.catalog_version = cat.catalog_version;
+            cursor.initialized = true;
+
+            let any_tenant_match = cursor
+                .desired_memory_ids
+                .iter()
+                .chain(cursor.inactive_hit_ids.iter())
+                .any(|&mid| {
+                    cat.mkkv_by_tenant_memory
+                        .get(&(cursor.tenant_id, mid))
+                        .is_some_and(|s| !s.is_empty())
+                });
+            if !any_tenant_match {
+                cursor.foreign_mode = true;
+                let mut foreign = BTreeSet::new();
+                for &mid in cursor
+                    .desired_memory_ids
+                    .iter()
+                    .chain(cursor.inactive_hit_ids.iter())
+                {
+                    if let Some(refs) = cat.mkkv_by_memory.get(&mid) {
+                        for r in refs {
+                            if let Some(entry) = cat.entries.get(r) {
+                                if entry.tenant_id != cursor.tenant_id {
+                                    examined = examined.saturating_add(1);
+                                    foreign.insert(r.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                for r in foreign {
+                    if !cursor.yielded_refs.contains(&r) {
+                        cursor.foreign_queue.push_back(r);
+                    }
+                }
+            } else {
+                cursor.unscanned_ranks = (0..cursor.desired_memory_ids.len())
+                    .filter(|&r| {
+                        let mid = cursor.desired_memory_ids[r];
+                        !cursor.excluded_memory_ids.contains(&mid)
+                            && cat
+                                .mkkv_by_tenant_memory
+                                .get(&(cursor.tenant_id, mid))
+                                .is_some_and(|s| !s.is_empty())
+                    })
+                    .collect();
+            }
+        }
+
+        let mut out = Vec::with_capacity(batch_size);
+
+        if cursor.foreign_mode {
+            while out.len() < batch_size {
+                let Some(pref) = cursor.foreign_queue.pop_front() else {
+                    break;
+                };
+                if cursor.yielded_refs.insert(pref.clone()) {
+                    out.push(pref);
+                }
+            }
+            if examined > 0 {
+                self.metrics
+                    .catalog_candidates_examined
+                    .fetch_add(examined, Ordering::Relaxed);
+            }
+            return Ok(out);
+        }
+
+        // Stage 1: O(1) direct exact-bundle lookup keyed by (tenant_id, exact_bundle_hash).
+        if !cursor.exact_checked {
+            cursor.exact_checked = true;
+            if !cursor.desired_memory_ids.is_empty()
+                && !cursor
+                    .desired_memory_ids
+                    .iter()
+                    .any(|id| cursor.excluded_memory_ids.contains(id))
+            {
+                let h = hash_mkkv_exact_bundle(cursor.tenant_id, &cursor.desired_memory_ids);
+                if let Some(bucket) = cat.mkkv_exact_by_scope_hash.get(&(cursor.tenant_id, h)) {
+                    for key in bucket {
+                        examined = examined.saturating_add(1);
+                        let Some(entry) = cat.entries.get(&key.page_ref) else {
+                            continue;
+                        };
+                        if entry.tenant_id != cursor.tenant_id
+                            || !entry.constituents_valid
+                            || entry.constituent_memory_ids != cursor.desired_memory_ids
+                        {
+                            continue;
+                        }
+                        if cursor.seen_refs.insert(entry.page_ref.clone()) {
+                            if let Some(scored) = cursor.score_entry(entry) {
+                                cursor.heap.push(scored);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let weight_of = |rank: usize| -> u64 { 1_000_000u64 / ((rank as u64).saturating_add(1)) };
+
+        let max_prefix_in = |ranks: &[usize]| -> usize {
+            let mut k = 0usize;
+            while ranks.contains(&k) {
+                k += 1;
+            }
+            k
+        };
+
+        let top_k_other_weights = |ranks: &[usize], exclude_rank: usize, k: usize| -> u64 {
+            if k == 0 {
+                return 0;
+            }
+            if ranks.len() <= 16 {
+                let mut ws = [0u64; 16];
+                let mut n = 0usize;
+                for &r in ranks {
+                    if r != exclude_rank {
+                        ws[n] = weight_of(r);
+                        n += 1;
+                    }
+                }
+                let slice = &mut ws[..n];
+                slice.sort_unstable_by(|a, b| b.cmp(a));
+                slice.iter().take(k).copied().sum()
+            } else {
+                let mut ws: Vec<u64> = ranks
+                    .iter()
+                    .copied()
+                    .filter(|&r| r != exclude_rank)
+                    .map(weight_of)
+                    .collect();
+                ws.sort_unstable_by(|a, b| b.cmp(a));
+                ws.into_iter().take(k).sum()
+            }
+        };
+
+        let inactive_upper_bound = || -> MkkvFullRankKey {
+            MkkvFullRankKey {
+                exact_ordered_match: false,
+                weighted_coverage: 0,
+                matched_count: 0,
+                unwanted_count: 0,
+                exact_prefix_match: false,
+                ordered_prefix_len: 0,
+                primary_rank: usize::MAX,
+                policy_generation: u64::MAX,
+                revision_id: i64::MAX,
+                valid_from_ts: i64::MAX,
+                page_ref_is_max_bound: true,
+                page_ref: String::new(),
+            }
+        };
+
+        // Stage 2 & 3: Provably-exact rarest-first + length-bucketed branch-and-bound ranker.
+        while out.len() < batch_size {
+            // Fast pop any Stage 1 `exact_ordered_match == true` entries before touching posting lists.
+            if cursor
+                .heap
+                .peek()
+                .is_some_and(|top| top.exact_ordered_match)
+            {
+                let top = cursor.heap.pop().unwrap();
+                if cursor.yielded_refs.contains(&top.page_ref) {
+                    continue;
+                }
+                if let Some(entry) = cat.entries.get(&top.page_ref) {
+                    if !cursor.excluded_memory_ids.is_empty()
+                        && (cursor.excluded_memory_ids.contains(&entry.memory_id)
+                            || entry
+                                .constituent_memory_ids
+                                .iter()
+                                .any(|cid| cursor.excluded_memory_ids.contains(cid)))
+                    {
+                        continue;
+                    }
+                    cursor.yielded_refs.insert(top.page_ref.clone());
+                    out.push(top.page_ref);
+                }
+                continue;
+            }
+
+            // Pick the smallest remaining posting list when no active scan is in progress.
+            if cursor.active_scan.is_none() && !cursor.unscanned_ranks.is_empty() {
+                let mut best_pos = 0usize;
+                let mut best_len = usize::MAX;
+                for (pos, &r) in cursor.unscanned_ranks.iter().enumerate() {
+                    let mid = cursor.desired_memory_ids[r];
+                    let len = cat
+                        .mkkv_by_tenant_memory
+                        .get(&(cursor.tenant_id, mid))
+                        .map_or(0, BTreeSet::len);
+                    if len < best_len {
+                        best_len = len;
+                        best_pos = pos;
+                    }
+                }
+                let r = cursor.unscanned_ranks.swap_remove(best_pos);
+                let m_u_now = cursor.unscanned_ranks.len() + 1;
+                cursor.active_scan = Some(ActiveTermScan {
+                    rank: r,
+                    mem_id: cursor.desired_memory_ids[r],
+                    long_start_len: m_u_now,
+                    bucket: ActiveTermBucket::Long,
+                    last_key: None,
+                });
+            }
+
+            // When all active terms are exhausted, load inactive-hit candidates once and drain heap.
+            let Some((act_rank, act_mem_id, act_long_start_len, act_bucket)) = cursor
+                .active_scan
+                .as_ref()
+                .map(|a| (a.rank, a.mem_id, a.long_start_len, a.bucket))
+            else {
+                if !cursor.inactive_scanned {
+                    cursor.inactive_scanned = true;
+                    for &mid in &cursor.inactive_hit_ids {
+                        if cursor.excluded_memory_ids.contains(&mid) {
+                            continue;
+                        }
+                        if let Some(posting) =
+                            cat.mkkv_by_tenant_memory.get(&(cursor.tenant_id, mid))
+                        {
+                            for key in posting {
+                                examined = examined.saturating_add(1);
+                                if cursor.seen_refs.insert(key.page_ref.clone()) {
+                                    if let Some(entry) = cat.entries.get(&key.page_ref) {
+                                        if let Some(scored) = cursor.score_entry(entry) {
+                                            cursor.heap.push(scored);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(top) = cursor.heap.pop() else {
+                    break;
+                };
+                if cursor.yielded_refs.contains(&top.page_ref) {
+                    continue;
+                }
+                if let Some(entry) = cat.entries.get(&top.page_ref) {
+                    if !cursor.excluded_memory_ids.is_empty()
+                        && (cursor.excluded_memory_ids.contains(&entry.memory_id)
+                            || entry
+                                .constituent_memory_ids
+                                .iter()
+                                .any(|cid| cursor.excluded_memory_ids.contains(cid)))
+                    {
+                        continue;
+                    }
+                    cursor.yielded_refs.insert(top.page_ref.clone());
+                    out.push(top.page_ref);
+                }
+                continue;
+            };
+
+            // Peek next unexamined element in the active posting-list bucket (zero-clone borrow).
+            let next_key_opt: Option<&MkkvStaticRankKey> = cat
+                .mkkv_by_tenant_memory
+                .get(&(cursor.tenant_id, act_mem_id))
+                .and_then(|posting| {
+                    use std::ops::Bound;
+                    let last_key_ref = cursor
+                        .active_scan
+                        .as_ref()
+                        .and_then(|a| a.last_key.as_ref());
+                    match act_bucket {
+                        ActiveTermBucket::Long => match last_key_ref {
+                            Some(lk) => posting
+                                .range::<MkkvStaticRankKey, _>((
+                                    Bound::Excluded(lk),
+                                    Bound::Unbounded,
+                                ))
+                                .next(),
+                            None => {
+                                let start = MkkvStaticRankKey::min_for_len(act_long_start_len);
+                                posting
+                                    .range::<MkkvStaticRankKey, _>((
+                                        Bound::Included(&start),
+                                        Bound::Unbounded,
+                                    ))
+                                    .next()
+                            }
+                        },
+                        ActiveTermBucket::Short(len_l) => {
+                            let end = MkkvStaticRankKey::min_for_len(len_l + 1);
+                            match last_key_ref {
+                                Some(lk) => posting
+                                    .range::<MkkvStaticRankKey, _>((
+                                        Bound::Excluded(lk),
+                                        Bound::Excluded(&end),
+                                    ))
+                                    .next(),
+                                None => {
+                                    let start = MkkvStaticRankKey::min_for_len(len_l);
+                                    posting
+                                        .range::<MkkvStaticRankKey, _>((
+                                            Bound::Included(&start),
+                                            Bound::Excluded(&end),
+                                        ))
+                                        .next()
+                                }
+                            }
+                        }
+                    }
+                });
+
+            let Some(nk) = next_key_opt else {
+                // Current bucket is exhausted: advance to next shorter length bucket or finish term.
+                let next_bucket = match act_bucket {
+                    ActiveTermBucket::Long => {
+                        if act_long_start_len > 1 {
+                            Some(ActiveTermBucket::Short(act_long_start_len - 1))
+                        } else {
+                            None
+                        }
+                    }
+                    ActiveTermBucket::Short(len_l) => {
+                        if len_l > 1 {
+                            Some(ActiveTermBucket::Short(len_l - 1))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match next_bucket {
+                    Some(b) => {
+                        if let Some(ref mut act) = cursor.active_scan {
+                            act.bucket = b;
+                            act.last_key = None;
+                        }
+                    }
+                    None => {
+                        cursor.active_scan = None;
+                    }
+                }
+                continue;
+            };
+
+            // Build exact upper bound across ALL remaining unseen entries (stack fast path for
+            // <= 16 active terms; unbounded Vec fallback for arbitrarily large desired lists):
+            let mut u_buf = [0usize; 16];
+            let mut u_heap = Vec::new();
+            let u_ranks: &[usize] = if cursor.unscanned_ranks.len() < u_buf.len() {
+                u_buf[0] = act_rank;
+                let n_extra = cursor.unscanned_ranks.len();
+                u_buf[1..1 + n_extra].copy_from_slice(&cursor.unscanned_ranks);
+                &u_buf[..1 + n_extra]
+            } else {
+                u_heap.reserve(cursor.unscanned_ranks.len() + 1);
+                u_heap.push(act_rank);
+                u_heap.extend_from_slice(&cursor.unscanned_ranks);
+                &u_heap
+            };
+            let m_u = u_ranks.len();
+            let w_u: u64 = u_ranks.iter().copied().map(weight_of).sum();
+            let max_prefix_u = max_prefix_in(u_ranks);
+            let min_rank_u = u_ranks.iter().copied().min().unwrap_or(usize::MAX);
+
+            let ub_cur = match act_bucket {
+                ActiveTermBucket::Long => {
+                    let min_unwanted = nk.constituent_len.saturating_sub(m_u);
+                    MkkvFullRankKey {
+                        exact_ordered_match: false,
+                        weighted_coverage: w_u,
+                        matched_count: m_u,
+                        unwanted_count: min_unwanted,
+                        exact_prefix_match: nk.constituent_len == m_u && max_prefix_u == m_u,
+                        ordered_prefix_len: max_prefix_u,
+                        primary_rank: min_rank_u,
+                        policy_generation: nk.rev_policy_generation.0,
+                        revision_id: nk.rev_revision_id.0,
+                        valid_from_ts: nk.rev_valid_from_ts.0,
+                        page_ref_is_max_bound: false,
+                        page_ref: nk.page_ref.clone(),
+                    }
+                }
+                ActiveTermBucket::Short(len_l) => {
+                    let max_m = len_l.min(m_u);
+                    let max_w = weight_of(act_rank).saturating_add(top_k_other_weights(
+                        u_ranks,
+                        act_rank,
+                        max_m.saturating_sub(1),
+                    ));
+                    let min_unwanted = len_l.saturating_sub(max_m);
+                    MkkvFullRankKey {
+                        exact_ordered_match: false,
+                        weighted_coverage: max_w,
+                        matched_count: max_m,
+                        unwanted_count: min_unwanted,
+                        exact_prefix_match: min_unwanted == 0
+                            && len_l <= max_prefix_u
+                            && act_rank < len_l,
+                        ordered_prefix_len: max_prefix_u.min(len_l),
+                        primary_rank: min_rank_u,
+                        policy_generation: nk.rev_policy_generation.0,
+                        revision_id: nk.rev_revision_id.0,
+                        valid_from_ts: nk.rev_valid_from_ts.0,
+                        page_ref_is_max_bound: false,
+                        page_ref: nk.page_ref.clone(),
+                    }
+                }
+            };
+
+            let rem_short_max_len = match act_bucket {
+                ActiveTermBucket::Long => act_long_start_len.saturating_sub(1),
+                ActiveTermBucket::Short(len_l) => len_l.saturating_sub(1),
+            };
+            let ub_rem_short = if rem_short_max_len > 0 {
+                let max_m = rem_short_max_len.min(m_u);
+                let max_w = weight_of(act_rank).saturating_add(top_k_other_weights(
+                    u_ranks,
+                    act_rank,
+                    max_m.saturating_sub(1),
+                ));
+                Some(MkkvFullRankKey {
+                    exact_ordered_match: false,
+                    weighted_coverage: max_w,
+                    matched_count: max_m,
+                    unwanted_count: 0,
+                    exact_prefix_match: max_prefix_u > 0,
+                    ordered_prefix_len: max_prefix_u.min(rem_short_max_len),
+                    primary_rank: min_rank_u,
+                    policy_generation: u64::MAX,
+                    revision_id: i64::MAX,
+                    valid_from_ts: i64::MAX,
+                    page_ref_is_max_bound: true,
+                    page_ref: String::new(),
+                })
+            } else {
+                None
+            };
+
+            let ub_other = if !cursor.unscanned_ranks.is_empty() {
+                let w_other: u64 = cursor.unscanned_ranks.iter().copied().map(weight_of).sum();
+                let m_other = cursor.unscanned_ranks.len();
+                let max_prefix_other = max_prefix_in(&cursor.unscanned_ranks);
+                let min_rank_other = cursor
+                    .unscanned_ranks
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or(usize::MAX);
+                Some(MkkvFullRankKey {
+                    exact_ordered_match: false,
+                    weighted_coverage: w_other,
+                    matched_count: m_other,
+                    unwanted_count: 0,
+                    exact_prefix_match: max_prefix_other > 0,
+                    ordered_prefix_len: max_prefix_other,
+                    primary_rank: min_rank_other,
+                    policy_generation: u64::MAX,
+                    revision_id: i64::MAX,
+                    valid_from_ts: i64::MAX,
+                    page_ref_is_max_bound: true,
+                    page_ref: String::new(),
+                })
+            } else if !cursor.inactive_scanned && !cursor.inactive_hit_ids.is_empty() {
+                Some(inactive_upper_bound())
+            } else {
+                None
+            };
+
+            let mut ub_all = ub_cur;
+            if let Some(ref ubr) = ub_rem_short {
+                if ubr > &ub_all {
+                    ub_all = ubr.clone();
+                }
+            }
+            if let Some(ref ubo) = ub_other {
+                if ubo > &ub_all {
+                    ub_all = ubo.clone();
+                }
+            }
+
+            // If our best discovered candidate strictly dominates ALL remaining unseen entries,
+            // it is mathematically guaranteed to be the exact next global optimum!
+            if cursor.heap.peek().is_some_and(|top| top > &ub_all) {
+                let top = cursor.heap.pop().unwrap();
+                if cursor.yielded_refs.contains(&top.page_ref) {
+                    continue;
+                }
+                if let Some(entry) = cat.entries.get(&top.page_ref) {
+                    if !cursor.excluded_memory_ids.is_empty()
+                        && (cursor.excluded_memory_ids.contains(&entry.memory_id)
+                            || entry
+                                .constituent_memory_ids
+                                .iter()
+                                .any(|cid| cursor.excluded_memory_ids.contains(cid)))
+                    {
+                        continue;
+                    }
+                    cursor.yielded_refs.insert(top.page_ref.clone());
+                    out.push(top.page_ref);
+                }
+                continue;
+            }
+
+            // Otherwise, advance the active posting-list bucket by 1 entry.
+            examined = examined.saturating_add(1);
+            if let Some(ref mut act) = cursor.active_scan {
+                act.last_key = Some(nk.clone());
+            }
+            if cursor.seen_refs.insert(nk.page_ref.clone()) {
+                if let Some(entry) = cat.entries.get(&nk.page_ref) {
+                    if let Some(scored) = cursor.score_entry(entry) {
+                        cursor.heap.push(scored);
+                    }
+                }
+            }
+        }
+
+        if examined > 0 {
+            self.metrics
+                .catalog_candidates_examined
+                .fetch_add(examined, Ordering::Relaxed);
+        }
         Ok(out)
     }
 
@@ -7094,14 +8140,326 @@ impl MemoryPageStore {
     }
 }
 
-/// Persisted filename for the exact-prefix MongrelKV cache index inside a `MemoryPageStore`.
+/// Persisted filename for the exact-prefix MongrelKV cache index checkpoint inside a `MemoryPageStore`.
 pub const PREFIX_KV_INDEX_FILENAME: &str = "_mindfall_prefix_kv_index.json";
+/// Persisted append-only checksummed delta WAL paired with `_mindfall_prefix_kv_index.json`.
+pub const PREFIX_KV_INDEX_WAL_FILENAME: &str = "_mindfall_prefix_kv_index.wal.jsonl";
 const PREFIX_KV_INDEX_VERSION: u32 = 1;
+const PREFIX_WAL_VERSION: u32 = 1;
+/// Minimum WAL byte growth before triggering periodic atomic checkpoint compaction.
+const PREFIX_WAL_MIN_COMPACT_BYTES: usize = 256 * 1024;
+/// Minimum WAL delta records before triggering periodic atomic checkpoint compaction.
+const PREFIX_WAL_MIN_COMPACT_RECORDS: usize = 64;
+/// Maximum recent local mutation keys retained for O(1) delta persistence before falling back
+/// to a full compacted checkpoint.
+const MAX_RECENT_PREFIX_TOUCHED_KEYS: usize = 1_024;
 /// Maximum permitted serialized size of `_mindfall_prefix_kv_index.json` (64 MiB),
 /// enforced on BOTH write and load so a live index can never persist an unloadable file.
 pub const MAX_PREFIX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREFIX_INDEX_TOMBSTONES: usize = 16_384;
 static NEXT_PREFIX_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PrefixWalDeltaRecord {
+    version: u32,
+    disk_revision: u64,
+    writer_id: u64,
+    writer_generation: u64,
+    seq: u64,
+    hits: u64,
+    misses: u64,
+    invalidations: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upserts: Vec<PrefixKvCacheEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoked_prefix_keys: Vec<(String, PrefixTombstone)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoked_memories: Vec<(String, PrefixTombstone)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tombstone_horizon: Option<(u64, u64, u64)>,
+}
+
+struct ParsedPrefixWal {
+    records: Vec<PrefixWalDeltaRecord>,
+    valid_end_offset: u64,
+    had_torn_tail: bool,
+}
+
+fn encode_prefix_wal_line(rec: &PrefixWalDeltaRecord) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(rec)?;
+    let hash = xxh3_64(&payload);
+    let mut line = Vec::with_capacity(18 + payload.len());
+    use std::io::Write as _;
+    write!(&mut line, "{hash:016x}\t").expect("write to Vec cannot fail");
+    line.extend_from_slice(&payload);
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn parse_prefix_wal_bytes(bytes: &[u8], ckpt_rev: u64) -> Result<ParsedPrefixWal> {
+    let mut records = Vec::new();
+    let mut offset = 0usize;
+    let mut valid_end_offset = 0u64;
+    let mut had_torn_tail = false;
+    let mut last_seen_rev = 0u64;
+
+    while offset < bytes.len() {
+        // Trailing all-NUL bytes from crashed filesystem extent pre-allocation are treated
+        // cleanly as an uncommitted torn tail.
+        if bytes[offset..].iter().all(|&b| b == 0) {
+            had_torn_tail = true;
+            break;
+        }
+        let Some(rel_nl) = bytes[offset..].iter().position(|&b| b == b'\n') else {
+            // Unterminated final line at EOF -> crashed partial append (torn tail).
+            had_torn_tail = true;
+            break;
+        };
+        let line = &bytes[offset..offset + rel_nl];
+        let next_offset = offset + rel_nl + 1;
+        if line.is_empty() {
+            return Err(MindfallError::Validation(
+                "corrupt empty line in PrefixKvCacheIndex WAL".into(),
+            ));
+        }
+        let Some(tab_pos) = line.iter().position(|&b| b == b'\t') else {
+            return Err(MindfallError::Validation(
+                "corrupt PrefixKvCacheIndex WAL framing (missing checksum delimiter)".into(),
+            ));
+        };
+        if tab_pos != 16 {
+            return Err(MindfallError::Validation(format!(
+                "corrupt PrefixKvCacheIndex WAL checksum length {tab_pos} (expected 16)"
+            )));
+        }
+        let hex_str = std::str::from_utf8(&line[..tab_pos]).map_err(|_| {
+            MindfallError::Validation("non-UTF8 checksum in PrefixKvCacheIndex WAL".into())
+        })?;
+        let expected_hash = u64::from_str_radix(hex_str, 16).map_err(|_| {
+            MindfallError::Validation(format!(
+                "invalid hex checksum '{hex_str}' in PrefixKvCacheIndex WAL"
+            ))
+        })?;
+        let payload = &line[tab_pos + 1..];
+        let actual_hash = xxh3_64(payload);
+        if actual_hash != expected_hash {
+            return Err(MindfallError::Validation(format!(
+                "PrefixKvCacheIndex WAL checksum mismatch at offset {offset}: expected {expected_hash:016x}, computed {actual_hash:016x}"
+            )));
+        }
+        let rec: PrefixWalDeltaRecord = serde_json::from_slice(payload)?;
+        if rec.version != PREFIX_WAL_VERSION {
+            return Err(MindfallError::Validation(format!(
+                "unsupported PrefixKvCacheIndex WAL version {} (expected {PREFIX_WAL_VERSION})",
+                rec.version
+            )));
+        }
+        if rec.disk_revision == 0 || rec.disk_revision <= last_seen_rev {
+            return Err(MindfallError::Validation(format!(
+                "non-monotonic PrefixKvCacheIndex WAL disk_revision {} (prev {last_seen_rev})",
+                rec.disk_revision
+            )));
+        }
+        for e in &rec.upserts {
+            if e.prefix_key.is_empty() {
+                return Err(MindfallError::Validation(
+                    "PrefixKvCacheIndex WAL upsert has empty prefix_key".into(),
+                ));
+            }
+            validate_positive_tenant_id(e.tenant_id)?;
+            validate_safe_ref(&e.page_ref)?;
+        }
+        for pk in &rec.removals {
+            if pk.is_empty() {
+                return Err(MindfallError::Validation(
+                    "PrefixKvCacheIndex WAL removal has empty prefix_key".into(),
+                ));
+            }
+        }
+        last_seen_rev = rec.disk_revision;
+        valid_end_offset = next_offset as u64;
+        if rec.disk_revision > ckpt_rev {
+            records.push(rec);
+        }
+        offset = next_offset;
+    }
+
+    Ok(ParsedPrefixWal {
+        records,
+        valid_end_offset,
+        had_torn_tail,
+    })
+}
+
+fn apply_prefix_wal_record(state: &mut PrefixKvCacheIndexState, rec: PrefixWalDeltaRecord) {
+    state.disk_revision = rec.disk_revision;
+    state.last_writer_id = rec.writer_id;
+    state.last_writer_generation = rec.writer_generation;
+    state.seq = state.seq.max(rec.seq);
+    state.hits = state.hits.max(rec.hits);
+    state.misses = state.misses.max(rec.misses);
+    state.invalidations = state.invalidations.max(rec.invalidations);
+    if let Some((h_rev, h_wid, h_wgen)) = rec.tombstone_horizon {
+        if h_rev >= state.tombstone_horizon_disk_revision {
+            state.tombstone_horizon_disk_revision = h_rev;
+            state.tombstone_horizon_writer_id = h_wid;
+            state.tombstone_horizon_writer_generation = h_wgen;
+        }
+    }
+    for (pk, tomb) in rec.revoked_prefix_keys {
+        state
+            .revoked_prefix_keys
+            .entry(pk)
+            .and_modify(|cur| {
+                if tomb.disk_revision >= cur.disk_revision {
+                    *cur = tomb;
+                }
+            })
+            .or_insert(tomb);
+    }
+    for (mk, tomb) in rec.revoked_memories {
+        state
+            .revoked_memories
+            .entry(mk)
+            .and_modify(|cur| {
+                if tomb.disk_revision >= cur.disk_revision {
+                    *cur = tomb;
+                }
+            })
+            .or_insert(tomb);
+    }
+    if !rec.removals.is_empty() || !rec.upserts.is_empty() {
+        let entries = Arc::make_mut(&mut state.entries);
+        for pk in rec.removals {
+            entries.remove(&pk);
+        }
+        for e in rec.upserts {
+            let pk = e.prefix_key.clone();
+            entries.insert(
+                pk,
+                SharedPrefixEntry {
+                    entry: Arc::new(e),
+                    observed_disk_rev: rec.disk_revision,
+                },
+            );
+        }
+    }
+}
+
+struct InFlightWalCacheGuard<'a> {
+    store: &'a MemoryPageStore,
+    armed: bool,
+}
+
+impl InFlightWalCacheGuard<'_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightWalCacheGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut guard) = self.store.prefix_index_cache.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
+
+fn append_prefix_wal_line_locked<'a>(
+    store: &'a MemoryPageStore,
+    line: &[u8],
+    truncate_to: Option<u64>,
+    in_flight_writer_id: Option<u64>,
+) -> Result<(FileIdentity, u64, InFlightWalCacheGuard<'a>)> {
+    let wal_path = store.root().join(PREFIX_KV_INDEX_WAL_FILENAME);
+    let existed = wal_path.is_file();
+    use std::io::Write as _;
+    if let Some(valid_end) = truncate_to {
+        if existed {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(&wal_path)
+                .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", wal_path.display())))?;
+            f.set_len(valid_end).map_err(|e| {
+                MindfallError::Runtime(format!("truncate {}: {e}", wal_path.display()))
+            })?;
+            f.sync_data()
+                .map_err(|e| MindfallError::Runtime(format!("sync {}: {e}", wal_path.display())))?;
+        }
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&wal_path)
+        .map_err(|e| MindfallError::Runtime(format!("open {}: {e}", wal_path.display())))?;
+    let mut inflight_guard = InFlightWalCacheGuard {
+        store,
+        armed: false,
+    };
+    if let Some(wid) = in_flight_writer_id {
+        if let Some((pre_id, pre_len)) = f
+            .metadata()
+            .ok()
+            .and_then(|md| file_identity_and_len_from_md(&md))
+        {
+            if let Ok(mut guard) = store.prefix_index_cache.lock() {
+                if let Some(cached) = guard.as_mut() {
+                    if cached.last_writer_id == wid {
+                        cached.in_flight_wal = Some(InFlightPrefixWalAppend {
+                            writer_id: wid,
+                            wal_identity: pre_id,
+                            min_len: pre_len,
+                            max_len: pre_len.saturating_add(line.len() as u64),
+                        });
+                        inflight_guard.armed = true;
+                    }
+                }
+            }
+        }
+    }
+    f.write_all(line)
+        .map_err(|e| MindfallError::Runtime(format!("append {}: {e}", wal_path.display())))?;
+    f.sync_data()
+        .map_err(|e| MindfallError::Runtime(format!("sync {}: {e}", wal_path.display())))?;
+    let id_len = file_identity_and_len_from_md(
+        &f.metadata()
+            .map_err(|e| MindfallError::Runtime(format!("stat {}: {e}", wal_path.display())))?,
+    )
+    .ok_or_else(|| {
+        MindfallError::Runtime(format!("stat {}: not a regular file", wal_path.display()))
+    })?;
+    drop(f);
+    if !existed {
+        // Ensure newly created WAL directory entry is crash-durable and keep catalog mtime fresh.
+        let dir_f = fs::File::open(store.root()).map_err(|e| {
+            MindfallError::Runtime(format!("open parent {}: {e}", store.root().display()))
+        })?;
+        dir_f.sync_all().map_err(|e| {
+            MindfallError::Runtime(format!("sync parent {}: {e}", store.root().display()))
+        })?;
+        store.sync_catalog_mtime_to_dir_locked();
+    }
+    Ok((id_len.0, id_len.1, inflight_guard))
+}
+
+fn remove_prefix_wal_after_checkpoint_locked(store: &MemoryPageStore) -> Result<()> {
+    let wal_path = store.root().join(PREFIX_KV_INDEX_WAL_FILENAME);
+    if wal_path.exists() {
+        fs::remove_file(&wal_path)
+            .map_err(|e| MindfallError::Runtime(format!("remove {}: {e}", wal_path.display())))?;
+        let dir_f = fs::File::open(store.root()).map_err(|e| {
+            MindfallError::Runtime(format!("open parent {}: {e}", store.root().display()))
+        })?;
+        dir_f.sync_all().map_err(|e| {
+            MindfallError::Runtime(format!("sync parent {}: {e}", store.root().display()))
+        })?;
+    }
+    Ok(())
+}
 
 fn next_prefix_writer_id() -> u64 {
     let seq = NEXT_PREFIX_WRITER_ID.fetch_add(1, Ordering::Relaxed);
@@ -7465,6 +8823,7 @@ pub struct PrefixKvCachePersistSnapshot {
     generation: u64,
     writer_id: u64,
     reconciled_disk_rev: u64,
+    loaded_disk_rev: Option<u64>,
     /// Canonical root of the `MemoryPageStore` whose `disk_revision` namespace stamped
     /// `observed_disk_rev` on this index's entries; persisting to any other store treats
     /// `observed_disk_rev` as `0` fail-closed so foreign revisions cannot defeat tombstones.
@@ -7481,6 +8840,8 @@ pub struct PrefixKvCachePersistSnapshot {
     local_revoked_prefix_keys: BTreeMap<String, u64>,
     local_revoked_memories: BTreeMap<(i64, i64), u64>,
     local_revocations_pruned_gen: u64,
+    recent_touched_keys: Vec<(u64, String)>,
+    recent_touched_floor_gen: u64,
     state: PrefixKvCacheIndexState,
 }
 
@@ -7491,6 +8852,21 @@ impl PrefixKvCachePersistSnapshot {
 
     pub fn entry_count(&self) -> usize {
         self.state.entries.len()
+    }
+
+    fn collect_delta_keys_after(&self, persisted_gen: u64) -> Option<BTreeSet<String>> {
+        if self.recent_touched_floor_gen == u64::MAX
+            || self.recent_touched_floor_gen > persisted_gen
+        {
+            return None;
+        }
+        let mut keys = BTreeSet::new();
+        for (g, k) in &self.recent_touched_keys {
+            if *g > persisted_gen && *g <= self.generation {
+                keys.insert(k.clone());
+            }
+        }
+        Some(keys)
     }
 
     fn persisted_gen_for_store(&self, store_key: &Path) -> Option<u64> {
@@ -7550,6 +8926,10 @@ pub struct PrefixKvCacheIndex {
     /// off-lock `persist_snapshot_locked`, so in-memory warm lookups never skip reconciling
     /// externally revoked entries and newly inserted entries stamp this reconciled watermark).
     reconciled_disk_revision: u64,
+    /// Exact on-disk `disk_revision` loaded directly from `origin_store_root` (set ONLY by
+    /// `load_from_store_locked`, cleared on cross-store reconcile). Guarantees authoritative
+    /// WAL append on save #1 after load only runs when disk has not diverged since load.
+    loaded_disk_revision: Option<u64>,
     /// Highest `persist_generation` durably committed to each destination `MemoryPageStore`
     /// root via `persist_snapshot_locked` (prevents replaying already-persisted
     /// `local_revoked_*` entries after an external writer updates `on_disk.last_writer_id`,
@@ -7559,6 +8939,8 @@ pub struct PrefixKvCacheIndex {
     local_revoked_prefix_keys: BTreeMap<String, u64>,
     local_revoked_memories: BTreeMap<(i64, i64), u64>,
     local_revocations_pruned_gen: u64,
+    recent_touched_keys: VecDeque<(u64, String)>,
+    recent_touched_floor_gen: u64,
 }
 
 impl Clone for PrefixKvCacheIndex {
@@ -7581,10 +8963,13 @@ impl Clone for PrefixKvCacheIndex {
                 self.base_disk_revision.load(Ordering::Acquire),
             )),
             reconciled_disk_revision: self.reconciled_disk_revision,
+            loaded_disk_revision: None,
             last_persisted_gen_by_store: Arc::new(Mutex::new(cloned_persisted)),
             local_revoked_prefix_keys: self.local_revoked_prefix_keys.clone(),
             local_revoked_memories: self.local_revoked_memories.clone(),
             local_revocations_pruned_gen: self.local_revocations_pruned_gen,
+            recent_touched_keys: self.recent_touched_keys.clone(),
+            recent_touched_floor_gen: self.recent_touched_floor_gen,
         }
     }
 }
@@ -7598,10 +8983,13 @@ impl Default for PrefixKvCacheIndex {
             origin_store_root: None,
             base_disk_revision: Arc::new(AtomicU64::new(0)),
             reconciled_disk_revision: 0,
+            loaded_disk_revision: None,
             last_persisted_gen_by_store: Arc::new(Mutex::new(HashMap::new())),
             local_revoked_prefix_keys: BTreeMap::new(),
             local_revoked_memories: BTreeMap::new(),
             local_revocations_pruned_gen: 0,
+            recent_touched_keys: VecDeque::new(),
+            recent_touched_floor_gen: 0,
         }
     }
 }
@@ -7723,14 +9111,19 @@ impl PrefixKvCacheIndex {
                     }
                 }
             }
+            let dropped_keys: Vec<String> = to_drop.iter().map(|(k, _)| k.clone()).collect();
             let entries = Arc::make_mut(&mut self.state.entries);
             for (k, _) in to_drop {
                 entries.remove(&k);
             }
             self.state.invalidations = self.state.invalidations.saturating_add(dropped as u64);
             self.bump_persist_generation();
+            let gen = self.persist_generation;
+            self.record_touched_keys(gen, dropped_keys);
         }
         if cross_store {
+            self.invalidate_recent_touched_keys();
+            self.loaded_disk_revision = None;
             for e in Arc::make_mut(&mut self.state.entries).values_mut() {
                 e.observed_disk_rev = on_disk.state.disk_revision;
             }
@@ -7809,6 +9202,8 @@ impl PrefixKvCacheIndex {
             }
             self.state.invalidations = self.state.invalidations.saturating_add(1);
             self.bump_persist_generation();
+            let gen = self.persist_generation;
+            self.record_touched_keys(gen, std::iter::once(prefix_key.to_string()));
         }
         true
     }
@@ -7877,6 +9272,7 @@ impl PrefixKvCacheIndex {
         if !still_ours {
             return false;
         }
+        let touched_key = token.prefix_key.clone();
         let entries = Arc::make_mut(&mut self.state.entries);
         match token.prev_entry {
             Some(prev) => {
@@ -7895,6 +9291,8 @@ impl PrefixKvCacheIndex {
             }
         }
         self.bump_persist_generation();
+        let gen = self.persist_generation;
+        self.record_touched_keys(gen, std::iter::once(touched_key));
         true
     }
 
@@ -7905,12 +9303,15 @@ impl PrefixKvCacheIndex {
             generation: self.persist_generation,
             writer_id: self.writer_id,
             reconciled_disk_rev: self.reconciled_disk_revision,
+            loaded_disk_rev: self.loaded_disk_revision,
             origin_store_root: self.origin_store_root.clone(),
             shared_base_disk_rev: Arc::clone(&self.base_disk_revision),
             shared_last_persisted_gen_by_store: Arc::clone(&self.last_persisted_gen_by_store),
             local_revoked_prefix_keys: self.local_revoked_prefix_keys.clone(),
             local_revoked_memories: self.local_revoked_memories.clone(),
             local_revocations_pruned_gen: self.local_revocations_pruned_gen,
+            recent_touched_keys: self.recent_touched_keys.iter().cloned().collect(),
+            recent_touched_floor_gen: self.recent_touched_floor_gen,
             state: self.state.clone(),
         }
     }
@@ -7924,6 +9325,51 @@ impl PrefixKvCacheIndex {
 
     fn bump_persist_generation(&mut self) {
         self.persist_generation = self.persist_generation.saturating_add(1);
+    }
+
+    fn invalidate_recent_touched_keys(&mut self) {
+        self.recent_touched_keys.clear();
+        self.recent_touched_floor_gen = u64::MAX;
+    }
+
+    fn record_touched_keys(&mut self, gen: u64, keys: impl IntoIterator<Item = String>) {
+        if self.recent_touched_floor_gen == u64::MAX {
+            let prev_gen = gen.saturating_sub(1);
+            let all_caught_up = self
+                .last_persisted_gen_by_store
+                .lock()
+                .ok()
+                .is_some_and(|m| !m.is_empty() && m.values().all(|&g| g >= prev_gen));
+            if all_caught_up {
+                self.recent_touched_keys.clear();
+                self.recent_touched_floor_gen = prev_gen;
+            } else {
+                return;
+            }
+        }
+        for k in keys {
+            self.recent_touched_keys.push_back((gen, k));
+        }
+        if self.recent_touched_keys.len() > 64 {
+            if let Some(min_persisted) = self
+                .last_persisted_gen_by_store
+                .lock()
+                .ok()
+                .and_then(|m| (!m.is_empty()).then(|| m.values().copied().min()).flatten())
+            {
+                while self
+                    .recent_touched_keys
+                    .front()
+                    .is_some_and(|(g, _)| *g <= min_persisted)
+                {
+                    self.recent_touched_keys.pop_front();
+                }
+                self.recent_touched_floor_gen = self.recent_touched_floor_gen.max(min_persisted);
+            }
+        }
+        if self.recent_touched_keys.len() > MAX_RECENT_PREFIX_TOUCHED_KEYS {
+            self.invalidate_recent_touched_keys();
+        }
     }
 
     fn record_local_revoked_prefix_key(&mut self, prefix_key: String, gen: u64) {
@@ -7996,26 +9442,32 @@ impl PrefixKvCacheIndex {
             .as_deref()
             .is_some_and(|r| r != store_key.as_path());
         let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
-        let existing_id_len = file_identity_and_len(&target);
+        let wal_target = store.root().join(PREFIX_KV_INDEX_WAL_FILENAME);
+        let existing_ckpt = file_identity_and_len(&target);
+        let existing_wal = file_identity_and_len(&wal_target);
+        if existing_ckpt.is_none() && wal_target.exists() {
+            return Err(MindfallError::Validation(
+                "PrefixKvCacheIndex WAL exists without base checkpoint file".into(),
+            ));
+        }
 
         // Fast path (Unix only, where FileIdentity uses exact (dev, ino)): uncontended
-        // same-writer overwrite with zero tombstones, zero pruned horizon, and no externally
-        // merged entries on disk (keeps single-writer steady-state N=10,000 O(1) without
-        // parsing multi-MB JSON on every publish).
+        // same-writer O(1) append-only checksummed WAL delta write + periodic zero-read
+        // atomic checkpoint compaction (eliminates O(N^2) cumulative write amplification
+        // while preserving generation ordering, tombstone isolation, and max_bytes bounds).
         #[cfg(unix)]
         if !cross_store {
-            if let Some((cur_id, cur_len)) = existing_id_len {
+            if let Some((cur_ckpt_id, cur_ckpt_len)) = existing_ckpt {
+                let cur_wal_id = existing_wal.map(|(id, _)| id);
+                let cur_wal_len = existing_wal.map_or(0, |(_, len)| len);
                 let cached_opt = store.prefix_index_cache.lock().ok().and_then(|g| *g);
                 if let Some(cached) = cached_opt {
-                    if cached.identity == cur_id
-                        && cached.len == cur_len
+                    if cached.in_flight_wal.is_none()
+                        && cached.ckpt_identity == cur_ckpt_id
+                        && cached.ckpt_len == cur_ckpt_len
+                        && cached.wal_identity == cur_wal_id
+                        && cached.wal_len == cur_wal_len
                         && cached.last_writer_id == snapshot.writer_id
-                        && cached.max_tombstone_rev == 0
-                        && cached.tombstone_horizon_rev == 0
-                        && !cached.has_external_merged_entries
-                        && snapshot.local_revoked_prefix_keys.is_empty()
-                        && snapshot.local_revoked_memories.is_empty()
-                        && snapshot.local_revocations_pruned_gen == 0
                     {
                         let persisted_gen = snapshot
                             .persisted_gen_for_store(&store_key)
@@ -8034,55 +9486,236 @@ impl PrefixKvCacheIndex {
                             )));
                         }
                         let new_disk_rev = cached.disk_revision.saturating_add(1);
-                        let mut out_state = snapshot.state.clone();
-                        out_state.disk_revision = new_disk_rev;
-                        out_state.last_writer_id = snapshot.writer_id;
-                        out_state.last_writer_generation = snapshot.generation;
-                        let bytes = serde_json::to_vec(&out_state)?;
-                        if bytes.len() > max_bytes {
-                            return Err(MindfallError::Validation(format!(
-                                "serialized PrefixKvCacheIndex ({} bytes) exceeds limit {max_bytes} bytes",
-                                bytes.len()
-                            )));
-                        }
-                        MemoryPageStore::write_atomic(&target, &bytes)?;
-                        store.sync_catalog_mtime_to_dir_locked();
-                        snapshot
-                            .shared_base_disk_rev
-                            .fetch_max(new_disk_rev, Ordering::AcqRel);
-                        snapshot.record_persisted_gen_for_store(store_key);
-                        if let Some((new_id, new_len)) = file_identity_and_len(&target) {
-                            if let Ok(mut guard) = store.prefix_index_cache.lock() {
-                                *guard = Some(PrefixIndexDiskCache {
-                                    identity: new_id,
-                                    len: new_len,
-                                    disk_revision: new_disk_rev,
-                                    last_writer_id: snapshot.writer_id,
-                                    last_writer_generation: snapshot.generation,
-                                    max_tombstone_rev: 0,
-                                    tombstone_horizon_rev: 0,
-                                    has_external_merged_entries: false,
-                                    tombstones_only_from_writer: Some(snapshot.writer_id),
-                                });
+                        let local_pruned_active =
+                            snapshot.local_revocations_pruned_gen > persisted_gen;
+                        let new_rev_pk: Vec<(String, PrefixTombstone)> = snapshot
+                            .local_revoked_prefix_keys
+                            .iter()
+                            .filter(|(_, &rev_gen)| rev_gen > persisted_gen)
+                            .map(|(pk, &rev_gen)| {
+                                (
+                                    pk.clone(),
+                                    PrefixTombstone {
+                                        disk_revision: new_disk_rev,
+                                        writer_id: snapshot.writer_id,
+                                        writer_generation: rev_gen,
+                                    },
+                                )
+                            })
+                            .collect();
+                        let new_rev_mem: Vec<(String, PrefixTombstone)> = snapshot
+                            .local_revoked_memories
+                            .iter()
+                            .filter(|(_, &rev_gen)| rev_gen > persisted_gen)
+                            .map(|(&(tid, mid), &rev_gen)| {
+                                (
+                                    mem_tombstone_key(tid, mid),
+                                    PrefixTombstone {
+                                        disk_revision: new_disk_rev,
+                                        writer_id: snapshot.writer_id,
+                                        writer_generation: rev_gen,
+                                    },
+                                )
+                            })
+                            .collect();
+                        let has_new_revocations = !new_rev_pk.is_empty() || !new_rev_mem.is_empty();
+                        let foreign_tombs_reconciled = cached.max_foreign_tombstone_rev
+                            <= snapshot.reconciled_disk_rev
+                            && cached.foreign_horizon_rev <= snapshot.reconciled_disk_rev;
+                        let next_tomb_count = cached
+                            .tombstone_count
+                            .saturating_add(new_rev_pk.len())
+                            .saturating_add(new_rev_mem.len());
+
+                        if !local_pruned_active
+                            && (!cached.has_external_merged_entries || !has_new_revocations)
+                            && (foreign_tombs_reconciled || !has_new_revocations)
+                            && next_tomb_count <= max_tombstones
+                        {
+                            if let Some(delta_keys) =
+                                snapshot.collect_delta_keys_after(persisted_gen)
+                            {
+                                let mut upserts = Vec::new();
+                                let mut removals = Vec::new();
+                                let mut all_upserts_postdate_foreign_tombs = true;
+                                for pk in delta_keys {
+                                    if let Some(entry) = snapshot.state.entries.get(&pk) {
+                                        if entry.observed_disk_rev
+                                            < cached.max_foreign_tombstone_rev
+                                            || entry.observed_disk_rev < cached.foreign_horizon_rev
+                                        {
+                                            all_upserts_postdate_foreign_tombs = false;
+                                            break;
+                                        }
+                                        upserts.push(entry.entry.as_ref().clone());
+                                    } else {
+                                        removals.push(pk);
+                                    }
+                                }
+                                if all_upserts_postdate_foreign_tombs {
+                                    let rec = PrefixWalDeltaRecord {
+                                        version: PREFIX_WAL_VERSION,
+                                        disk_revision: new_disk_rev,
+                                        writer_id: snapshot.writer_id,
+                                        writer_generation: snapshot.generation,
+                                        seq: snapshot.state.seq,
+                                        hits: snapshot.state.hits,
+                                        misses: snapshot.state.misses,
+                                        invalidations: snapshot.state.invalidations,
+                                        upserts,
+                                        removals,
+                                        revoked_prefix_keys: new_rev_pk.clone(),
+                                        revoked_memories: new_rev_mem.clone(),
+                                        tombstone_horizon: None,
+                                    };
+                                    let wal_line = encode_prefix_wal_line(&rec)?;
+                                    let next_wal_len =
+                                        cur_wal_len.saturating_add(wal_line.len() as u64);
+                                    let next_wal_records = cached.wal_records.saturating_add(1);
+                                    let compact_byte_limit =
+                                        (cur_ckpt_len as usize).max(PREFIX_WAL_MIN_COMPACT_BYTES);
+                                    let should_compact = (next_wal_records
+                                        >= PREFIX_WAL_MIN_COMPACT_RECORDS
+                                        && (next_wal_len as usize) >= compact_byte_limit)
+                                        || (cur_ckpt_len as usize)
+                                            .saturating_add(next_wal_len as usize)
+                                            > max_bytes
+                                        || max_bytes < MAX_PREFIX_INDEX_BYTES;
+
+                                    if !should_compact {
+                                        let (new_wal_id, new_wal_len, inflight_guard) =
+                                            append_prefix_wal_line_locked(
+                                                store,
+                                                &wal_line,
+                                                None,
+                                                Some(snapshot.writer_id),
+                                            )?;
+                                        snapshot
+                                            .shared_base_disk_rev
+                                            .fetch_max(new_disk_rev, Ordering::AcqRel);
+                                        snapshot.record_persisted_gen_for_store(store_key);
+                                        let new_max_tomb = if has_new_revocations {
+                                            cached.max_tombstone_rev.max(new_disk_rev)
+                                        } else {
+                                            cached.max_tombstone_rev
+                                        };
+                                        if let Ok(mut guard) = store.prefix_index_cache.lock() {
+                                            *guard = Some(PrefixIndexDiskCache {
+                                                ckpt_identity: cur_ckpt_id,
+                                                ckpt_len: cur_ckpt_len,
+                                                wal_identity: Some(new_wal_id),
+                                                wal_len: new_wal_len,
+                                                wal_records: next_wal_records,
+                                                tombstone_count: next_tomb_count,
+                                                disk_revision: new_disk_rev,
+                                                last_writer_id: snapshot.writer_id,
+                                                last_writer_generation: snapshot.generation,
+                                                max_tombstone_rev: new_max_tomb,
+                                                tombstone_horizon_rev: cached.tombstone_horizon_rev,
+                                                max_foreign_tombstone_rev: cached
+                                                    .max_foreign_tombstone_rev,
+                                                foreign_horizon_rev: cached.foreign_horizon_rev,
+                                                has_external_merged_entries: cached
+                                                    .has_external_merged_entries,
+                                                tombstones_only_from_writer: cached
+                                                    .tombstones_only_from_writer,
+                                                in_flight_wal: None,
+                                            });
+                                        }
+                                        inflight_guard.disarm();
+                                        return Ok((target, wal_line.len(), new_disk_rev));
+                                    }
+
+                                    // Zero-read periodic compaction fast path when no tombstones,
+                                    // no horizon, and no externally merged entries exist on disk.
+                                    if cached.max_tombstone_rev == 0
+                                        && cached.tombstone_horizon_rev == 0
+                                        && !cached.has_external_merged_entries
+                                        && !has_new_revocations
+                                    {
+                                        let mut out_state = snapshot.state.clone();
+                                        out_state.version = PREFIX_KV_INDEX_VERSION;
+                                        out_state.disk_revision = new_disk_rev;
+                                        out_state.last_writer_id = snapshot.writer_id;
+                                        out_state.last_writer_generation = snapshot.generation;
+                                        let bytes = serde_json::to_vec(&out_state)?;
+                                        if bytes.len() > max_bytes {
+                                            return Err(MindfallError::Validation(format!(
+                                                "serialized PrefixKvCacheIndex ({} bytes) exceeds limit {max_bytes} bytes",
+                                                bytes.len()
+                                            )));
+                                        }
+                                        MemoryPageStore::write_atomic(&target, &bytes)?;
+                                        remove_prefix_wal_after_checkpoint_locked(store)?;
+                                        store.sync_catalog_mtime_to_dir_locked();
+                                        snapshot
+                                            .shared_base_disk_rev
+                                            .fetch_max(new_disk_rev, Ordering::AcqRel);
+                                        snapshot.record_persisted_gen_for_store(store_key);
+                                        if let Some((new_id, new_len)) =
+                                            file_identity_and_len(&target)
+                                        {
+                                            if let Ok(mut guard) = store.prefix_index_cache.lock() {
+                                                *guard = Some(PrefixIndexDiskCache {
+                                                    ckpt_identity: new_id,
+                                                    ckpt_len: new_len,
+                                                    wal_identity: None,
+                                                    wal_len: 0,
+                                                    wal_records: 0,
+                                                    tombstone_count: 0,
+                                                    disk_revision: new_disk_rev,
+                                                    last_writer_id: snapshot.writer_id,
+                                                    last_writer_generation: snapshot.generation,
+                                                    max_tombstone_rev: 0,
+                                                    tombstone_horizon_rev: 0,
+                                                    max_foreign_tombstone_rev: 0,
+                                                    foreign_horizon_rev: 0,
+                                                    has_external_merged_entries: false,
+                                                    tombstones_only_from_writer: Some(
+                                                        snapshot.writer_id,
+                                                    ),
+                                                    in_flight_wal: None,
+                                                });
+                                            }
+                                        }
+                                        return Ok((target, bytes.len(), new_disk_rev));
+                                    }
+                                }
                             }
                         }
-                        return Ok((target, bytes.len(), new_disk_rev));
                     }
                 }
             }
         }
 
-        // Authoritative path: either creating the file for the first time, persisting
-        // invalidation tombstones, non-Unix targets, preserving externally merged entries,
-        // or reconciling against a concurrent writer / watcher.
-        let on_disk_opt = if existing_id_len.is_some() {
-            Some(Self::load_from_store_locked(store)?.state)
+        // Authoritative path: creating initial checkpoint, compacting with tombstones/merged
+        // entries, non-Unix targets, cross-store saves, or reconciling concurrent writers/watchers.
+        let loaded_disk_opt = if existing_ckpt.is_some() {
+            Some(Self::load_state_from_store_locked(store)?)
         } else {
             None
         };
 
+        struct AuthWalCandidate {
+            ckpt_len_disk: u64,
+            wal_len_disk: u64,
+            wal_records_disk: usize,
+            added_rev_pk: Vec<(String, PrefixTombstone)>,
+            added_rev_mem: Vec<(String, PrefixTombstone)>,
+            merged_flag: bool,
+            persisted_gen: u64,
+        }
         let mut merged_any_from_disk = false;
-        let mut out_state = if let Some(ref on_disk) = on_disk_opt {
+        let mut auth_wal_candidate: Option<AuthWalCandidate> = None;
+        let mut out_state = if let Some((
+            ref on_disk,
+            ckpt_len_disk,
+            wal_len_disk,
+            wal_records_disk,
+            _wal_valid_end,
+            had_torn_tail,
+        )) = loaded_disk_opt
+        {
             let prev_writer_gen_opt = (on_disk.last_writer_id == snapshot.writer_id)
                 .then_some(on_disk.last_writer_generation);
             let persisted_gen_opt = match (
@@ -8199,6 +9832,7 @@ impl PrefixKvCacheIndex {
             } else {
                 snapshot.reconciled_disk_rev
             };
+            let mut added_rev_pk = Vec::new();
             for (pk, &rev_gen) in &snapshot.local_revoked_prefix_keys {
                 if rev_gen > persisted_gen {
                     let unreconciled_foreign = revoked_prefix_keys.get(pk).is_some_and(|cur| {
@@ -8210,16 +9844,16 @@ impl PrefixKvCacheIndex {
                     } else {
                         (snapshot.writer_id, rev_gen)
                     };
-                    revoked_prefix_keys.insert(
-                        pk.clone(),
-                        PrefixTombstone {
-                            disk_revision: new_disk_rev,
-                            writer_id: t_writer_id,
-                            writer_generation: t_writer_gen,
-                        },
-                    );
+                    let tomb = PrefixTombstone {
+                        disk_revision: new_disk_rev,
+                        writer_id: t_writer_id,
+                        writer_generation: t_writer_gen,
+                    };
+                    revoked_prefix_keys.insert(pk.clone(), tomb);
+                    added_rev_pk.push((pk.clone(), tomb));
                 }
             }
+            let mut added_rev_mem = Vec::new();
             for (&(tid, mid), &rev_gen) in &snapshot.local_revoked_memories {
                 if rev_gen > persisted_gen {
                     let mkey = mem_tombstone_key(tid, mid);
@@ -8232,14 +9866,13 @@ impl PrefixKvCacheIndex {
                     } else {
                         (snapshot.writer_id, rev_gen)
                     };
-                    revoked_memories.insert(
-                        mkey,
-                        PrefixTombstone {
-                            disk_revision: new_disk_rev,
-                            writer_id: t_writer_id,
-                            writer_generation: t_writer_gen,
-                        },
-                    );
+                    let tomb = PrefixTombstone {
+                        disk_revision: new_disk_rev,
+                        writer_id: t_writer_id,
+                        writer_generation: t_writer_gen,
+                    };
+                    revoked_memories.insert(mkey.clone(), tomb);
+                    added_rev_mem.push((mkey, tomb));
                 }
             }
             let mut horizon_rev = on_disk.tombstone_horizon_disk_revision;
@@ -8270,6 +9903,33 @@ impl PrefixKvCacheIndex {
                 m_rev,
                 m_writer,
             );
+
+            // When this writer loaded THIS exact store at its current `disk_revision` (e.g.
+            // first write after restart or watcher invalidation) with no merge conflict, no
+            // torn tail, and no tombstone pruning, we can append an O(1) WAL delta record
+            // directly instead of rewriting a multi-MB checkpoint.
+            let can_authoritative_wal_append = !cross_store
+                && !had_torn_tail
+                && !merged_any_from_disk
+                && !local_pruned_active
+                && p_rev == 0
+                && m_rev == 0
+                && persisted_gen == 0
+                && max_bytes >= MAX_PREFIX_INDEX_BYTES
+                && snapshot.origin_store_root.as_deref() == Some(store_key.as_path())
+                && snapshot.loaded_disk_rev == Some(on_disk.disk_revision)
+                && snapshot.reconciled_disk_rev == on_disk.disk_revision;
+            if can_authoritative_wal_append {
+                auth_wal_candidate = Some(AuthWalCandidate {
+                    ckpt_len_disk,
+                    wal_len_disk,
+                    wal_records_disk,
+                    added_rev_pk,
+                    added_rev_mem,
+                    merged_flag: merged_any_from_disk,
+                    persisted_gen,
+                });
+            }
 
             PrefixKvCacheIndexState {
                 version: PREFIX_KV_INDEX_VERSION,
@@ -8367,22 +10027,22 @@ impl PrefixKvCacheIndex {
             out
         };
 
-        out_state.version = PREFIX_KV_INDEX_VERSION;
-        let bytes = serde_json::to_vec(&out_state)?;
-        if bytes.len() > max_bytes {
-            return Err(MindfallError::Validation(format!(
-                "serialized PrefixKvCacheIndex ({} bytes) exceeds limit {max_bytes} bytes",
-                bytes.len()
-            )));
-        }
-        MemoryPageStore::write_atomic(&target, &bytes)?;
-        store.sync_catalog_mtime_to_dir_locked();
-        snapshot
-            .shared_base_disk_rev
-            .fetch_max(out_state.disk_revision, Ordering::AcqRel);
-        snapshot.record_persisted_gen_for_store(store_key);
-
         let max_tomb = max_tombstone_rev_of(&out_state);
+        let max_foreign_tomb = out_state
+            .revoked_prefix_keys
+            .values()
+            .chain(out_state.revoked_memories.values())
+            .filter(|t| t.writer_id != snapshot.writer_id)
+            .map(|t| t.disk_revision)
+            .max()
+            .unwrap_or(0);
+        let foreign_horizon_rev = if out_state.tombstone_horizon_disk_revision > 0
+            && out_state.tombstone_horizon_writer_id != snapshot.writer_id
+        {
+            out_state.tombstone_horizon_disk_revision
+        } else {
+            0
+        };
         let horizon_from_writer = out_state.tombstone_horizon_disk_revision == 0
             || out_state.tombstone_horizon_writer_id == snapshot.writer_id;
         let all_tombstones_from_writer = horizon_from_writer
@@ -8392,18 +10052,128 @@ impl PrefixKvCacheIndex {
                 .chain(out_state.revoked_memories.values())
                 .all(|t| t.writer_id == snapshot.writer_id);
         let tombstones_only_from_writer = all_tombstones_from_writer.then_some(snapshot.writer_id);
+        let total_tombstone_count = out_state
+            .revoked_prefix_keys
+            .len()
+            .saturating_add(out_state.revoked_memories.len());
+
+        // Attempt O(1) authoritative WAL append when eligible and below compaction threshold.
+        if let (
+            Some((ckpt_id, _)),
+            Some(AuthWalCandidate {
+                ckpt_len_disk,
+                wal_len_disk,
+                wal_records_disk,
+                added_rev_pk,
+                added_rev_mem,
+                merged_flag,
+                persisted_gen,
+            }),
+        ) = (existing_ckpt, auth_wal_candidate)
+        {
+            if let Some(delta_keys) = snapshot.collect_delta_keys_after(persisted_gen) {
+                let mut upserts = Vec::new();
+                let mut removals = Vec::new();
+                for pk in delta_keys {
+                    if let Some(entry) = out_state.entries.get(&pk) {
+                        upserts.push(entry.entry.as_ref().clone());
+                    } else {
+                        removals.push(pk);
+                    }
+                }
+                let rec = PrefixWalDeltaRecord {
+                    version: PREFIX_WAL_VERSION,
+                    disk_revision: out_state.disk_revision,
+                    writer_id: snapshot.writer_id,
+                    writer_generation: snapshot.generation,
+                    seq: out_state.seq,
+                    hits: out_state.hits,
+                    misses: out_state.misses,
+                    invalidations: out_state.invalidations,
+                    upserts,
+                    removals,
+                    revoked_prefix_keys: added_rev_pk,
+                    revoked_memories: added_rev_mem,
+                    tombstone_horizon: None,
+                };
+                let wal_line = encode_prefix_wal_line(&rec)?;
+                let next_wal_len = wal_len_disk.saturating_add(wal_line.len() as u64);
+                let next_wal_records = wal_records_disk.saturating_add(1);
+                let compact_byte_limit = (ckpt_len_disk as usize).max(PREFIX_WAL_MIN_COMPACT_BYTES);
+                let should_compact = (next_wal_records >= PREFIX_WAL_MIN_COMPACT_RECORDS
+                    && (next_wal_len as usize) >= compact_byte_limit)
+                    || (ckpt_len_disk as usize).saturating_add(next_wal_len as usize) > max_bytes;
+                if !should_compact {
+                    let (new_wal_id, new_wal_len, inflight_guard) =
+                        append_prefix_wal_line_locked(store, &wal_line, None, None)?;
+                    snapshot
+                        .shared_base_disk_rev
+                        .fetch_max(out_state.disk_revision, Ordering::AcqRel);
+                    snapshot.record_persisted_gen_for_store(store_key);
+                    if let Ok(mut guard) = store.prefix_index_cache.lock() {
+                        *guard = Some(PrefixIndexDiskCache {
+                            ckpt_identity: ckpt_id,
+                            ckpt_len: ckpt_len_disk,
+                            wal_identity: Some(new_wal_id),
+                            wal_len: new_wal_len,
+                            wal_records: next_wal_records,
+                            tombstone_count: total_tombstone_count,
+                            disk_revision: out_state.disk_revision,
+                            last_writer_id: snapshot.writer_id,
+                            last_writer_generation: snapshot.generation,
+                            max_tombstone_rev: max_tomb,
+                            tombstone_horizon_rev: out_state.tombstone_horizon_disk_revision,
+                            max_foreign_tombstone_rev: max_foreign_tomb,
+                            foreign_horizon_rev,
+                            has_external_merged_entries: merged_flag,
+                            tombstones_only_from_writer,
+                            in_flight_wal: None,
+                        });
+                    }
+                    inflight_guard.disarm();
+                    return Ok((target, wal_line.len(), out_state.disk_revision));
+                }
+            }
+        }
+
+        // Atomic compacted checkpoint write: temp + fsync + rename + dir fsync, then unlink WAL.
+        // Crash safety: new checkpoint carries strictly higher `disk_revision` than any prior
+        // WAL record, so crashing between checkpoint rename and WAL removal replays idempotently.
+        out_state.version = PREFIX_KV_INDEX_VERSION;
+        let bytes = serde_json::to_vec(&out_state)?;
+        if bytes.len() > max_bytes {
+            return Err(MindfallError::Validation(format!(
+                "serialized PrefixKvCacheIndex ({} bytes) exceeds limit {max_bytes} bytes",
+                bytes.len()
+            )));
+        }
+        MemoryPageStore::write_atomic(&target, &bytes)?;
+        remove_prefix_wal_after_checkpoint_locked(store)?;
+        store.sync_catalog_mtime_to_dir_locked();
+        snapshot
+            .shared_base_disk_rev
+            .fetch_max(out_state.disk_revision, Ordering::AcqRel);
+        snapshot.record_persisted_gen_for_store(store_key);
+
         if let Some((new_id, new_len)) = file_identity_and_len(&target) {
             if let Ok(mut guard) = store.prefix_index_cache.lock() {
                 *guard = Some(PrefixIndexDiskCache {
-                    identity: new_id,
-                    len: new_len,
+                    ckpt_identity: new_id,
+                    ckpt_len: new_len,
+                    wal_identity: None,
+                    wal_len: 0,
+                    wal_records: 0,
+                    tombstone_count: total_tombstone_count,
                     disk_revision: out_state.disk_revision,
                     last_writer_id: snapshot.writer_id,
                     last_writer_generation: snapshot.generation,
                     max_tombstone_rev: max_tomb,
                     tombstone_horizon_rev: out_state.tombstone_horizon_disk_revision,
+                    max_foreign_tombstone_rev: max_foreign_tomb,
+                    foreign_horizon_rev,
                     has_external_merged_entries: merged_any_from_disk,
                     tombstones_only_from_writer,
+                    in_flight_wal: None,
                 });
             }
         }
@@ -8536,6 +10306,8 @@ impl PrefixKvCacheIndex {
             },
         );
         self.bump_persist_generation();
+        let gen = self.persist_generation;
+        self.record_touched_keys(gen, std::iter::once(prefix_key.clone()));
         Ok(prefix_key)
     }
 
@@ -8552,6 +10324,8 @@ impl PrefixKvCacheIndex {
             })?;
         Arc::make_mut(&mut entry.entry).observation_class = observation_class;
         self.bump_persist_generation();
+        let gen = self.persist_generation;
+        self.record_touched_keys(gen, std::iter::once(prefix_key.to_string()));
         Ok(())
     }
 
@@ -8588,10 +10362,9 @@ impl PrefixKvCacheIndex {
                 Arc::make_mut(&mut self.state.entries).remove(prefix_key);
                 self.state.misses = self.state.misses.saturating_add(1);
                 self.bump_persist_generation();
-                self.record_local_revoked_prefix_key(
-                    prefix_key.to_string(),
-                    self.persist_generation,
-                );
+                let gen = self.persist_generation;
+                self.record_local_revoked_prefix_key(prefix_key.to_string(), gen);
+                self.record_touched_keys(gen, std::iter::once(prefix_key.to_string()));
                 return None;
             }
         }
@@ -8640,11 +10413,14 @@ impl PrefixKvCacheIndex {
         let removed = victims.len();
         self.bump_persist_generation();
         let gen = self.persist_generation;
+        let mut touched = Vec::with_capacity(removed);
         let entries = Arc::make_mut(&mut self.state.entries);
         for (pk, _) in victims {
             entries.remove(&pk);
+            touched.push(pk.clone());
             self.local_revoked_prefix_keys.insert(pk, gen);
         }
+        self.record_touched_keys(gen, touched);
         if prune_local_revocations(
             &mut self.local_revoked_prefix_keys,
             MAX_PREFIX_INDEX_TOMBSTONES,
@@ -8806,11 +10582,14 @@ impl PrefixKvCacheIndex {
         let removed = victims.len();
         self.bump_persist_generation();
         let gen = self.persist_generation;
+        let mut touched = Vec::with_capacity(removed);
         let entries = Arc::make_mut(&mut self.state.entries);
         for (pk, _) in victims {
             entries.remove(&pk);
+            touched.push(pk.clone());
             self.local_revoked_prefix_keys.insert(pk, gen);
         }
+        self.record_touched_keys(gen, touched);
         if prune_local_revocations(
             &mut self.local_revoked_prefix_keys,
             MAX_PREFIX_INDEX_TOMBSTONES,
@@ -8871,11 +10650,14 @@ impl PrefixKvCacheIndex {
         if removed > 0 {
             self.bump_persist_generation();
             let gen = self.persist_generation;
+            let mut touched = Vec::with_capacity(removed);
             let entries = Arc::make_mut(&mut self.state.entries);
             for pk in victims {
                 entries.remove(&pk);
+                touched.push(pk.clone());
                 self.local_revoked_prefix_keys.insert(pk, gen);
             }
+            self.record_touched_keys(gen, touched);
             if prune_local_revocations(
                 &mut self.local_revoked_prefix_keys,
                 MAX_PREFIX_INDEX_TOMBSTONES,
@@ -8917,14 +10699,13 @@ impl PrefixKvCacheIndex {
         Ok(path)
     }
 
-    fn load_from_store_locked(store: &MemoryPageStore) -> Result<Self> {
+    fn load_state_from_store_locked(
+        store: &MemoryPageStore,
+    ) -> Result<(PrefixKvCacheIndexState, u64, u64, usize, u64, bool)> {
         let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
-        if !target.exists() {
-            let mut empty = Self::new();
-            empty.origin_store_root = Some(store.canonical_root().to_path_buf());
-            return Ok(empty);
-        }
+        let wal_target = store.root().join(PREFIX_KV_INDEX_WAL_FILENAME);
         let bytes = read_bounded_file(&target, MAX_PREFIX_INDEX_BYTES)?;
+        let ckpt_len = bytes.len() as u64;
         let mut state: PrefixKvCacheIndexState = serde_json::from_slice(&bytes)?;
         if state.version != PREFIX_KV_INDEX_VERSION {
             return Err(MindfallError::Validation(format!(
@@ -8942,6 +10723,123 @@ impl PrefixKvCacheIndex {
             validate_positive_tenant_id(entry.tenant_id)?;
             validate_safe_ref(&entry.page_ref)?;
         }
+        let ckpt_rev = state.disk_revision;
+        let mut wal_len = 0u64;
+        let mut wal_records = 0usize;
+        let mut wal_valid_end = 0u64;
+        let mut had_torn_tail = false;
+        if wal_target.exists() {
+            let wal_bytes = read_bounded_file(&wal_target, MAX_PREFIX_INDEX_BYTES)?;
+            wal_len = wal_bytes.len() as u64;
+            let parsed = parse_prefix_wal_bytes(&wal_bytes, ckpt_rev)?;
+            wal_valid_end = parsed.valid_end_offset;
+            had_torn_tail = parsed.had_torn_tail;
+            wal_records = parsed.records.len();
+            for rec in parsed.records {
+                apply_prefix_wal_record(&mut state, rec);
+            }
+        }
+        Ok((
+            state,
+            ckpt_len,
+            wal_len,
+            wal_records,
+            wal_valid_end,
+            had_torn_tail,
+        ))
+    }
+
+    fn load_from_store_locked(store: &MemoryPageStore) -> Result<Self> {
+        let target = store.root().join(PREFIX_KV_INDEX_FILENAME);
+        let wal_target = store.root().join(PREFIX_KV_INDEX_WAL_FILENAME);
+        if !target.exists() {
+            if wal_target.exists() {
+                return Err(MindfallError::Validation(
+                    "PrefixKvCacheIndex WAL exists without base checkpoint file".into(),
+                ));
+            }
+            let mut empty = Self::new();
+            empty.origin_store_root = Some(store.canonical_root().to_path_buf());
+            return Ok(empty);
+        }
+        #[cfg(unix)]
+        let before_ckpt = file_identity_and_len(&target);
+        #[cfg(unix)]
+        let before_wal = file_identity_and_len(&wal_target);
+        let (mut state, _ckpt_len, _wal_len, wal_records, _valid_end, had_torn_tail) =
+            Self::load_state_from_store_locked(store)?;
+        #[cfg(unix)]
+        if !had_torn_tail {
+            if let Some((ckpt_id, ckpt_len)) = before_ckpt {
+                if file_identity_and_len(&target) == before_ckpt
+                    && file_identity_and_len(&wal_target) == before_wal
+                {
+                    let wal_id = before_wal.map(|(id, _)| id);
+                    let wal_len = before_wal.map_or(0, |(_, len)| len);
+                    let max_tomb = max_tombstone_rev_of(&state);
+                    let lw = state.last_writer_id;
+                    let max_foreign_tomb = state
+                        .revoked_prefix_keys
+                        .values()
+                        .chain(state.revoked_memories.values())
+                        .filter(|t| lw == 0 || t.writer_id != lw)
+                        .map(|t| t.disk_revision)
+                        .max()
+                        .unwrap_or(0);
+                    let foreign_horizon_rev = if state.tombstone_horizon_disk_revision > 0
+                        && (lw == 0 || state.tombstone_horizon_writer_id != lw)
+                    {
+                        state.tombstone_horizon_disk_revision
+                    } else {
+                        0
+                    };
+                    let all_from_lw = lw != 0
+                        && (state.tombstone_horizon_disk_revision == 0
+                            || state.tombstone_horizon_writer_id == lw)
+                        && state
+                            .revoked_prefix_keys
+                            .values()
+                            .chain(state.revoked_memories.values())
+                            .all(|t| t.writer_id == lw);
+                    let tombstone_count = state
+                        .revoked_prefix_keys
+                        .len()
+                        .saturating_add(state.revoked_memories.len());
+                    if let Ok(mut guard) = store.prefix_index_cache.lock() {
+                        let already_matches = guard.as_ref().is_some_and(|c| {
+                            c.ckpt_identity == ckpt_id
+                                && c.ckpt_len == ckpt_len
+                                && c.wal_identity == wal_id
+                                && c.wal_len == wal_len
+                        });
+                        if !already_matches
+                            && guard.as_ref().is_none_or(|c| c.in_flight_wal.is_none())
+                        {
+                            *guard = Some(PrefixIndexDiskCache {
+                                ckpt_identity: ckpt_id,
+                                ckpt_len,
+                                wal_identity: wal_id,
+                                wal_len,
+                                wal_records,
+                                tombstone_count,
+                                disk_revision: state.disk_revision,
+                                last_writer_id: lw,
+                                last_writer_generation: state.last_writer_generation,
+                                max_tombstone_rev: max_tomb,
+                                tombstone_horizon_rev: state.tombstone_horizon_disk_revision,
+                                max_foreign_tombstone_rev: max_foreign_tomb,
+                                foreign_horizon_rev,
+                                has_external_merged_entries: true,
+                                tombstones_only_from_writer: all_from_lw.then_some(lw),
+                                in_flight_wal: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (wal_records, had_torn_tail);
         let base_disk_revision = state.disk_revision;
         for entry in Arc::make_mut(&mut state.entries).values_mut() {
             entry.observed_disk_rev = base_disk_revision;
@@ -8953,10 +10851,13 @@ impl PrefixKvCacheIndex {
             origin_store_root: Some(store.canonical_root().to_path_buf()),
             base_disk_revision: Arc::new(AtomicU64::new(base_disk_revision)),
             reconciled_disk_revision: base_disk_revision,
+            loaded_disk_revision: Some(base_disk_revision),
             last_persisted_gen_by_store: Arc::new(Mutex::new(HashMap::new())),
             local_revoked_prefix_keys: BTreeMap::new(),
             local_revoked_memories: BTreeMap::new(),
             local_revocations_pruned_gen: 0,
+            recent_touched_keys: VecDeque::new(),
+            recent_touched_floor_gen: 0,
         })
     }
 }
@@ -15086,9 +16987,7 @@ impl CompositePageIndex {
             .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
         let mut index = Self::default();
         for (&mid, refs) in &cat.composite_by_memory {
-            let mut sorted_refs = refs.clone();
-            sorted_refs.sort();
-            sorted_refs.dedup();
+            let sorted_refs: Vec<String> = refs.iter().cloned().collect();
             index.by_memory.insert(mid, sorted_refs);
         }
         Ok(index)
@@ -15235,25 +17134,62 @@ impl MemoryPageStore {
             .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
         let mut scan = HybridCandidateScan::default();
         let fam_key = family.as_str();
-        let fam_refs = cat
-            .hybrid_by_family
-            .get(fam_key)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         scan.foreign_family_skipped = cat
             .hybrid_by_family
             .iter()
             .filter(|(k, _)| k.as_str() != fam_key)
             .map(|(_, v)| v.len())
             .sum();
-        let mut sorted: Vec<String> = fam_refs.to_vec();
-        sorted.sort();
-        for page_ref in sorted {
-            if stale.is_stale(&page_ref) {
-                scan.stale_skipped += 1;
-                continue;
+        if let Some(fam_refs) = cat.hybrid_by_family.get(fam_key) {
+            for page_ref in fam_refs {
+                if stale.is_stale(page_ref) {
+                    scan.stale_skipped += 1;
+                    continue;
+                }
+                scan.candidates.push(page_ref.clone());
             }
-            scan.candidates.push(page_ref);
+        }
+        Ok(scan)
+    }
+
+    /// O(1) exact-bundle hybrid candidate lookup keyed by
+    /// `(family, tenant_id, hash(ordered_revisions))` and pre-sorted by
+    /// `(policy_generation DESC, page_ref ASC)`, skipping stale entries.
+    pub fn scan_hybrid_exact_bundle_candidates(
+        &self,
+        family: HybridFamily,
+        tenant_id: i64,
+        ordered_revisions: &[OrderedRevision],
+        stale_refs: &HashSet<String>,
+    ) -> Result<HybridCandidateScan> {
+        self.ensure_catalog_fresh()?;
+        let cat = self
+            .catalog
+            .lock()
+            .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
+        let mut scan = HybridCandidateScan::default();
+        let fam_key = family.as_str();
+        scan.foreign_family_skipped = cat
+            .hybrid_by_family
+            .iter()
+            .filter(|(k, _)| k.as_str() != fam_key)
+            .map(|(_, v)| v.len())
+            .sum();
+        let h = hash_hybrid_exact_bundle(fam_key, tenant_id, ordered_revisions);
+        if let Some(bucket) =
+            cat.hybrid_exact_by_scope_hash
+                .get(&(fam_key.to_string(), tenant_id, h))
+        {
+            for key in bucket {
+                self.metrics
+                    .catalog_candidates_examined
+                    .fetch_add(1, Ordering::Relaxed);
+                if stale_refs.contains(&key.page_ref) {
+                    scan.stale_skipped += 1;
+                    continue;
+                }
+                scan.candidates.push(key.page_ref.clone());
+            }
         }
         Ok(scan)
     }
@@ -17553,6 +19489,11 @@ mod hybrid_composite_tests {
                 quantization: "mixed_v2".into(),
                 hybrid_family: None,
                 is_composite: false,
+                policy_generation: 1,
+                revision_id: 1,
+                valid_from_ts: 1,
+                constituents_valid: true,
+                exact_bundle_hash: None,
             });
         }
         // Hold exclusive OS lock on `_mindfall_pages.lock` as a separate handle/process would.

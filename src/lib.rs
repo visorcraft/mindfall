@@ -169,11 +169,12 @@ pub use memory_page::{
     validate_mla_production_page, validate_mla_production_quant, validate_mongrel_kv_chunk_id,
     validate_mongrel_kv_chunk_spans, validate_mongrel_kv_wire_finite, BranchAuthScope,
     BranchCheckpointHandle, BranchCheckpointState, BranchRestoreMode, CacheVerificationMode,
-    HybridBranchManager, MemoryPageManifest, MemoryPageStore, MongrelKvAttnSculptConfig,
-    MongrelKvAttnSculptRequest, MongrelKvChunkSpan, PagePayload, PagePrepareMode,
-    PageStoreMetricsSnapshot, PageTransport, PrefixKvCachePersistSnapshot, PrefixObservationClass,
-    Stage0MaskedBranchSummary, DEFAULT_MLA_QUANT, MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES,
-    MAX_STAGE0_BRANCH_SUMMARY_CHARS, PAGE_CATALOG_FILENAME, STAGE0_BRANCH_MASKER_PROVENANCE,
+    HybridBranchManager, MemoryPageManifest, MemoryPageStore, MkkvCandidateCursor,
+    MongrelKvAttnSculptConfig, MongrelKvAttnSculptRequest, MongrelKvChunkSpan, PagePayload,
+    PagePrepareMode, PageStoreMetricsSnapshot, PageTransport, PrefixKvCachePersistSnapshot,
+    PrefixObservationClass, Stage0MaskedBranchSummary, DEFAULT_MLA_QUANT,
+    MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES, MAX_STAGE0_BRANCH_SUMMARY_CHARS, PAGE_CATALOG_FILENAME,
+    PREFIX_KV_INDEX_WAL_FILENAME, STAGE0_BRANCH_MASKER_PROVENANCE,
 };
 pub use multi_vec::{
     compare_single_vs_multi_vector, l2_normalize, maxsim_score, rank_multi_vector_pool,
