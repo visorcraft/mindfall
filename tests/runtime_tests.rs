@@ -14247,6 +14247,7 @@ fn increment_b2_cmi_trust_ring_dominance_and_exact_mem_load_and_mcp_get() {
     let mut mcp_ctx = McpServerContext {
         store: &store,
         embedder: emb.clone(),
+        embed_cache_stats: None,
         turn_ledger: None,
         config: McpServerConfig {
             tenant_id: 1,

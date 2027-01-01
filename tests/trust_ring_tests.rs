@@ -567,6 +567,7 @@ fn mcp_mindfall_write_cannot_overwrite_user_asserted_rule() {
     let mut ctx = McpServerContext {
         store: &store,
         embedder: Arc::new(HashEmbeddingProvider::new(64)),
+        embed_cache_stats: None,
         turn_ledger: None,
         config: McpServerConfig {
             tenant_id: 1,

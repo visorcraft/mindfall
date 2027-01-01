@@ -15,7 +15,7 @@ use mindfall::cartridge::{
     pack_hot_cartridge_signed, unpack_and_verify_cartridge_with_key, CartridgeEntry,
 };
 use mindfall::contracts::EmbedderFingerprint;
-use mindfall::embedder::CandleBertEmbeddingProvider;
+use mindfall::embedder::{CandleBertEmbeddingProvider, EmbedCacheStats};
 use mindfall::explore::{
     compile_evidence_bundle, explore_codebase, EvidenceCompileRequest, ExploreRequest,
     DEFAULT_EVIDENCE_TOKEN_BUDGET,
@@ -5567,14 +5567,21 @@ fn main() {
             p.display()
         );
     }
-    let (embedder, embedder_fp): (Arc<dyn EmbeddingProvider>, EmbedderFingerprint) = if let Some(
-        emb_dir,
-    ) =
-        effective_embedder_dir
-    {
+    type EmbedCacheStatsFn = Arc<dyn Fn() -> EmbedCacheStats + Send + Sync>;
+    let (embedder, embedder_fp, embed_cache_stats_fn): (
+        Arc<dyn EmbeddingProvider>,
+        EmbedderFingerprint,
+        Option<EmbedCacheStatsFn>,
+    ) = if let Some(emb_dir) = effective_embedder_dir {
         match CandleBertEmbeddingProvider::from_dir(emb_dir) {
             Ok(p) => match p.fingerprint() {
-                Ok(fp) => (Arc::new(p), fp),
+                Ok(fp) => {
+                    let arc = Arc::new(p);
+                    let stats_arc = Arc::clone(&arc);
+                    let stats_fn: Arc<dyn Fn() -> EmbedCacheStats + Send + Sync> =
+                        Arc::new(move || stats_arc.embed_cache_stats());
+                    (arc, fp, Some(stats_fn))
+                }
                 Err(e) => {
                     eprintln!("failed to compute embedder fingerprint: {e}");
                     process::exit(1);
@@ -5592,7 +5599,7 @@ fn main() {
             );
         let p = HashEmbeddingProvider::new(dim);
         let fp = p.fingerprint();
-        (Arc::new(p), fp)
+        (Arc::new(p), fp, None)
     } else {
         eprintln!(
                 "error: --embedder-dir <DIR> (or MINDFALL_EMBEDDER_DIR) is required so databases are not silently created with incompatible 64d hash vectors.\n\
@@ -6317,6 +6324,7 @@ fn main() {
         let mut mcp_ctx = McpServerContext {
             store: &store,
             embedder: embedder.clone(),
+            embed_cache_stats: embed_cache_stats_fn.clone(),
             turn_ledger: mcp_ledger,
             config: McpServerConfig {
                 tenant_id: cli.tenant_id,

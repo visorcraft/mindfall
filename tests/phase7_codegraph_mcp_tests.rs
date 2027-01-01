@@ -829,6 +829,7 @@ fn p7_mcp_stdio_protocol_and_write_gating() {
     let mut ro_ctx = McpServerContext {
         store: &store,
         embedder: emb.clone(),
+        embed_cache_stats: None,
         turn_ledger: None,
         config: McpServerConfig {
             tenant_id: 1,
@@ -878,11 +879,69 @@ fn p7_mcp_stdio_protocol_and_write_gating() {
         .as_str()
         .unwrap()
         .contains("<mem_result"));
+    assert!(lines[5]["result"].get("_meta").is_none());
     assert_eq!(lines[6]["id"], 7);
     assert_eq!(lines[6]["result"]["isError"], true);
     assert_eq!(lines[7]["id"], 8);
     assert_eq!(lines[7]["error"]["code"], -32601);
     assert_eq!(lines[8]["error"]["code"], -32700);
+
+    // When embed_cache_stats callback is wired, mindfall_query includes _meta.embedding_cache.
+    {
+        let meta_req = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"mindfall_query","arguments":{"query":"start_engine","mode":"hybrid","limit":2}}})
+        );
+        let mut meta_out = Vec::new();
+        let mut meta_ctx = McpServerContext {
+            store: &store,
+            embedder: emb.clone(),
+            embed_cache_stats: Some(Arc::new(|| mindfall::EmbedCacheStats {
+                capacity: 1024,
+                max_bytes: 8 * 1024 * 1024,
+                entries: 3,
+                resident_bytes: 9_600,
+                hits: 7,
+                misses: 3,
+                evictions: 1,
+            })),
+            turn_ledger: None,
+            config: McpServerConfig {
+                tenant_id: 1,
+                default_repo_id: 1,
+                allow_writes: false,
+                allow_retire: false,
+                now_ns: Some(500),
+                guarded_supersede: false,
+            },
+        };
+        serve_mcp_stdio(
+            BufReader::new(Cursor::new(meta_req.as_bytes())),
+            &mut meta_out,
+            &mut meta_ctx,
+        )
+        .unwrap();
+        let meta_resp: JsonValue = serde_json::from_slice(&meta_out).unwrap();
+        assert_eq!(meta_resp["id"], 99);
+        assert_eq!(
+            meta_resp["result"]["_meta"]["embedding_cache"]["capacity"],
+            1024
+        );
+        assert_eq!(meta_resp["result"]["_meta"]["embedding_cache"]["hits"], 7);
+        assert_eq!(meta_resp["result"]["_meta"]["embedding_cache"]["misses"], 3);
+        assert_eq!(
+            meta_resp["result"]["_meta"]["embedding_cache"]["evictions"],
+            1
+        );
+        assert_eq!(
+            meta_resp["result"]["_meta"]["embedding_cache"]["entries"],
+            3
+        );
+        assert_eq!(
+            meta_resp["result"]["_meta"]["embedding_cache"]["resident_bytes"],
+            9_600
+        );
+    }
 
     // Write-enabled MCP writes durably with TurnLedger verification.
     let ledger = Arc::new(Mutex::new(
@@ -896,6 +955,7 @@ fn p7_mcp_stdio_protocol_and_write_gating() {
     let mut rw_ctx = McpServerContext {
         store: &store,
         embedder: emb,
+        embed_cache_stats: None,
         turn_ledger: Some(ledger),
         config: McpServerConfig {
             tenant_id: 1,
@@ -1351,6 +1411,7 @@ fn p7_r9_regression_suite_legacy_repo_scip_guards_explore_budget_and_mcp() {
     let mut ctx = McpServerContext {
         store: &store,
         embedder: emb,
+        embed_cache_stats: None,
         turn_ledger: None,
         config: McpServerConfig {
             tenant_id: 1,
@@ -1634,6 +1695,7 @@ fn p7_r10a_security_and_scip_guards() {
     let mut ctx = McpServerContext {
         store: &store,
         embedder: emb,
+        embed_cache_stats: None,
         turn_ledger: None,
         config: McpServerConfig {
             tenant_id: 1,

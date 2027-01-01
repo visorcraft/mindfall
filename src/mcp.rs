@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mongreldb_core::EmbeddingProvider;
 use serde_json::{json, Value};
 
+use crate::embedder::EmbedCacheStats;
 use crate::error::{MindfallError, Result};
 use crate::explore::{explore_codebase, ExploreRequest};
 use crate::ledger::TurnLedger;
@@ -48,6 +49,7 @@ impl Default for McpServerConfig {
 pub struct McpServerContext<'a> {
     pub store: &'a MindfallStore,
     pub embedder: Arc<dyn EmbeddingProvider>,
+    pub embed_cache_stats: Option<Arc<dyn Fn() -> EmbedCacheStats + Send + Sync>>,
     pub turn_ledger: Option<Arc<Mutex<TurnLedger>>>,
     pub config: McpServerConfig,
 }
@@ -540,9 +542,17 @@ fn handle_tool_call(
             });
             let exec = ProtocolExecutor::new(ctx.store, Some(ctx.embedder.clone()), pctx);
             match exec.execute(&op) {
-                Ok(outcome) => json!({
-                    "content": [{ "type": "text", "text": outcome.to_xml() }],
-                }),
+                Ok(outcome) => {
+                    let mut resp = json!({
+                        "content": [{ "type": "text", "text": outcome.to_xml() }],
+                    });
+                    if let Some(ref stats_fn) = ctx.embed_cache_stats {
+                        resp["_meta"] = json!({
+                            "embedding_cache": stats_fn(),
+                        });
+                    }
+                    resp
+                }
                 Err(e) => tool_text_error(format!("mindfall_query failed: {e}")),
             }
         }

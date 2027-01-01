@@ -91,6 +91,7 @@ pub use decode_txn::{
 };
 pub use embedder::{
     audit_chunk_truncation_with_tokenizer, CandleBertEmbeddingProvider, ChunkTruncationReport,
+    EmbedCacheStats,
 };
 pub use error::{MindfallError, Result};
 pub use evidence_compress::{

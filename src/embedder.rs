@@ -25,12 +25,27 @@ const DEFAULT_QUERY_EMBED_CACHE_CAP: usize = 1024;
 const MAX_QUERY_EMBED_CACHE_KEY_BYTES: usize = 8 * 1024;
 const MAX_QUERY_EMBED_CACHE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
+/// Snapshot of `CandleBertEmbeddingProvider`'s bounded in-memory query embedding cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedCacheStats {
+    pub capacity: usize,
+    pub max_bytes: usize,
+    pub entries: usize,
+    pub resident_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
 #[derive(Default)]
 struct QueryEmbedCache {
     map: HashMap<Arc<str>, Vec<f32>>,
     order: VecDeque<Arc<str>>,
     cap: usize,
     total_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
 }
 
 impl QueryEmbedCache {
@@ -40,14 +55,23 @@ impl QueryEmbedCache {
             order: VecDeque::new(),
             cap,
             total_bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
         }
     }
 
-    fn get(&self, key: &str) -> Option<Vec<f32>> {
+    fn get(&mut self, key: &str) -> Option<Vec<f32>> {
         if self.cap == 0 || key.len() > MAX_QUERY_EMBED_CACHE_KEY_BYTES {
+            self.misses = self.misses.saturating_add(1);
             return None;
         }
-        self.map.get(key).cloned()
+        if let Some(val) = self.map.get(key) {
+            self.hits = self.hits.saturating_add(1);
+            return Some(val.clone());
+        }
+        self.misses = self.misses.saturating_add(1);
+        None
     }
 
     fn insert(&mut self, key: String, val: Vec<f32>) {
@@ -70,6 +94,7 @@ impl QueryEmbedCache {
                         .len()
                         .saturating_add(old_val.len().saturating_mul(4));
                     self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                    self.evictions = self.evictions.saturating_add(1);
                 }
             } else {
                 break;
@@ -79,6 +104,22 @@ impl QueryEmbedCache {
         self.order.push_back(Arc::clone(&shared_key));
         self.map.insert(shared_key, val);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+    }
+
+    fn stats(&self) -> EmbedCacheStats {
+        EmbedCacheStats {
+            capacity: self.cap,
+            max_bytes: if self.cap == 0 {
+                0
+            } else {
+                MAX_QUERY_EMBED_CACHE_TOTAL_BYTES
+            },
+            entries: self.map.len(),
+            resident_bytes: self.total_bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
     }
 }
 
@@ -659,7 +700,7 @@ impl CandleBertEmbeddingProvider {
     }
 
     pub fn embed_one(&self, text: &str) -> Result<Vec<f32>> {
-        if let Ok(cache) = self.query_cache.lock() {
+        if let Ok(mut cache) = self.query_cache.lock() {
             if let Some(hit) = cache.get(text) {
                 return Ok(hit);
             }
@@ -672,6 +713,13 @@ impl CandleBertEmbeddingProvider {
             cache.insert(text.to_string(), vec.clone());
         }
         Ok(vec)
+    }
+
+    pub fn embed_cache_stats(&self) -> EmbedCacheStats {
+        self.query_cache
+            .lock()
+            .map(|c| c.stats())
+            .unwrap_or_default()
     }
 }
 
@@ -774,5 +822,43 @@ mod tests {
         fh.write_all(&(u64::MAX - 4).to_le_bytes()).unwrap();
         fh.write_all(b"{}").unwrap();
         assert!(detect_safetensors_prefix(&st_bad).is_err());
+    }
+
+    #[test]
+    fn query_embed_cache_stats_track_hits_misses_evictions_and_disabled_mode() {
+        let mut cache = QueryEmbedCache::new(2);
+        assert!(cache.get("q1").is_none());
+        cache.insert("q1".to_string(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert!(cache.get("q1").is_some());
+        assert!(cache.get("q2").is_none());
+        cache.insert("q2".to_string(), vec![5.0, 6.0, 7.0, 8.0]);
+        assert!(cache.get("q3").is_none());
+        cache.insert("q3".to_string(), vec![9.0, 10.0, 11.0, 12.0]);
+
+        let st = cache.stats();
+        assert_eq!(st.capacity, 2);
+        assert_eq!(st.entries, 2);
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.misses, 3);
+        assert_eq!(st.evictions, 1);
+        assert_eq!(st.resident_bytes, ("q2".len() + 16) + ("q3".len() + 16));
+        assert!(cache.get("q1").is_none());
+        assert!(cache.get("q2").is_some());
+        let st2 = cache.stats();
+        assert_eq!(st2.hits, 2);
+        assert_eq!(st2.misses, 4);
+
+        let mut disabled = QueryEmbedCache::new(0);
+        assert!(disabled.get("q1").is_none());
+        disabled.insert("q1".to_string(), vec![1.0; 4]);
+        assert!(disabled.get("q1").is_none());
+        let dst = disabled.stats();
+        assert_eq!(dst.capacity, 0);
+        assert_eq!(dst.max_bytes, 0);
+        assert_eq!(dst.entries, 0);
+        assert_eq!(dst.resident_bytes, 0);
+        assert_eq!(dst.hits, 0);
+        assert_eq!(dst.misses, 2);
+        assert_eq!(dst.evictions, 0);
     }
 }
