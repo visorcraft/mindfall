@@ -1,0 +1,1333 @@
+#!/usr/bin/env python3
+"""Unit and synthetic PyTorch tests for `train/polish_quantized_kl.py`.
+
+Runs completely without `torch` on standard system Python (`numpy` + stdlib), and
+automatically runs live PyTorch autograd + synthetic Transformer KL-distillation tests
+when `torch` is available.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import importlib.util
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Dict, List, Sequence, Tuple
+
+import numpy as np
+
+TRAIN_DIR = Path(__file__).resolve().parent
+if str(TRAIN_DIR) not in sys.path:
+    sys.path.insert(0, str(TRAIN_DIR))
+
+import polish_quantized_kl as pq
+
+HAS_TORCH = pq.HAS_TORCH
+HAS_SAFETENSORS = importlib.util.find_spec("safetensors") is not None
+
+
+def _build_synthetic_gguf(
+    path: Path,
+    tensors: Sequence[Tuple[str, Sequence[int], int, bytes]],
+    *,
+    kv_entries: Sequence[Tuple[str, int, object]] = (),
+    alignment: int = 32,
+    version: int = 3,
+) -> Path:
+    """Write a spec-compliant GGUF v2/v3 file with arbitrary float and quantized tensors."""
+    kv_list = list(kv_entries)
+    if not any(k == "general.alignment" for k, _, _ in kv_list):
+        kv_list.insert(0, ("general.alignment", pq.GGUF_TYPE_UINT32, int(alignment)))
+
+    header = bytearray()
+    header.extend(pq.GGUF_MAGIC)
+    header.extend(struct.pack("<IQQ", version, len(tensors), len(kv_list)))
+
+    for key, vtype, val in kv_list:
+        kb = key.encode("utf-8")
+        header.extend(struct.pack("<Q", len(kb)))
+        header.extend(kb)
+        header.extend(struct.pack("<I", vtype))
+        if vtype == pq.GGUF_TYPE_UINT32:
+            header.extend(struct.pack("<I", int(val)))
+        elif vtype == pq.GGUF_TYPE_STRING:
+            vb = str(val).encode("utf-8")
+            header.extend(struct.pack("<Q", len(vb)))
+            header.extend(vb)
+        elif vtype == pq.GGUF_TYPE_BOOL:
+            header.extend(struct.pack("<?", bool(val)))
+        else:
+            raise ValueError(f"Helper unsupported vtype {vtype}")
+
+    data_buf = bytearray()
+    for name, dims, ggml_type, payload in tensors:
+        rem = len(data_buf) % alignment
+        if rem != 0:
+            data_buf.extend(b"\x00" * (alignment - rem))
+        rel_offset = len(data_buf)
+        nb = name.encode("utf-8")
+        header.extend(struct.pack("<Q", len(nb)))
+        header.extend(nb)
+        header.extend(struct.pack("<I", len(dims)))
+        for d in dims:
+            header.extend(struct.pack("<Q", int(d)))
+        header.extend(struct.pack("<I", int(ggml_type)))
+        header.extend(struct.pack("<Q", rel_offset))
+        data_buf.extend(payload)
+
+    rem_h = len(header) % alignment
+    if rem_h != 0:
+        header.extend(b"\x00" * (alignment - rem_h))
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(header) + bytes(data_buf))
+    return path
+
+
+class TestCliParsing(unittest.TestCase):
+    def test_parse_polish_explicit_and_default_mode(self) -> None:
+        args_explicit = pq.parse_args(
+            [
+                "polish",
+                "--model",
+                "org/model",
+                "--mode",
+                "rmsnorm_only",
+                "--calib-dir",
+                "/tmp/calib",
+                "--eval-dir",
+                "/tmp/eval",
+                "--steps",
+                "50",
+                "--lr",
+                "8e-4",
+                "--seq-len",
+                "128",
+                "--group-size",
+                "32",
+                "--scale-block-size",
+                "256",
+                "--dtype",
+                "bf16",
+                "--seed",
+                "7",
+                "--save-format",
+                "safetensors",
+                "--output-dir",
+                "/tmp/out",
+            ]
+        )
+        self.assertEqual(args_explicit.cmd, "polish")
+        self.assertEqual(args_explicit.mode, "rmsnorm_only")
+        self.assertEqual(args_explicit.steps, 50)
+        self.assertEqual(args_explicit.scale_block_size, 256)
+        self.assertEqual(args_explicit.save_format, "safetensors")
+
+        # Default mode: direct flags without explicit "polish" subcommand
+        args_default = pq.parse_args(
+            [
+                "--model",
+                "org/model",
+                "--mode",
+                "scale_plus_rmsnorm",
+                "--calib-jsonl",
+                "/tmp/c.jsonl",
+                "--eval-jsonl",
+                "/tmp/e.jsonl",
+                "--output-dir",
+                "/tmp/out",
+            ]
+        )
+        self.assertEqual(args_default.cmd, "polish")
+        self.assertEqual(args_default.mode, "scale_plus_rmsnorm")
+
+    def test_parse_apply_rmsnorm_and_verify(self) -> None:
+        pa = pq.parse_args(
+            [
+                "apply-rmsnorm",
+                "--overlay",
+                "/tmp/ov.safetensors",
+                "--src",
+                "/tmp/in.gguf",
+                "--dst",
+                "/tmp/out.gguf",
+                "--format",
+                "gguf",
+                "--norm-weight-offset",
+                "0.0",
+            ]
+        )
+        self.assertEqual(pa.cmd, "apply-rmsnorm")
+        self.assertEqual(pa.format, "gguf")
+        self.assertFalse(pa.in_place)
+
+        pv = pq.parse_args(
+            [
+                "verify",
+                "--report",
+                "/tmp/polish_report.json",
+                "--expected-bitstream-sha256",
+                "a" * 64,
+            ]
+        )
+        self.assertEqual(pv.cmd, "verify")
+        self.assertEqual(pv.expected_bitstream_sha256, "a" * 64)
+
+    def test_allow_abbrev_disabled_and_mistyped_subcommand(self) -> None:
+        with self.assertRaises(SystemExit) as cm:
+            pq.parse_args(["verify", "--rep", "/tmp/polish_report.json"])
+        self.assertNotEqual(cm.exception.code, 0)
+
+        with self.assertRaises(SystemExit) as cm2:
+            pq.parse_args(["plosh", "--model", "org/model"])
+        self.assertNotEqual(cm2.exception.code, 0)
+
+    def test_cli_help_subcommands_run_without_torch(self) -> None:
+        script = str(TRAIN_DIR / "polish_quantized_kl.py")
+        # Explicitly block torch/transformers/safetensors imports even when running inside a torch venv
+        blocker_code = (
+            "import builtins, importlib.util, sys, runpy\n"
+            "_BLOCKED = {'torch', 'transformers', 'safetensors'}\n"
+            "_orig_import = builtins.__import__\n"
+            "def _blocked_import(name, *args, **kwargs):\n"
+            "    if name.split('.')[0] in _BLOCKED:\n"
+            "        raise ModuleNotFoundError(f'Blocked optional dep: {name}')\n"
+            "    return _orig_import(name, *args, **kwargs)\n"
+            "_orig_find_spec = importlib.util.find_spec\n"
+            "def _blocked_find_spec(name, package=None):\n"
+            "    if name.split('.')[0] in _BLOCKED:\n"
+            "        return None\n"
+            "    return _orig_find_spec(name, package)\n"
+            "builtins.__import__ = _blocked_import\n"
+            "importlib.util.find_spec = _blocked_find_spec\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        for sub_args in (["--help"], ["polish", "--help"], ["apply-rmsnorm", "--help"], ["verify", "--help"]):
+            res = subprocess.run(
+                [sys.executable, "-c", blocker_code, script, *sub_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"Help failed for {sub_args}: {res.stderr}")
+            self.assertIn("usage:", res.stdout.lower())
+
+
+class TestAntiLeakageGuard(unittest.TestCase):
+    def test_disjoint_jsonl_and_dirs_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c_dir = root / "calib"
+            e_dir = root / "eval"
+            c_dir.mkdir()
+            e_dir.mkdir()
+            (c_dir / "a.rs").write_text("pub fn alpha() -> u64 { 1234567890 }\n" * 10, encoding="utf-8")
+            (e_dir / "b.rs").write_text("pub fn beta() -> u64 { 9876543210 }\n" * 10, encoding="utf-8")
+
+            c_gz = root / "calib.jsonl.gz"
+            with gzip.open(c_gz, "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps({"text": "unique calibration prose record " * 6}) + "\n")
+            e_jsonl = root / "eval.jsonl"
+            e_jsonl.write_text(
+                json.dumps({"messages": [{"role": "user", "content": "disjoint eval message " * 6}]}) + "\n",
+                encoding="utf-8",
+            )
+
+            cf, cd = pq.collect_source_documents(jsonl_paths=[c_gz], dir_paths=[c_dir])
+            ef, ed = pq.collect_source_documents(jsonl_paths=[e_jsonl], dir_paths=[e_dir])
+            meta = pq.assert_disjoint_corpora(
+                cf, ef, cd, ed, calib_seqs=[[1, 2, 3, 4]], eval_seqs=[[1, 5, 6, 7]]
+            )
+            self.assertTrue(meta["zero_overlap_verified"])
+            self.assertEqual(meta["calib_files_scanned"], 2)
+            self.assertEqual(meta["eval_files_scanned"], 2)
+
+    def test_rejects_same_file_and_nested_dir_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = root / "shared.jsonl"
+            shared.write_text(json.dumps({"text": "overlapping sample content " * 5}) + "\n", encoding="utf-8")
+            cf, cd = pq.collect_source_documents(jsonl_paths=[shared])
+            ef, ed = pq.collect_source_documents(jsonl_paths=[shared])
+            with self.assertRaisesRegex(ValueError, "file overlap"):
+                pq.assert_disjoint_corpora(cf, ef, cd, ed)
+
+            # Nested directory overlap
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "code.rs").write_text("fn nested_fn() -> i32 { 42 }\n" * 6, encoding="utf-8")
+            cf2, cd2 = pq.collect_source_documents(dir_paths=[root])
+            ef2, ed2 = pq.collect_source_documents(dir_paths=[sub])
+            with self.assertRaisesRegex(ValueError, "file overlap"):
+                pq.assert_disjoint_corpora(cf2, ef2, cd2, ed2)
+
+    def test_rejects_duplicate_content_and_duplicate_token_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f1 = root / "c.jsonl"
+            f2 = root / "e.jsonl"
+            f1.write_text(json.dumps({"text": "exact   same   content   across   files " * 4}) + "\n", encoding="utf-8")
+            f2.write_text(json.dumps({"text": "exact same content across files " * 4}) + "\n", encoding="utf-8")
+            cf, cd = pq.collect_source_documents(jsonl_paths=[f1])
+            ef, ed = pq.collect_source_documents(jsonl_paths=[f2])
+            with self.assertRaisesRegex(ValueError, "duplicate document content"):
+                pq.assert_disjoint_corpora(cf, ef, cd, ed)
+
+            # Distinct files & distinct full docs, but identical tokenized chunk
+            f3 = root / "e2.jsonl"
+            f3.write_text(json.dumps({"text": "completely different eval doc " * 5}) + "\n", encoding="utf-8")
+            ef3, ed3 = pq.collect_source_documents(jsonl_paths=[f3])
+            with self.assertRaisesRegex(ValueError, "tokenized chunk overlap"):
+                pq.assert_disjoint_corpora(
+                    cf, ef3, cd, ed3, calib_seqs=[[1, 10, 20, 30]], eval_seqs=[[1, 10, 20, 30]]
+                )
+
+
+class TestInt4BitstreamAndFloatCodec(unittest.TestCase):
+    def test_pack_unpack_int4_g32_and_bitstream_sha256(self) -> None:
+        rng = np.random.default_rng(1234)
+        w = rng.normal(0.0, 0.25, size=(16, 64)).astype(np.float32)
+        w[3, :] = 0.0  # exercise zero-amax group handling
+
+        q_packed, scales = pq.pack_weight_int4_g32_numpy(w, group_size=32)
+        self.assertEqual(q_packed.dtype, np.uint8)
+        self.assertEqual(q_packed.shape, (16, 32))
+        self.assertEqual(scales.dtype, np.float16)
+        self.assertEqual(scales.shape, (16, 2))
+
+        w_hat = pq.unpack_weight_int4_g32_numpy(q_packed, scales, group_size=32)
+        self.assertEqual(w_hat.shape, w.shape)
+        self.assertTrue(np.allclose(w_hat[3, :], 0.0))
+        # Relative quantization error for 4-bit symmetric g32 should be well bounded
+        rel_err = np.linalg.norm(w - w_hat) / np.linalg.norm(w)
+        self.assertLess(rel_err, 0.15)
+
+        # Canonical bitstream SHA-256 is deterministic across dict ordering
+        q2, _ = pq.pack_weight_int4_g32_numpy(w * 0.5, group_size=32)
+        sha_a = pq.compute_int4_bitstream_sha256({"layer.0.q": q_packed, "layer.0.k": q2})
+        sha_b = pq.compute_int4_bitstream_sha256({"layer.0.k": q2, "layer.0.q": q_packed})
+        self.assertEqual(sha_a, sha_b)
+        pq.assert_bitstream_immutable(sha_a, sha_b)
+
+        # Single-bit flip in packed uint8 MUST change bitstream SHA-256 & fail assertion
+        q_mut = q_packed.copy()
+        q_mut[0, 0] ^= np.uint8(0x01)
+        sha_mut = pq.compute_int4_bitstream_sha256({"layer.0.q": q_mut, "layer.0.k": q2})
+        self.assertNotEqual(sha_a, sha_mut)
+        with self.assertRaisesRegex(RuntimeError, "bitstream mutated"):
+            pq.assert_bitstream_immutable(sha_a, sha_mut)
+
+        # Base-scale SHA-256 detects 1-bit FP16 scale mutation
+        bs_a = pq.compute_base_scale_sha256({"layer.0.q": scales})
+        bs_b = pq.compute_base_scale_sha256({"layer.0.q": scales.copy()})
+        self.assertEqual(bs_a, bs_b)
+        pq.assert_base_scale_immutable(bs_a, bs_b)
+        sc_mut = scales.copy()
+        sc_mut.view(np.uint16)[0, 0] ^= np.uint16(0x0001)
+        bs_mut = pq.compute_base_scale_sha256({"layer.0.q": sc_mut})
+        self.assertNotEqual(bs_a, bs_mut)
+        with self.assertRaisesRegex(RuntimeError, "base scales mutated"):
+            pq.assert_base_scale_immutable(bs_a, bs_mut)
+
+    def test_int4_exhaustive_nibbles_zero_matrix_and_scale_boundaries(self) -> None:
+        # Exhaustive signed nibble round-trip across all 16 values [-8..7] with exact scale=1.0
+        nibble_row = np.tile(np.arange(-8, 8, dtype=np.float32), 2).reshape(1, 32)
+        qp, sc = pq.pack_weight_int4_g32_numpy(nibble_row, group_size=32)
+        # Verify exact XOR-0x88 decode on every single two's-complement nibble [-8..7]
+        raw_q = np.arange(-8, 8, dtype=np.int8).reshape(1, 16)
+        raw_q32 = np.concatenate([raw_q, raw_q], axis=1)
+        lo = raw_q32[:, 0::2].astype(np.uint8) & np.uint8(0x0F)
+        hi = (raw_q32[:, 1::2].astype(np.uint8) & np.uint8(0x0F)) << np.uint8(4)
+        exact_packed = lo | hi
+        exact_scale = np.ones((1, 1), dtype=np.float16)
+        decoded = pq.unpack_weight_int4_g32_numpy(exact_packed, exact_scale, group_size=32)
+        np.testing.assert_array_equal(decoded, raw_q32.astype(np.float32))
+        self.assertEqual(qp.shape, (1, 16))
+        self.assertEqual(sc.shape, (1, 1))
+
+        # All-zero matrix and subnormal/tiny FP16 underflow group stay finite and zero
+        zero_mat = np.zeros((4, 32), dtype=np.float32)
+        qp_z, sc_z = pq.pack_weight_int4_g32_numpy(zero_mat, group_size=32)
+        np.testing.assert_array_equal(pq.unpack_weight_int4_g32_numpy(qp_z, sc_z, group_size=32), zero_mat)
+
+        tiny_mat = np.full((2, 32), 1e-12, dtype=np.float32)
+        qp_t, sc_t = pq.pack_weight_int4_g32_numpy(tiny_mat, group_size=32)
+        self.assertTrue(np.all(np.isfinite(pq.unpack_weight_int4_g32_numpy(qp_t, sc_t, group_size=32))))
+
+        # FP16 base scale overflow fails closed (amax / 7 > 65504)
+        huge_mat = np.full((2, 32), 1e6, dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "overflowed FP16"):
+            pq.pack_weight_int4_g32_numpy(huge_mat, group_size=32)
+
+    def test_bf16_round_to_nearest_even_and_non_finite_rejection(self) -> None:
+        # Exact tie-to-even check: 1.0 + 2^-8 (midpoint between 1.0 [even LSB 0] and 1.0 + 2^-7) -> rounds to 1.0
+        # 1.0 + 3*2^-8 (midpoint between 1.0 + 2^-7 [odd LSB 1] and 1.0 + 2^-6) -> rounds up to 1.0 + 2^-6
+        vals = np.array([1.0 + 2.0**-8, 1.0 + 3.0 * 2.0**-8, -3.5, 0.0], dtype=np.float32)
+        u16 = pq.f32_to_bf16_u16(vals)
+        dec = pq.bf16_u16_to_f32(u16)
+        self.assertEqual(dec[0], 1.0)
+        self.assertEqual(dec[1], 1.0 + 2.0**-6)
+        self.assertEqual(dec[2], -3.5)
+        self.assertEqual(dec[3], 0.0)
+
+        with self.assertRaises(ValueError):
+            pq.f32_to_bf16_u16(np.array([float("nan")], dtype=np.float32))
+        with self.assertRaises(ValueError):
+            pq.encode_float_bytes(np.array([1e5], dtype=np.float32), "F16")
+
+
+class TestSafetensorsAndGgufPatching(unittest.TestCase):
+    def test_safetensors_rmsnorm_patch_preserves_quantized_weights_bit_identically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "model.safetensors"
+            dst = root / "model_patched.safetensors"
+            ov_path = root / "overlay.safetensors"
+
+            q_bytes = bytes(range(256)) * 2  # 512 bytes packed U8 weight
+            scale_bytes = np.linspace(0.01, 0.2, 16, dtype="<f2").tobytes()
+            norm_f32_old = np.ones(8, dtype=np.float32)
+            norm_f16_old = np.ones(8, dtype=np.float32)
+            norm_bf16_old = np.ones(8, dtype=np.float32)
+            scalar_old = np.array([1.0], dtype=np.float32)
+
+            pq.save_safetensors_raw(
+                src,
+                {
+                    "model.layers.0.self_attn.q_proj.q_packed": ("U8", [16, 32], q_bytes),
+                    "model.layers.0.self_attn.q_proj.base_scale": ("F16", [16, 1], scale_bytes),
+                    "model.layers.0.input_layernorm.weight": ("F32", [8], pq.encode_float_bytes(norm_f32_old, "F32")),
+                    "model.layers.0.post_attention_layernorm.weight": ("F16", [8], pq.encode_float_bytes(norm_f16_old, "F16")),
+                    "model.norm.weight": ("BF16", [8], pq.encode_float_bytes(norm_bf16_old, "BF16")),
+                    "model.layers.0.layer_scalar": ("F32", [1], pq.encode_float_bytes(scalar_old, "F32")),
+                },
+                metadata={"format": "pt"},
+            )
+
+            norm_f32_new = np.linspace(0.9, 1.1, 8, dtype=np.float32)
+            norm_f16_new = np.linspace(1.05, 1.25, 8, dtype=np.float32)
+            norm_bf16_new = np.linspace(0.75, 1.5, 8, dtype=np.float32)
+            scalar_new = np.array([0.97], dtype=np.float32)
+
+            pq.save_safetensors_float_dict(
+                ov_path,
+                {
+                    "model.layers.0.input_layernorm.weight": norm_f32_new,
+                    "model.layers.0.post_attention_layernorm.weight": norm_f16_new,
+                    "model.norm.weight": norm_bf16_new,
+                    "model.layers.0.layer_scalar": scalar_new,
+                },
+                dtype_name="F16",
+            )
+
+            res = pq.apply_rmsnorm_overlay(ov_path, src, dst)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["format"], "safetensors")
+            self.assertEqual(res["patched_count"], 4)
+            self.assertEqual(res["unchanged_tensors_verified"], 2)
+            self.assertTrue(res["non_rmsnorm_bit_identical"])
+
+            # Verify quantized bytes untouched and RMSNorm tensors updated in original target dtypes
+            tmeta, meta, dstart, _ = pq.read_safetensors_header(dst)
+            self.assertEqual(meta.get("format"), "pt")
+            with open(dst, "rb") as fh:
+                s, e = tmeta["model.layers.0.self_attn.q_proj.q_packed"]["data_offsets"]
+                fh.seek(dstart + s)
+                self.assertEqual(fh.read(e - s), q_bytes)
+
+                s, e = tmeta["model.norm.weight"]["data_offsets"]
+                fh.seek(dstart + s)
+                got_bf16 = pq.decode_float_bytes(fh.read(e - s), "BF16", [8])
+                np.testing.assert_allclose(got_bf16, norm_bf16_new, rtol=1e-2, atol=1e-2)
+
+    def test_safetensors_patch_fail_closed_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "model.safetensors"
+            dst = root / "out.safetensors"
+            pq.save_safetensors_raw(
+                src,
+                {
+                    "model.layers.0.input_layernorm.weight": ("F32", [8], pq.encode_float_bytes(np.ones(8), "F32")),
+                    "model.layers.0.mlp.gate_proj.weight": ("U8", [8, 8], bytes(64)),
+                },
+            )
+
+            # 1. Scale_mult rejected unless --ignore-scale-mult
+            ov_scale = root / "ov_scale.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_scale,
+                {
+                    "model.layers.0.input_layernorm.weight": np.ones(8, dtype=np.float32) * 1.1,
+                    "model.layers.0.mlp.gate_proj.scale_mult": np.ones((8, 1), dtype=np.float32),
+                },
+                dtype_name="F16",
+            )
+            with self.assertRaisesRegex(ValueError, "scale_mult"):
+                pq.apply_rmsnorm_overlay(ov_scale, src, dst)
+            self.assertFalse(dst.exists())
+
+            # Opting into --ignore-scale-mult patches ONLY the RMSNorm subset cleanly
+            ok = pq.apply_rmsnorm_overlay(ov_scale, src, dst, ignore_scale_mult=True)
+            self.assertEqual(ok["patched_count"], 1)
+
+            # 2. Shape mismatch rejected
+            ov_bad_shape = root / "ov_shape.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_bad_shape, {"model.layers.0.input_layernorm.weight": np.ones(4, dtype=np.float32)}, dtype_name="F16"
+            )
+            with self.assertRaisesRegex(ValueError, "Shape/numel mismatch"):
+                pq.apply_rmsnorm_overlay(ov_bad_shape, src, root / "dst2.safetensors")
+
+            # 3. Missing tensor rejected
+            ov_missing = root / "ov_missing.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_missing, {"model.layers.9.input_layernorm.weight": np.ones(8, dtype=np.float32)}, dtype_name="F16"
+            )
+            with self.assertRaisesRegex(ValueError, "missing"):
+                pq.apply_rmsnorm_overlay(ov_missing, src, root / "dst3.safetensors")
+
+            # 4. Non-float / quantized tensor target rejected even with explicit --name-map
+            nmap = root / "nmap.json"
+            nmap.write_text(
+                json.dumps({"model.layers.0.input_layernorm.weight": "model.layers.0.mlp.gate_proj.weight"}),
+                encoding="utf-8",
+            )
+            ov_valid = root / "ov_valid.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_valid, {"model.layers.0.input_layernorm.weight": np.ones(8, dtype=np.float32)}, dtype_name="F16"
+            )
+            with self.assertRaisesRegex(ValueError, "non-float dtype"):
+                pq.apply_rmsnorm_overlay(ov_valid, src, root / "dst4.safetensors", name_map_path=nmap)
+
+    def test_gguf_rmsnorm_patch_preserves_q4_tensors_bit_identically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "bolt_q4.gguf"
+            dst = root / "bolt_q4_polished.gguf"
+            ov_path = root / "rmsnorm_overlay.safetensors"
+
+            q4k_payload = hashlib.sha512(b"q4k_block_payload").digest() * 4  # 256 B quantized weight
+            iq4xs_payload = hashlib.sha512(b"iq4xs_block_payload").digest() * 3  # 192 B quantized weight
+            old_attn_norm = pq.encode_float_bytes(np.ones(8, dtype=np.float32), "F32")
+            old_post_attn = pq.encode_float_bytes(np.ones(8, dtype=np.float32), "F16")
+            old_ffn_norm = pq.encode_float_bytes(np.ones(8, dtype=np.float32), "BF16")
+            old_out_norm = pq.encode_float_bytes(np.ones(8, dtype=np.float32), "F32")
+            old_layer_scale = pq.encode_float_bytes(np.array([1.0], dtype=np.float32), "F32")
+
+            _build_synthetic_gguf(
+                src,
+                [
+                    ("blk.0.attn_q.weight", [64, 64], 12, q4k_payload),  # GGML_TYPE_Q4_K = 12
+                    ("blk.0.attn_norm.weight", [8], pq.GGML_TYPE_F32, old_attn_norm),
+                    ("blk.0.post_attention_norm.weight", [8], pq.GGML_TYPE_F16, old_post_attn),
+                    ("blk.0.ffn_norm.weight", [8], pq.GGML_TYPE_BF16, old_ffn_norm),
+                    ("blk.0.ffn_gate.weight", [64, 64], 23, iq4xs_payload),  # GGML_TYPE_IQ4_XS = 23
+                    ("blk.0.layer_output_scale", [1], pq.GGML_TYPE_F32, old_layer_scale),
+                    ("output_norm.weight", [8], pq.GGML_TYPE_F32, old_out_norm),
+                ],
+                kv_entries=[
+                    ("general.architecture", pq.GGUF_TYPE_STRING, "gemma4"),
+                    ("mindfall.canonical_tensor_sha256", pq.GGUF_TYPE_STRING, "0" * 64),
+                ],
+            )
+
+            new_attn_norm = np.linspace(0.85, 1.15, 8, dtype=np.float32)
+            new_post_attn = np.linspace(0.95, 1.25, 8, dtype=np.float32)
+            new_ffn_norm = np.linspace(0.75, 1.35, 8, dtype=np.float32)
+            new_out_norm = np.linspace(1.1, 1.8, 8, dtype=np.float32)
+            new_layer_scale = np.array([0.92], dtype=np.float32)
+
+            # Use HuggingFace parameter names (exact output format of `polish`)
+            pq.save_safetensors_float_dict(
+                ov_path,
+                {
+                    "model.layers.0.input_layernorm.weight": new_attn_norm,
+                    "model.layers.0.post_attention_layernorm.weight": new_post_attn,
+                    "model.layers.0.pre_feedforward_layernorm.weight": new_ffn_norm,
+                    "model.layers.0.layer_scalar": new_layer_scale,
+                    "model.norm.weight": new_out_norm,
+                },
+                dtype_name="F16",
+            )
+
+            parsed_before = pq.parse_gguf_tensors(src)
+            with open(src, "rb") as fh:
+                q4k_sha_before = pq._hash_file_slice(
+                    fh,
+                    parsed_before["tensors"]["blk.0.attn_q.weight"]["abs_start"],
+                    parsed_before["tensors"]["blk.0.attn_q.weight"]["slot_bytes"],
+                )
+                iq4xs_sha_before = pq._hash_file_slice(
+                    fh,
+                    parsed_before["tensors"]["blk.0.ffn_gate.weight"]["abs_start"],
+                    parsed_before["tensors"]["blk.0.ffn_gate.weight"]["slot_bytes"],
+                )
+
+            res = pq.apply_rmsnorm_overlay(ov_path, src, dst)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["format"], "gguf")
+            self.assertEqual(res["patched_count"], 5)
+            self.assertEqual(res["unchanged_tensors_verified"], 2)
+            self.assertTrue(res["non_rmsnorm_bit_identical"])
+            self.assertTrue(res["header_bit_identical"])
+            self.assertTrue(res["requires_restamp"])
+            self.assertEqual(dst.stat().st_size, src.stat().st_size)
+
+            parsed_after = pq.parse_gguf_tensors(dst)
+            with open(dst, "rb") as fh:
+                # Quantized tensors MUST be 100% bit-identical
+                self.assertEqual(
+                    pq._hash_file_slice(
+                        fh,
+                        parsed_after["tensors"]["blk.0.attn_q.weight"]["abs_start"],
+                        parsed_after["tensors"]["blk.0.attn_q.weight"]["slot_bytes"],
+                    ),
+                    q4k_sha_before,
+                )
+                self.assertEqual(
+                    pq._hash_file_slice(
+                        fh,
+                        parsed_after["tensors"]["blk.0.ffn_gate.weight"]["abs_start"],
+                        parsed_after["tensors"]["blk.0.ffn_gate.weight"]["slot_bytes"],
+                    ),
+                    iq4xs_sha_before,
+                )
+
+                # Patched F32 / F16 / BF16 RMSNorm payloads updated cleanly
+                t_attn = parsed_after["tensors"]["blk.0.attn_norm.weight"]
+                fh.seek(t_attn["abs_start"])
+                got_attn = pq.decode_float_bytes(fh.read(8 * 4), "F32", [8])
+                np.testing.assert_allclose(got_attn, new_attn_norm, rtol=1e-3, atol=1e-3)
+
+                t_ffn = parsed_after["tensors"]["blk.0.ffn_norm.weight"]
+                fh.seek(t_ffn["abs_start"])
+                got_ffn = pq.decode_float_bytes(fh.read(8 * 2), "BF16", [8])
+                np.testing.assert_allclose(got_ffn, new_ffn_norm, rtol=1e-2, atol=1e-2)
+
+                t_post = parsed_after["tensors"]["blk.0.post_attention_norm.weight"]
+                fh.seek(t_post["abs_start"])
+                got_post = pq.decode_float_bytes(fh.read(8 * 2), "F16", [8])
+                np.testing.assert_allclose(got_post, new_post_attn, rtol=1e-3, atol=1e-3)
+
+    def test_gguf_llama_mapping_and_fail_closed_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "llama_q4.gguf"
+            _build_synthetic_gguf(
+                src,
+                [
+                    ("blk.0.attn_q.weight", [32, 32], 12, b"\x55" * 128),
+                    ("blk.0.attn_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                    ("blk.0.ffn_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                ],
+                kv_entries=[("general.architecture", pq.GGUF_TYPE_STRING, "llama")],
+            )
+            ov = root / "llama_ov.safetensors"
+            pq.save_safetensors_float_dict(
+                ov,
+                {
+                    "model.layers.0.input_layernorm.weight": np.ones(8, dtype=np.float32) * 1.1,
+                    "model.layers.0.post_attention_layernorm.weight": np.ones(8, dtype=np.float32) * 0.9,
+                },
+                dtype_name="F16",
+            )
+            dst = root / "llama_out.gguf"
+            res = pq.apply_rmsnorm_overlay(ov, src, dst)
+            self.assertEqual(res["patched_tensors"], ["blk.0.attn_norm.weight", "blk.0.ffn_norm.weight"])
+            self.assertFalse(res["requires_restamp"])
+
+            # Fail closed when attempting to target a Q4_K weight via custom name map
+            nmap = root / "bad_map.json"
+            nmap.write_text(
+                json.dumps({"model.layers.0.input_layernorm.weight": "blk.0.attn_q.weight"}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "non-float ggml_type"):
+                pq.apply_rmsnorm_overlay(
+                    ov, src, root / "bad.gguf", name_map_path=nmap, allow_partial=True
+                )
+
+            # Fail closed on shape mismatch
+            ov_bad = root / "bad_shape.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_bad, {"model.layers.0.input_layernorm.weight": np.ones(16, dtype=np.float32)}, dtype_name="F16"
+            )
+            with self.assertRaisesRegex(ValueError, "Shape/numel mismatch"):
+                pq.apply_rmsnorm_overlay(ov_bad, src, root / "bad2.gguf")
+
+    def test_layer_output_scale_weight_offset_exemption_and_malformed_gguf_and_force_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Non-norm key with "norm" substring is rejected by tightened classifier
+            self.assertFalse(pq.is_rmsnorm_or_scalar_key("model.layers.0.attn_norm_proj.weight"))
+            self.assertTrue(pq.is_layer_scalar_key("blk.0.layer_output_scale.weight"))
+            self.assertTrue(pq.is_rmsnorm_or_scalar_key("blk.0.layer_output_scale.weight"))
+
+            # 2. GGUF with `blk.0.layer_output_scale.weight` + nonzero --norm-weight-offset + alignment padding check
+            gguf_src = root / "gemma4_scale_w.gguf"
+            _build_synthetic_gguf(
+                gguf_src,
+                [
+                    ("blk.0.attn_q.weight", [32, 32], 12, b"\xaa" * 64),
+                    ("blk.0.attn_norm.weight", [4], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(4), "F32")),
+                    ("blk.0.layer_output_scale.weight", [1], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(1), "F32")),
+                ],
+                alignment=32,
+            )
+            ov = root / "gemma4_ov.safetensors"
+            pq.save_safetensors_float_dict(
+                ov,
+                {
+                    "model.layers.0.input_layernorm.weight": np.array([0.5, 1.0, 1.5, 2.0], dtype=np.float32),
+                    "model.layers.0.layer_scalar": np.array([0.75], dtype=np.float32),
+                },
+                dtype_name="F32",
+            )
+            gguf_dst = root / "gemma4_out.gguf"
+            res = pq.apply_rmsnorm_overlay(ov, gguf_src, gguf_dst, norm_weight_offset=1.0)
+            self.assertTrue(res["patched_payloads_verified"])
+            self.assertEqual(res["patched_tensors"], ["blk.0.attn_norm.weight", "blk.0.layer_output_scale.weight"])
+
+            parsed = pq.parse_gguf_tensors(gguf_dst)
+            with open(gguf_dst, "rb") as fh:
+                t_norm = parsed["tensors"]["blk.0.attn_norm.weight"]
+                fh.seek(t_norm["abs_start"])
+                np.testing.assert_allclose(
+                    pq.decode_float_bytes(fh.read(16), "F32", [4]),
+                    np.array([1.5, 2.0, 2.5, 3.0], dtype=np.float32),
+                )
+                # Alignment padding (16 trailing zero bytes to 32-byte alignment) must remain zero
+                self.assertEqual(fh.read(16), b"\x00" * 16)
+                t_sc = parsed["tensors"]["blk.0.layer_output_scale.weight"]
+                fh.seek(t_sc["abs_start"])
+                # Scalar weight MUST NOT receive +1.0 offset
+                np.testing.assert_allclose(
+                    pq.decode_float_bytes(fh.read(4), "F32", [1]),
+                    np.array([0.75], dtype=np.float32),
+                )
+
+            # 3. Existing --dst refuses overwrite without --force, succeeds with --force
+            with self.assertRaises(FileExistsError):
+                pq.apply_rmsnorm_overlay(ov, gguf_src, gguf_dst)
+            res_force = pq.apply_rmsnorm_overlay(ov, gguf_src, gguf_dst, force=True)
+            self.assertEqual(res_force["status"], "ok")
+
+            # 4. Safetensors `layer_output_scale` + custom-mapped scalar (`custom_scalar`) in BOTH formats
+            #    remain exempt from --norm-weight-offset!
+            st_src = root / "st_scale.safetensors"
+            st_dst = root / "st_scale_out.safetensors"
+            pq.save_safetensors_raw(
+                st_src,
+                {
+                    "model.layers.0.input_layernorm.weight": ("F32", [4], pq.encode_float_bytes(np.ones(4), "F32")),
+                    "model.layers.0.layer_output_scale": ("F32", [1], pq.encode_float_bytes(np.ones(1), "F32")),
+                    "custom_scalar": ("F32", [1], pq.encode_float_bytes(np.ones(1), "F32")),
+                },
+            )
+            ov_st = root / "ov_st.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_st,
+                {
+                    "model.layers.0.input_layernorm.weight": np.array([0.5, 1.0, 1.5, 2.0], dtype=np.float32),
+                    "model.layers.0.layer_output_scale": np.array([0.75], dtype=np.float32),
+                    "model.layers.0.layer_scalar": np.array([0.75], dtype=np.float32),
+                },
+                dtype_name="F32",
+            )
+            custom_map = root / "custom_scalar_map.json"
+            custom_map.write_text(
+                json.dumps({"model.layers.0.layer_scalar": "custom_scalar"}), encoding="utf-8"
+            )
+            res_st = pq.apply_rmsnorm_overlay(
+                ov_st, st_src, st_dst, name_map_path=custom_map, norm_weight_offset=1.0
+            )
+            self.assertTrue(res_st["patched_payloads_verified"])
+            tmeta, _, dstart, _ = pq.read_safetensors_header(st_dst)
+            with open(st_dst, "rb") as fh:
+                for skey in ("model.layers.0.layer_output_scale", "custom_scalar"):
+                    s, e = tmeta[skey]["data_offsets"]
+                    fh.seek(dstart + s)
+                    np.testing.assert_allclose(pq.decode_float_bytes(fh.read(e - s), "F32", [1]), [0.75])
+
+            gguf_custom = root / "gguf_custom_scalar.gguf"
+            gguf_custom_dst = root / "gguf_custom_scalar_out.gguf"
+            _build_synthetic_gguf(
+                gguf_custom,
+                [
+                    ("blk.0.attn_norm.weight", [4], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(4), "F32")),
+                    ("custom_scalar", [1], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(1), "F32")),
+                ],
+            )
+            res_gc = pq.apply_rmsnorm_overlay(
+                ov, gguf_custom, gguf_custom_dst, name_map_path=custom_map, norm_weight_offset=1.0
+            )
+            self.assertTrue(res_gc["patched_payloads_verified"])
+            parsed_gc = pq.parse_gguf_tensors(gguf_custom_dst)
+            with open(gguf_custom_dst, "rb") as fh:
+                t_cs = parsed_gc["tensors"]["custom_scalar"]
+                fh.seek(t_cs["abs_start"])
+                np.testing.assert_allclose(pq.decode_float_bytes(fh.read(4), "F32", [1]), [0.75])
+
+            # 5. Malformed GGUFs: truncated header, duplicate offsets, out-of-bounds offset
+            trunc = root / "trunc.gguf"
+            trunc.write_bytes(pq.GGUF_MAGIC + struct.pack("<IQQ", 3, 1, 0) + struct.pack("<Q", 100))
+            with self.assertRaisesRegex(ValueError, "Truncated GGUF"):
+                pq.parse_gguf_tensors(trunc)
+
+            dup_off = root / "dup_off.gguf"
+            hdr = bytearray(pq.GGUF_MAGIC + struct.pack("<IQQ", 3, 2, 0))
+            for tname in ("blk.0.attn_norm.weight", "output_norm.weight"):
+                nb = tname.encode("utf-8")
+                hdr.extend(struct.pack("<Q", len(nb)) + nb + struct.pack("<IQIQ", 1, 4, pq.GGML_TYPE_F32, 0))
+            while len(hdr) % 32 != 0:
+                hdr.append(0)
+            dup_off.write_bytes(bytes(hdr) + b"\x00" * 64)
+            with self.assertRaisesRegex(ValueError, "Overlapping or duplicate GGUF tensor offsets"):
+                pq.parse_gguf_tensors(dup_off)
+
+            oob = root / "oob.gguf"
+            hdr2 = bytearray(pq.GGUF_MAGIC + struct.pack("<IQQ", 3, 1, 0))
+            nb = b"output_norm.weight"
+            hdr2.extend(struct.pack("<Q", len(nb)) + nb + struct.pack("<IQIQ", 1, 4, pq.GGML_TYPE_F32, 4096))
+            while len(hdr2) % 32 != 0:
+                hdr2.append(0)
+            oob.write_bytes(bytes(hdr2) + b"\x00" * 32)
+            with self.assertRaisesRegex(ValueError, "exceeds file size"):
+                pq.parse_gguf_tensors(oob)
+
+
+class TestVerifyArtifactsRoundTrip(unittest.TestCase):
+    def _write_valid_bundle(
+        self,
+        root: Path,
+        *,
+        mode: str = "rmsnorm_only",
+        tensors: Dict[str, np.ndarray] | None = None,
+        metadata_override: Dict[str, str] | None = None,
+        overlay_path_field: str = "overlay.safetensors",
+    ) -> Tuple[Path, Path, str, str]:
+        ov_path = root / "overlay.safetensors"
+        report_path = root / "polish_report.json"
+        bitstream_sha = hashlib.sha256(b"frozen-bitstream-bytes").hexdigest()
+        base_scale_sha = hashlib.sha256(b"frozen-base-scale-bytes").hexdigest()
+        if tensors is None:
+            tensors = {"model.norm.weight": np.linspace(0.9, 1.1, 16, dtype=np.float32)}
+        param_count = sum(int(a.size) for a in tensors.values())
+        meta = (
+            {
+                "format_version": pq.OVERLAY_FORMAT_VERSION,
+                "schema_version": pq.SCHEMA_VERSION,
+                "mode": mode,
+                "bitstream_sha256": bitstream_sha,
+                "base_scale_sha256": base_scale_sha,
+                "group_size": "32",
+                "scale_block_size": "256",
+                "overlay_dtype": "F16",
+                "param_count": str(param_count),
+            }
+            if metadata_override is None
+            else metadata_override
+        )
+        pq.save_safetensors_float_dict(ov_path, tensors, dtype_name="F16", metadata=meta)
+        ov_sha = pq.compute_file_sha256(ov_path)
+        report = {
+            "schema_version": pq.SCHEMA_VERSION,
+            "model": "synthetic-test",
+            "mode": mode,
+            "group_size": 32,
+            "scale_block_size": 256,
+            "overlay_dtype": "F16",
+            "bitstream_sha256_before": bitstream_sha,
+            "bitstream_sha256_after": bitstream_sha,
+            "bitstream_sha256": bitstream_sha,
+            "bitstream_immutable": True,
+            "base_scale_sha256_before": base_scale_sha,
+            "base_scale_sha256_after": base_scale_sha,
+            "base_scale_sha256": base_scale_sha,
+            "base_scale_immutable": True,
+            "kl_before": 0.50,
+            "kl_after": 0.20,
+            "kl_reduction_pct": 60.0,
+            "top1_before": 80.0,
+            "top1_after": 88.5,
+            "param_count": param_count,
+            "overlay_bytes": ov_path.stat().st_size,
+            "overlay_path": overlay_path_field,
+            "overlay_sha256": ov_sha,
+            "tensor_specs": {k: {"dtype": "F16", "shape": list(v.shape)} for k, v in tensors.items()},
+        }
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        return report_path, ov_path, bitstream_sha, base_scale_sha
+
+    def test_verify_report_and_tamper_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report_path, ov_path, bitstream_sha, _ = self._write_valid_bundle(root)
+
+            ok = pq.verify_polish_artifacts(report_path, expected_bitstream_sha256=bitstream_sha)
+            self.assertEqual(ok["status"], "ok")
+            self.assertEqual(ok["param_count"], 16)
+            self.assertAlmostEqual(ok["kl_reduction_pct"], 60.0)
+            self.assertTrue(ok["base_scale_immutable"])
+
+            # Wrong expected bitstream SHA fails closed
+            with self.assertRaisesRegex(ValueError, "bitstream_sha256 mismatch"):
+                pq.verify_polish_artifacts(report_path, expected_bitstream_sha256="f" * 64)
+
+            # Single-byte tamper in overlay fails closed
+            raw = bytearray(ov_path.read_bytes())
+            raw[-1] ^= 0x01
+            ov_path.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ValueError, "Overlay SHA-256 mismatch"):
+                pq.verify_polish_artifacts(report_path)
+
+        # Structural & metadata negative checks
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Arbitrary non-norm tensor (`lm_head.weight`) rejected
+            r1, _, _, _ = self._write_valid_bundle(
+                root / "bad_key",
+                mode="rmsnorm_only",
+                tensors={"lm_head.weight": np.ones(16, dtype=np.float32)},
+            )
+            with self.assertRaisesRegex(ValueError, "disallowed tensor key"):
+                pq.verify_polish_artifacts(r1)
+
+            # 2. scale_plus_rmsnorm missing *.scale_mult rejected
+            r2, _, _, _ = self._write_valid_bundle(
+                root / "no_scale",
+                mode="scale_plus_rmsnorm",
+                tensors={"model.norm.weight": np.ones(16, dtype=np.float32)},
+            )
+            with self.assertRaisesRegex(ValueError, "at least one \\*\\.scale_mult"):
+                pq.verify_polish_artifacts(r2)
+
+            # 3. Missing required overlay metadata rejected
+            r3, _, _, _ = self._write_valid_bundle(root / "no_meta", metadata_override={})
+            with self.assertRaisesRegex(ValueError, "missing required metadata key"):
+                pq.verify_polish_artifacts(r3)
+
+            # 4. Path traversal in report["overlay_path"] rejected
+            (root / "escape.safetensors").write_bytes(b"placeholder")
+            r4, _, _, _ = self._write_valid_bundle(
+                root / "trav", overlay_path_field="../escape.safetensors"
+            )
+            with self.assertRaisesRegex(ValueError, "escapes report directory"):
+                pq.verify_polish_artifacts(r4)
+
+            # 5. Missing overlay_dtype in report + metadata rejected unconditionally
+            r5, _, _, _ = self._write_valid_bundle(root / "no_dtype")
+            rep5 = json.loads(r5.read_text(encoding="utf-8"))
+            del rep5["overlay_dtype"]
+            r5.write_text(json.dumps(rep5, indent=2), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "overlay_dtype"):
+                pq.verify_polish_artifacts(r5)
+
+    def test_cli_apply_in_place_report_out_collision_and_overlapping_safetensors(self) -> None:
+        script = str(TRAIN_DIR / "polish_quantized_kl.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gguf = root / "in_place.gguf"
+            _build_synthetic_gguf(
+                gguf,
+                [
+                    ("blk.0.attn_q.weight", [32, 32], 12, b"\x33" * 128),
+                    ("output_norm.weight", [8], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(8), "F32")),
+                ],
+            )
+            orig_bytes = gguf.read_bytes()
+            ov = root / "ov.safetensors"
+            pq.save_safetensors_float_dict(
+                ov, {"model.norm.weight": np.ones(8, dtype=np.float32) * 1.25}, dtype_name="F16"
+            )
+            rep_out = root / "patch_report.json"
+
+            # P0 regression: --report-out colliding with --src, --dst, --overlay, or hard link fails closed!
+            hardlink_src = root / "hardlink_src.gguf"
+            os.link(gguf, hardlink_src)
+            for bad_rep in (gguf, hardlink_src, ov, root / "out_collide.gguf"):
+                dst_arg = root / "out_collide.gguf"
+                res_col = subprocess.run(
+                    [
+                        sys.executable,
+                        script,
+                        "apply-rmsnorm",
+                        "--overlay",
+                        str(ov),
+                        "--src",
+                        str(gguf),
+                        "--dst",
+                        str(dst_arg),
+                        "--report-out",
+                        str(bad_rep),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_col.returncode, 1)
+                self.assertIn("collides", res_col.stderr)
+            self.assertEqual(gguf.read_bytes(), orig_bytes)
+            self.assertFalse((root / "out_collide.gguf").exists())
+
+            # Refuses src == dst without --in-place
+            fail_same = subprocess.run(
+                [sys.executable, script, "apply-rmsnorm", "--overlay", str(ov), "--src", str(gguf), "--dst", str(gguf)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fail_same.returncode, 1)
+
+            # Succeeds with --in-place and writes patch report atomically
+            ok_ip = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "apply-rmsnorm",
+                    "--overlay",
+                    str(ov),
+                    "--src",
+                    str(gguf),
+                    "--in-place",
+                    "--report-out",
+                    str(rep_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_ip.returncode, 0, msg=ok_ip.stderr)
+            parsed_rep = json.loads(rep_out.read_text(encoding="utf-8"))
+            self.assertTrue(parsed_rep["non_rmsnorm_bit_identical"])
+            self.assertTrue(parsed_rep["patched_payloads_verified"])
+            self.assertEqual(parsed_rep["patched_tensors"], ["output_norm.weight"])
+
+            # Overlapping safetensors data_offsets fails closed
+            bad_st = root / "overlap.safetensors"
+            hdr = json.dumps(
+                {
+                    "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+                    "b": {"dtype": "F32", "shape": [2], "data_offsets": [4, 12]},
+                }
+            ).encode("utf-8")
+            bad_st.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 12)
+            with self.assertRaisesRegex(ValueError, "Overlapping safetensors data_offsets"):
+                pq.read_safetensors_header(bad_st)
+
+            # Duplicate GGUF target mapping fails closed
+            ov_dup = root / "dup.safetensors"
+            pq.save_safetensors_float_dict(
+                ov_dup,
+                {
+                    "model.norm.weight": np.ones(8, dtype=np.float32),
+                    "output_norm.weight": np.ones(8, dtype=np.float32),
+                },
+                dtype_name="F16",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate target mapping"):
+                pq.apply_rmsnorm_overlay(ov_dup, gguf, root / "dup_out.gguf")
+
+
+@unittest.skipUnless(HAS_TORCH, "torch not installed")
+class TestLivePyTorchKlPolish(unittest.TestCase):
+    def _make_tiny_transformer(self, seed: int = 42, use_bias: bool = False):
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        class TinyRMSNorm(nn.Module):
+            def __init__(self, dim: int, eps: float = 1e-6):
+                super().__init__()
+                self.eps = eps
+                self.weight = nn.Parameter(torch.ones(dim))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                var = x.float().pow(2).mean(dim=-1, keepdim=True)
+                normed = x.float() * torch.rsqrt(var + self.eps)
+                return (normed * self.weight.float()).to(x.dtype)
+
+        class TinyBlock(nn.Module):
+            def __init__(self, dim: int, hidden: int, bias: bool):
+                super().__init__()
+                self.input_layernorm = TinyRMSNorm(dim)
+                self.self_attn = nn.Module()
+                self.self_attn.q_proj = nn.Linear(dim, dim, bias=bias)
+                self.self_attn.k_proj = nn.Linear(dim, dim, bias=bias)
+                self.self_attn.v_proj = nn.Linear(dim, dim, bias=bias)
+                self.self_attn.o_proj = nn.Linear(dim, dim, bias=bias)
+                self.post_attention_layernorm = TinyRMSNorm(dim)
+                self.mlp = nn.Module()
+                self.mlp.gate_proj = nn.Linear(dim, hidden, bias=bias)
+                self.mlp.up_proj = nn.Linear(dim, hidden, bias=bias)
+                self.mlp.down_proj = nn.Linear(hidden, dim, bias=bias)
+                self.layer_scalar = nn.Parameter(torch.ones(1))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = self.input_layernorm(x)
+                q = self.self_attn.q_proj(h)
+                k = self.self_attn.k_proj(h)
+                v = self.self_attn.v_proj(h)
+                attn = F.scaled_dot_product_attention(
+                    q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1), is_causal=True
+                ).squeeze(1)
+                x = x + self.self_attn.o_proj(attn)
+                h2 = self.post_attention_layernorm(x)
+                mlp_out = self.mlp.down_proj(F.silu(self.mlp.gate_proj(h2)) * self.mlp.up_proj(h2))
+                return (x + mlp_out) * self.layer_scalar.to(x.dtype)
+
+        class TinyBackbone(nn.Module):
+            def __init__(self, vocab: int, dim: int, hidden: int, n_layers: int, bias: bool):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(vocab, dim)
+                self.layers = nn.ModuleList([TinyBlock(dim, hidden, bias) for _ in range(n_layers)])
+                self.norm = TinyRMSNorm(dim)
+
+            def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+                h = self.embed_tokens(input_ids)
+                for layer in self.layers:
+                    h = layer(h)
+                h = self.norm(h)
+                return type("Out", (), {"last_hidden_state": h})()
+
+        class TinyCausalLM(nn.Module):
+            def __init__(self, vocab: int = 64, dim: int = 64, hidden: int = 128, n_layers: int = 2, bias: bool = False):
+                super().__init__()
+                self.config = type("Cfg", (), {"final_logit_softcapping": 30.0})()
+                self.model = TinyBackbone(vocab, dim, hidden, n_layers, bias)
+                self.lm_head = nn.Linear(dim, vocab, bias=False)
+                self.lm_head.weight = self.model.embed_tokens.weight
+
+        torch.manual_seed(seed)
+        model = TinyCausalLM(vocab=64, dim=64, hidden=128, n_layers=2, bias=use_bias)
+        # Amplify weights slightly so 4-bit quantization produces clear, measurable KL
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name.endswith(".weight") and p.ndim == 2 and "embed_tokens" not in name:
+                    p.mul_(2.0)
+                    # Add a mild outlier channel to exercise group-32 quantization error
+                    p[:, 0].mul_(4.0)
+        return model
+
+    def test_numpy_torch_int4_and_bf16_bit_parity_and_autograd(self) -> None:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        tp = pq._build_torch_primitives()
+        torch.manual_seed(11)
+        w = torch.randn(16, 64, dtype=torch.float32)
+
+        qp_t, sc_t = tp["pack_weight_int4_g32_torch"](w, group_size=32)
+        qp_n, sc_n = pq.pack_weight_int4_g32_numpy(w.numpy(), group_size=32)
+        np.testing.assert_array_equal(qp_t.numpy(), qp_n)
+        np.testing.assert_array_equal(sc_t.numpy(), sc_n)
+
+        w0_t = tp["unpack_weight_base_torch"](qp_t, sc_t, 32, torch.float32).numpy()
+        w0_n = pq.unpack_weight_int4_g32_numpy(qp_n, sc_n, group_size=32)
+        self.assertEqual(float(np.max(np.abs(w0_t - w0_n))), 0.0)
+
+        # Bit-exact BF16 parity against PyTorch bfloat16
+        bf16_t_u16 = w.to(torch.bfloat16).view(torch.uint16).numpy()
+        bf16_n_u16 = pq.f32_to_bf16_u16(w.numpy())
+        np.testing.assert_array_equal(bf16_t_u16, bf16_n_u16)
+
+        # Analytical gradient check (both FP32 and BF16, both bias=False and bias=True)
+        for compute_dt, tol_y, tol_x, tol_s in (
+            (torch.float32, 1e-5, 1e-4, 1e-4),
+            (torch.bfloat16, 1e-2, 2e-2, 5e-2),
+        ):
+            for use_bias in (False, True):
+                lin = nn.Linear(64, 16, bias=use_bias).to(compute_dt)
+                mod = tp["FrozenInt4Linear"](
+                    lin, group_size=32, scale_block_size=32, train_scales=True, compute_dtype=compute_dt
+                )
+                x1 = torch.randn(2, 5, 64, dtype=compute_dt, requires_grad=True)
+                y1 = mod(x1)
+                y1.float().pow(2).mean().backward()
+
+                x2 = x1.detach().clone().requires_grad_(True)
+                sm2 = mod.scale_mult.detach().clone().requires_grad_(True)
+                w0 = tp["unpack_weight_base_torch"](mod.q_packed, mod.base_scale_f16, 32, compute_dt)
+                w_eff = (w0.view(16, 2, 32) * sm2.to(compute_dt).unsqueeze(-1)).view(16, 64)
+                y2 = F.linear(x2, w_eff, mod.bias)
+                y2.float().pow(2).mean().backward()
+
+                self.assertLess((y1.float() - y2.float()).abs().max().item(), tol_y)
+                self.assertLess((x1.grad.float() - x2.grad.float()).abs().max().item(), tol_x)
+                self.assertLess((mod.scale_mult.grad.float() - sm2.grad.float()).abs().max().item(), tol_s)
+
+        # CpuOffloadEmbedding._apply keeps `orig` pinned on CPU across parent `.to(...)`
+        class _ParentWithPle(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.ple = tp["CpuOffloadEmbedding"](nn.Embedding(16, 8))
+                self.proj = nn.Linear(8, 8)
+
+        parent = _ParentWithPle()
+        parent.to(dtype=torch.bfloat16)
+        self.assertEqual(parent.ple.orig.weight.device.type, "cpu")
+        self.assertEqual(parent.ple.orig.weight.dtype, torch.float32)
+        if torch.cuda.is_available():
+            parent.to(device="cuda", dtype=torch.bfloat16)
+            self.assertEqual(parent.ple.orig.weight.device.type, "cpu")
+            self.assertEqual(parent.proj.weight.device.type, "cuda")
+
+        # Per-layer scale_block_size fallback is recorded & non-multiple scale_block_size rejected
+        m_fb = self._make_tiny_transformer(seed=5)
+        with self.assertRaisesRegex(ValueError, "exact multiple of group_size"):
+            tp["quantize_model_linears_in_place"](m_fb, group_size=32, scale_block_size=48)
+        qmeta = tp["quantize_model_linears_in_place"](m_fb, group_size=32, scale_block_size=256)
+        self.assertGreater(qmeta["scale_block_size_fallbacks"], 0)
+        self.assertEqual(qmeta["layer_scale_block_sizes"]["model.layers.0.self_attn.q_proj"], 64)
+        self.assertEqual(qmeta["layer_scale_block_sizes"]["model.layers.0.mlp.down_proj"], 128)
+
+    def test_synthetic_transformer_rmsnorm_and_scale_polish_reduce_kl_with_immutable_bitstream(self) -> None:
+        tp = pq._build_torch_primitives()
+        # Generate strictly disjoint calib (48 seqs) and eval (16 seqs) from the same
+        # structured token stream so held-out KL tests true generalization, not memorization.
+        rng = np.random.default_rng(2027)
+        seen_seqs: set[Tuple[int, ...]] = set()
+
+        def _sample_seqs(count: int, length: int = 24) -> List[List[int]]:
+            out: List[List[int]] = []
+            while len(out) < count:
+                tok = int(rng.integers(0, 16))
+                seq = [tok]
+                for _ in range(length - 1):
+                    # Structured transition with local regularity + small noise
+                    tok = int((tok * 3 + 5 + int(rng.integers(0, 4))) % 64)
+                    seq.append(tok)
+                key = tuple(seq)
+                if key not in seen_seqs:
+                    seen_seqs.add(key)
+                    out.append(seq)
+            return out
+
+        calib_seqs = _sample_seqs(48, length=24)
+        eval_seqs = _sample_seqs(16, length=24)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Arm 1: rmsnorm_only (fp32 -> safetensors)
+            m_norm = self._make_tiny_transformer(seed=42, use_bias=False)
+            out_norm = root / "arm_rmsnorm"
+            rep_norm = tp["polish_quantized_model"](
+                m_norm,
+                calib_seqs,
+                eval_seqs,
+                mode="rmsnorm_only",
+                group_size=32,
+                scale_block_size=64,
+                steps=25,
+                grad_accum=4,
+                lr=3e-3,
+                dtype="fp32",
+                overlay_dtype="fp16",
+                device="cpu",
+                seed=7,
+                chunk_tokens=16,
+                eval_every=25,
+                output_dir=out_norm,
+                save_format="safetensors",
+                model_label="tiny-transformer-test",
+            )
+            self.assertTrue(rep_norm["bitstream_immutable"])
+            self.assertEqual(rep_norm["bitstream_sha256_before"], rep_norm["bitstream_sha256_after"])
+            self.assertTrue(rep_norm["base_scale_immutable"])
+            self.assertEqual(rep_norm["base_scale_sha256_before"], rep_norm["base_scale_sha256_after"])
+            # Programmatic call without CLI corpus_meta does not overclaim file-level verification
+            self.assertEqual(rep_norm["corpus_meta"]["split_verification"], "token_chunk_only")
+            self.assertTrue(rep_norm["corpus_meta"]["token_chunk_disjoint"])
+            self.assertNotIn("zero_overlap_verified", rep_norm["corpus_meta"])
+            # On-disk polish_report.json matches returned report_path field
+            disk_rep = json.loads((out_norm / "polish_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_rep["report_path"], "polish_report.json")
+            self.assertEqual(rep_norm["scale_param_count"], 0)
+            self.assertGreater(rep_norm["norm_param_count"], 0)
+            self.assertLess(rep_norm["kl_after"], rep_norm["kl_before"])
+            self.assertGreater(rep_norm["kl_reduction_pct"], 5.0)
+
+            ver_norm = pq.verify_polish_artifacts(
+                out_norm / "polish_report.json",
+                expected_bitstream_sha256=rep_norm["bitstream_sha256"],
+            )
+            self.assertEqual(ver_norm["status"], "ok")
+
+            if HAS_SAFETENSORS:
+                import safetensors  # type: ignore
+
+                with safetensors.safe_open(str(out_norm / "overlay.safetensors"), framework="pt") as sf:
+                    self.assertEqual(set(sf.keys()), set(rep_norm["tensor_specs"].keys()))
+                    self.assertEqual(sf.metadata().get("bitstream_sha256"), rep_norm["bitstream_sha256"])
+
+            # Arm 2: scale_plus_rmsnorm (bf16 compute dtype + bias=True + pt save format!)
+            m_scale = self._make_tiny_transformer(seed=42, use_bias=True)
+            out_scale = root / "arm_scale"
+            rep_scale = tp["polish_quantized_model"](
+                m_scale,
+                calib_seqs,
+                eval_seqs,
+                mode="scale_plus_rmsnorm",
+                group_size=32,
+                scale_block_size=64,
+                steps=30,
+                grad_accum=4,
+                lr=5e-3,
+                lr_norms=3e-3,
+                dtype="bf16",
+                overlay_dtype="fp16",
+                device="cpu",
+                seed=7,
+                chunk_tokens=16,
+                eval_every=30,
+                output_dir=out_scale,
+                save_format="pt",
+                model_label="tiny-transformer-biased-bf16",
+            )
+            self.assertTrue(rep_scale["bitstream_immutable"])
+            self.assertEqual(rep_scale["bitstream_sha256_before"], rep_scale["bitstream_sha256_after"])
+            self.assertGreater(rep_scale["scale_param_count"], 0)
+            self.assertLess(rep_scale["kl_after"], rep_scale["kl_before"])
+            self.assertGreater(rep_scale["kl_reduction_pct"], 10.0)
+
+            ver_scale = pq.verify_polish_artifacts(
+                out_scale / "polish_report.json",
+                expected_bitstream_sha256=rep_scale["bitstream_sha256"],
+            )
+            self.assertEqual(ver_scale["status"], "ok")
+
+            # End-to-end: apply rmsnorm_only overlay produced by PyTorch polish onto a synthetic GGUF!
+            gguf_src = root / "tiny_q4.gguf"
+            gguf_dst = root / "tiny_q4_polished.gguf"
+            _build_synthetic_gguf(
+                gguf_src,
+                [
+                    ("blk.0.attn_q.weight", [64, 64], 12, b"\xab" * 256),
+                    ("blk.0.attn_norm.weight", [64], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(64), "F32")),
+                    ("blk.0.ffn_norm.weight", [64], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(64), "F32")),
+                    ("blk.0.layer_output_scale", [1], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(1), "F32")),
+                    ("blk.1.attn_norm.weight", [64], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(64), "F32")),
+                    ("blk.1.ffn_norm.weight", [64], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(64), "F32")),
+                    ("blk.1.layer_output_scale", [1], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(1), "F32")),
+                    ("output_norm.weight", [64], pq.GGML_TYPE_F32, pq.encode_float_bytes(np.ones(64), "F32")),
+                ],
+            )
+            patch_res = pq.apply_rmsnorm_overlay(out_norm / "overlay.safetensors", gguf_src, gguf_dst)
+            self.assertEqual(patch_res["status"], "ok")
+            self.assertEqual(patch_res["patched_count"], 7)
+            self.assertTrue(patch_res["non_rmsnorm_bit_identical"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -36,6 +36,7 @@ On Zhouyi V3 at 4,120 tokens, Bolt recalled 16/16 with zero fallbacks. `--pld` d
 - [Benchmarks](docs/benchmarks.md) separates current results from historical experiments.
 - [Roadmap](docs/roadmap.md) tracks shipped capabilities and remaining evaluation work.
 - [Training playbook](docs/champion_training_playbook.md), [training data](docs/v44_training_data.md) and [gate guide](docs/gate_optimization_guide.md) cover reproducibility and checkpoint selection.
+- [Quantized KL polish](docs/QUANTIZED_KL_POLISH.md) covers offline frozen-bitstream `int4_g32` Scale / RMSNorm KL-distillation polish and binary-safe GGUF/safetensors RMSNorm patching.
 
 ## Runtime
 
@@ -243,6 +244,35 @@ curl -s http://${LOOPBACK:?}:8090/v1/chat/completions \
     --repl
   ```
   *For Approach 2 `MongrelKV` v2 acceleration and warm resident page caching on CIX P1 / Zhouyi V3 NPU, prefer `tripi-server` + `--tripi-server` above (see [docs/deployment-tripi.md](docs/deployment-tripi.md)).*
+
+### Frozen-Bitstream Scale / RMSNorm KL Polish (`train/polish_quantized_kl.py`)
+
+For 4-bit quantized checkpoints (`Q4_K_M`, `IQ4_XS`, `int4_g32`, `MLX-4bit`, and 4-bit MoE/MTP models), `train/polish_quantized_kl.py` recovers BF16 teacher logit fidelity offline without mutating a single bit of the packed quantized weights (enforced via pre/post `bitstream_sha256`). Verified on 42-layer **Bolt-E4B** (`int4_g32`, `1.986 GB` packed bitstream 100% bit-identical, single 16 GB GPU):
+
+- **`rmsnorm_only` (`1.07 MiB` FP16, `0.022%` of Q4 model):** cuts held-out full-vocab KL **`-53.91%`** (`0.49085 → 0.22622`), lifts Top-1 agreement **`+5.93 pp`** (`81.17% → 87.10%`), and patches drop-in via `apply-rmsnorm` into any GGUF (`Q4_K_M`, `IQ4_XS`, etc.) or `.safetensors` file with zero runtime latency cost and zero engine changes.
+- **`scale_plus_rmsnorm` (`30.67 MiB` FP16, `0.635%` of Q4 model):** cuts held-out KL **`-60.63%`** (`0.49085 → 0.19325`), lifts Top-1 **`+6.92 pp`** (`81.17% → 88.09%`), generalizes OOD to unseen English Markdown prose (**`-49.78%` KL**, **`+7.14 pp` Top-1**), and preserves `8/8` verbatim needles (consumed by `FrozenInt4Linear` / `verify --model` or external scale-aware `int4_g32` / MLX loaders).
+
+```bash
+# 1. Polish offline on strictly disjoint calibration / evaluation splits
+python3 train/polish_quantized_kl.py polish \
+  --model nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 \
+  --mode rmsnorm_only \
+  --calib-dir /path/to/calib_corpus \
+  --eval-dir /path/to/disjoint_eval_corpus \
+  --output-dir ./out/bolt_rmsnorm_polish
+
+# 2. Binary-safely patch GGUF RMSNorm tensors (quantized Q4 blocks stay 100% bit-identical)
+python3 train/polish_quantized_kl.py apply-rmsnorm \
+  --overlay ./out/bolt_rmsnorm_polish/overlay.safetensors \
+  --src ./models/mindfall-bolt-Q4_K_M.gguf \
+  --dst ./models/mindfall-bolt-Q4_K_M-polished.gguf
+
+# 3. Verify report + overlay SHA-256 and bitstream immutability
+python3 train/polish_quantized_kl.py verify \
+  --report ./out/bolt_rmsnorm_polish/polish_report.json
+```
+
+See [docs/QUANTIZED_KL_POLISH.md](docs/QUANTIZED_KL_POLISH.md) for full benchmark tables, calibration hygiene, and guidance on when to use (4-bit / MoE / MTP) versus skip (near-lossless FP8 checkpoints).
 
 ### Build & Verify from Source
 
