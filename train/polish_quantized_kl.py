@@ -219,9 +219,11 @@ EXCLUDED_MULTIMODAL_PREFIXES = (
     "vision_tower",
     "audio_tower",
     "multi_modal_projector",
+    "visual",
     "model.vision_tower",
     "model.audio_tower",
     "model.multi_modal_projector",
+    "model.visual",
 )
 
 
@@ -733,17 +735,28 @@ def is_scale_mult_key(name: str) -> bool:
 
 
 def is_excluded_multimodal_key(name: str) -> bool:
-    return any(name.startswith(prefix) for prefix in EXCLUDED_MULTIMODAL_PREFIXES)
+    return any(name == prefix or name.startswith(prefix + ".") for prefix in EXCLUDED_MULTIMODAL_PREFIXES)
 
 
-_MOE_ROUTER_LEAF_NAMES = frozenset(
+_MOE_ALWAYS_ROUTER_SEGMENTS = frozenset(
     {
         "router",
-        "gate",
         "shared_expert_gate",
         "gate_inp",
         "ffn_gate_inp",
         "ffn_gate_inp_shexp",
+    }
+)
+
+_MOE_GATE_PARENT_NAMES = frozenset(
+    {
+        "mlp",
+        "moe",
+        "ffn",
+        "feed_forward",
+        "block_sparse_moe",
+        "sparse_moe",
+        "switch_mlp",
     }
 )
 
@@ -771,10 +784,10 @@ _MOE_EXPERT_3D_PARAM_NAMES = frozenset(
 def is_moe_router_key(name: str) -> bool:
     """Return True if `name` identifies an MoE router / expert-gate projection or its child tensors.
 
-    Matches any path segment containing `router` (e.g. `router`, `router_proj`, `moe_router_proj`)
-    or exact router/gate leaf names (`gate`, `shared_expert_gate`, `gate_inp`, `ffn_gate_inp*`)
-    anywhere in the path (catching descendants like `mlp.gate.e_score_correction_bias` and
-    `mlp.gate.norm.weight`), while preserving SwiGLU/GeGLU `gate_proj`, `gate_up_proj`, and `ffn_gate*_exps`.
+    Matches any path segment containing `router`, exact router segments (`shared_expert_gate`,
+    `gate_inp`, `ffn_gate_inp*`), or exact `gate` scoped under an MoE/MLP parent (or top-level
+    `gate`), while preserving attention/GDN output gates (`self_attn.gate`, `linear_attn.gate`)
+    and SwiGLU/GeGLU `gate_proj`, `gate_up_proj`, and `ffn_gate*_exps`.
     """
     parts = [p.lower() for p in name.split(".") if p]
     if not parts:
@@ -783,8 +796,10 @@ def is_moe_router_key(name: str) -> bool:
         parts = parts[:-1]
     if not parts:
         return False
-    for seg in parts:
-        if "router" in seg or seg in _MOE_ROUTER_LEAF_NAMES:
+    for idx, seg in enumerate(parts):
+        if "router" in seg or seg in _MOE_ALWAYS_ROUTER_SEGMENTS:
+            return True
+        if seg == "gate" and (idx == 0 or parts[idx - 1] in _MOE_GATE_PARENT_NAMES):
             return True
     return False
 
@@ -812,6 +827,11 @@ _LAYER_SCALAR_RE = re.compile(
 )
 _DIRECT_MULT_MIXED_ARCH_RE = re.compile(
     r"(?:^|\.)(?:ssm_norm|linear_attn\.norm)(?:\.weight)?$", re.IGNORECASE
+)
+_MIXED_ARCH_SIGNATURE_RE = re.compile(
+    r"(?:^|\.)(?:hc_attn_norm|hc_ffn_norm|hc_head_norm|output_hc_norm|"
+    r"ssm_norm|ple_norm_key|ple_norm_query|ple_norm_conv)(?:\.weight)?$",
+    re.IGNORECASE,
 )
 _HC_NORM_KEY_RE = re.compile(
     r"(?:^|\.)(?:hc_norm|hc_attn_norm|hc_ffn_norm|hc_head_norm|output_hc_norm)(?:\.weight)?$",
@@ -862,14 +882,9 @@ def is_rmsnorm_or_scalar_key(name: str) -> bool:
     return bool(_RMSNORM_KEY_RE.search(name))
 
 
-def _is_direct_mult_in_mixed_arch(okey: str, tname: str) -> bool:
+def _is_direct_mult_key(key: str) -> bool:
     """Return True for tensors that stay direct multiplicative (`0.0` offset) in mixed zero-centered arches."""
-    return (
-        is_layer_scalar_key(tname)
-        or is_layer_scalar_key(okey)
-        or bool(_DIRECT_MULT_MIXED_ARCH_RE.search(tname))
-        or bool(_DIRECT_MULT_MIXED_ARCH_RE.search(okey))
-    )
+    return is_layer_scalar_key(key) or bool(_DIRECT_MULT_MIXED_ARCH_RE.search(key))
 
 
 _HF_LAYER_RE = re.compile(r"^(?:model\.language_model\.)?(?:model\.)?layers\.(\d+)\.(.+)$")
@@ -1094,6 +1109,8 @@ def parse_gguf_tensors(path: Path) -> Dict[str, Any]:
     for _ in range(n_kv):
         key_b, pos = _gguf_read_str(buf, pos)
         key = key_b.decode("utf-8", errors="replace")
+        if key in kv_map:
+            raise ValueError(f"Duplicate GGUF metadata KV key: {key!r}")
         vtype, pos = _gguf_read_u32(buf, pos)
         pos, val = _gguf_read_value(buf, pos, vtype)
         kv_map[key] = val
@@ -1109,6 +1126,10 @@ def parse_gguf_tensors(path: Path) -> Dict[str, Any]:
             raise ValueError(f"Duplicate GGUF tensor name: {name!r}")
         seen_names.add(name)
         n_dims, pos = _gguf_read_u32(buf, pos)
+        if n_dims > 4:
+            raise ValueError(
+                f"GGUF tensor {name!r} has unsupported rank n_dims={n_dims} > 4 (GGML_MAX_DIMS)"
+            )
         dims: List[int] = []
         for dim_idx in range(n_dims):
             d, pos = _gguf_read_u64(buf, pos)
@@ -1250,7 +1271,8 @@ def _resolve_norm_offset(
     per_key_offsets: Optional[Dict[str, float]] = None,
     *,
     gguf_arch: str = "",
-) -> Tuple[float, List[str]]:
+    has_mixed_arch_signature: bool = False,
+) -> Tuple[float, List[str], bool]:
     if per_key_offsets is not None:
         has_o = okey in per_key_offsets
         has_t = tname in per_key_offsets
@@ -1260,13 +1282,25 @@ def _resolve_norm_offset(
                     f"Conflicting --norm-weight-offsets entries for overlay key {okey!r} "
                     f"({per_key_offsets[okey]}) and target key {tname!r} ({per_key_offsets[tname]})"
                 )
-            return float(per_key_offsets[okey]), [okey, tname]
+            return float(per_key_offsets[okey]), [okey, tname], False
         if has_o:
-            return float(per_key_offsets[okey]), [okey]
+            return float(per_key_offsets[okey]), [okey], False
         if has_t:
-            return float(per_key_offsets[tname]), [tname]
+            return float(per_key_offsets[tname]), [tname], False
     if is_layer_scalar_key(tname) or is_layer_scalar_key(okey):
-        return 0.0, []
+        if is_layer_scalar_key(tname) != is_layer_scalar_key(okey):
+            raise ValueError(
+                f"Cross-convention mapping between layer_scalar and RMSNorm ({okey!r} -> {tname!r}); "
+                "supply explicit --norm-weight-offsets if intended"
+            )
+        return 0.0, [], False
+    if not gguf_arch and has_mixed_arch_signature:
+        if default_offset is None:
+            raise ValueError(
+                f"GGUF contains mixed-architecture norm tensors (e.g. hc_*_norm / ssm_norm / ple_norm_*) "
+                f"but is missing `general.architecture` metadata; cannot safely infer offset for {tname!r}. "
+                "Pass explicit --norm-weight-offsets."
+            )
     if gguf_arch in GGUF_ZERO_CENTERED_MIXED_ARCHES:
         if default_offset is not None:
             raise ValueError(
@@ -1276,8 +1310,16 @@ def _resolve_norm_offset(
                 "--norm-weight-offset to use automatic architecture offsets, or pass explicit "
                 "--norm-weight-offsets covering this tensor."
             )
-        return (0.0 if _is_direct_mult_in_mixed_arch(okey, tname) else 1.0), []
-    return (0.0 if default_offset is None else float(default_offset)), []
+        o_direct = _is_direct_mult_key(okey)
+        t_direct = _is_direct_mult_key(tname)
+        if o_direct != t_direct:
+            raise ValueError(
+                f"Cross-convention mapping in mixed-architecture GGUF {gguf_arch!r}: overlay {okey!r} "
+                f"(direct_mult={o_direct}) disagrees with target {tname!r} (direct_mult={t_direct}); "
+                "pass explicit --norm-weight-offsets to disambiguate"
+            )
+        return (0.0 if t_direct else 1.0), [], True
+    return (0.0 if default_offset is None else float(default_offset)), [], False
 
 
 def _assert_all_norm_offsets_matched(
@@ -1524,12 +1566,13 @@ def patch_safetensors_rmsnorm(
             if tname in target_to_overlay:
                 okey, oarr = target_to_overlay[tname]
                 val = oarr.astype(np.float32).reshape(tuple(info["shape"]))
-                eff_offset, matched_off_keys = _resolve_norm_offset(
+                eff_offset, matched_off_keys, _used_auto = _resolve_norm_offset(
                     okey, tname, norm_weight_offset, per_key_offsets
                 )
                 used_offset_keys.update(matched_off_keys)
                 if eff_offset != 0.0:
                     val = val + np.float32(eff_offset)
+                if eff_offset != 0.0 or matched_off_keys:
                     applied_offsets[tname] = float(eff_offset)
                 raw = encode_float_bytes(val, info["dtype"])
                 patched_sha_expected[tname] = hashlib.sha256(raw).hexdigest()
@@ -1631,14 +1674,20 @@ def patch_gguf_rmsnorm(
     tensors = parsed["tensors"]
     target_names = set(tensors.keys())
     arch_raw = parsed["kv_map"].get("general.architecture")
-    gguf_arch = str(arch_raw).strip().lower() if isinstance(arch_raw, str) else ""
+    if arch_raw is not None and not isinstance(arch_raw, str):
+        raise ValueError(
+            f"Invalid non-string general.architecture metadata in GGUF: {arch_raw!r}"
+        )
+    gguf_arch = arch_raw.strip().lower() if isinstance(arch_raw, str) else ""
     is_mixed_arch = gguf_arch in GGUF_ZERO_CENTERED_MIXED_ARCHES
+    has_mixed_sig = any(_MIXED_ARCH_SIGNATURE_RE.search(n) for n in target_names)
 
     # Resolve and validate every target tensor BEFORE writing any bytes
     patches: Dict[str, Tuple[str, int, bytes]] = {}  # tname -> (okey, abs_start, payload_bytes)
     missing_keys: List[str] = []
     used_offset_keys: set[str] = set()
     applied_offsets: Dict[str, float] = {}
+    any_auto_arch_offset = False
     for okey, oarr in norm_overlay.items():
         tname = map_overlay_key_to_gguf(okey, target_names, custom_name_map=custom_name_map)
         if tname is None:
@@ -1673,9 +1722,15 @@ def patch_gguf_rmsnorm(
                 f"GGUF tensor {tname!r} requires {expected_nbytes} bytes, exceeding slot {tinfo['slot_bytes']} bytes"
             )
         val = oarr.astype(np.float32).reshape(-1)
-        eff_offset, matched_off_keys = _resolve_norm_offset(
-            okey, tname, norm_weight_offset, per_key_offsets, gguf_arch=gguf_arch
+        eff_offset, matched_off_keys, used_auto_arch = _resolve_norm_offset(
+            okey,
+            tname,
+            norm_weight_offset,
+            per_key_offsets,
+            gguf_arch=gguf_arch,
+            has_mixed_arch_signature=has_mixed_sig,
         )
+        any_auto_arch_offset = any_auto_arch_offset or used_auto_arch
         used_offset_keys.update(matched_off_keys)
         if eff_offset != 0.0:
             val = val + np.float32(eff_offset)
@@ -1771,7 +1826,7 @@ def patch_gguf_rmsnorm(
         "patched_payloads_verified": True,
         "header_bit_identical": True,
         "gguf_architecture": gguf_arch or None,
-        "architecture_auto_offset_applied": bool(is_mixed_arch and norm_weight_offset is None),
+        "architecture_auto_offset_applied": any_auto_arch_offset,
         "norm_weight_offset": 0.0 if (norm_weight_offset is None and not is_mixed_arch) else norm_weight_offset,
         "norm_weight_offsets_applied": applied_offsets,
         "requires_restamp": had_mindfall_stamp,
@@ -2349,12 +2404,12 @@ def _build_torch_primitives():
                 return super()._apply(fn, recurse=recurse)
             if p32.is_floating_point():
                 self.compute_dtype = p32.dtype
+            if self.bias is not None:
+                self._buffers["bias"] = fn(self.bias)
             target_dev = p32.device
             if target_dev != dev:
                 self._buffers["q_packed"] = self.q_packed.to(device=target_dev)
                 self._buffers["base_scale_f16"] = self.base_scale_f16.to(device=target_dev)
-                if self.bias is not None:
-                    self._buffers["bias"] = self.bias.to(device=target_dev)
                 with torch.no_grad():
                     self.scale_mult.data = self.scale_mult.data.to(device=target_dev)
                     if self.scale_mult._grad is not None:
@@ -2499,13 +2554,7 @@ def _build_torch_primitives():
                 self.compute_dtype,
             )
 
-        _VALID_INT_INDEX_DTYPES = (
-            torch.int8,
-            torch.int16,
-            torch.int32,
-            torch.int64,
-            torch.uint8,
-        )
+        _VALID_INT_INDEX_DTYPES = (torch.int32, torch.int64)
 
         def _dequant_dim0_dedup(
             self,
@@ -2518,16 +2567,17 @@ def _build_torch_primitives():
             dev = self.q_packed.device
             if idx_t.device != dev:
                 idx_t = idx_t.to(device=dev)
-            if idx_t.dtype == torch.bool:
+            if idx_t.dtype in (torch.bool, torch.uint8):
                 if not allow_bool:
                     raise RuntimeError(
-                        "index_select(): Expected integer dtype (int32/int64) for index, got bool"
+                        f"index_select(): Expected integer dtype (int32/int64) for index, got {idx_t.dtype}"
                     )
-                if idx_t.ndim != 1 or idx_t.shape[0] != self.num_experts:
+                mask = idx_t.to(torch.bool)
+                if mask.ndim != 1 or mask.shape[0] != self.num_experts:
                     raise IndexError(
-                        f"Boolean mask along dim 0 must have shape ({self.num_experts},), got {tuple(idx_t.shape)}"
+                        f"Boolean mask along dim 0 must have shape ({self.num_experts},), got {tuple(mask.shape)}"
                     )
-                nz = torch.nonzero(idx_t, as_tuple=False).squeeze(-1)
+                nz = torch.nonzero(mask, as_tuple=False).squeeze(-1)
                 w_uniq = self._dequant_dim0_direct(nz)
                 inv = torch.arange(nz.numel(), device=dev, dtype=torch.long)
                 return w_uniq, inv
@@ -2558,17 +2608,18 @@ def _build_torch_primitives():
         def _to_index_tensor(self, obj) -> "torch.Tensor":
             if isinstance(obj, torch.Tensor):
                 return obj
-            if isinstance(obj, list) and len(obj) == 0:
+            if isinstance(obj, (list, tuple)) and len(obj) == 0:
                 return torch.empty((0,), dtype=torch.long, device=self.q_packed.device)
             return torch.as_tensor(obj, device=self.q_packed.device)
 
         def _dequant_dim0(self, idx0) -> "torch.Tensor":
-            if isinstance(idx0, (torch.Tensor, list, np.ndarray)):
+            if isinstance(idx0, (torch.Tensor, list, tuple, np.ndarray)):
                 t = self._to_index_tensor(idx0)
-                if t.dtype == torch.bool:
-                    if t.ndim != 1:
-                        return self.dequantize_full()[t]
-                    return self._dequant_dim0_direct(t)
+                if t.dtype in (torch.bool, torch.uint8):
+                    mask = t.to(torch.bool)
+                    if mask.ndim != 1:
+                        return self.dequantize_full()[mask]
+                    return self._dequant_dim0_direct(mask)
                 if t.dtype not in self._VALID_INT_INDEX_DTYPES:
                     raise IndexError(
                         f"tensors used as indices must be long, int, byte or bool tensors, got {t.dtype}"
@@ -2600,7 +2651,7 @@ def _build_torch_primitives():
                     return self._dequant_dim0(first)
                 if isinstance(first, (int, np.integer)):
                     return self._dequant_dim0_direct(first)[rest]
-                if isinstance(first, torch.Tensor) and first.ndim == 0 and first.dtype != torch.bool:
+                if isinstance(first, torch.Tensor) and first.ndim == 0 and first.dtype not in (torch.bool, torch.uint8):
                     if first.dtype not in self._VALID_INT_INDEX_DTYPES:
                         raise IndexError(
                             f"tensors used as indices must be long, int, byte or bool tensors, got {first.dtype}"
@@ -2608,10 +2659,10 @@ def _build_torch_primitives():
                     return self._dequant_dim0_direct(first.long())[rest]
                 if isinstance(first, slice):
                     return self._dequant_dim0_direct(first)[(slice(None),) + rest]
-                if isinstance(first, (torch.Tensor, list, np.ndarray)):
+                if isinstance(first, (torch.Tensor, list, tuple, np.ndarray)):
                     first_t = self._to_index_tensor(first)
-                    if first_t.dtype == torch.bool and first_t.ndim > 1:
-                        return self.dequantize_full()[idx]
+                    if first_t.dtype in (torch.bool, torch.uint8) and first_t.ndim != 1:
+                        return self.dequantize_full()[(first_t.to(torch.bool),) + rest]
                     w_uniq, inv = self._dequant_dim0_dedup(first_t)
                     return w_uniq[(inv,) + rest]
                 return self.dequantize_full()[idx]
@@ -2837,7 +2888,7 @@ def _build_torch_primitives():
                 fwd_sig = None
 
             def _make_wrapped(fn, sig):
-                preferred_kw_names = ("hidden_states", "x", "input")
+                preferred_kw_names = ("hidden_states", "x", "input", "inputs")
 
                 def _first_fp_dtype(obj):
                     if isinstance(obj, torch.Tensor) and obj.is_floating_point():
@@ -2881,7 +2932,13 @@ def _build_torch_primitives():
 
                 def _wrapped(*args, **kwargs):
                     in_dtype = None
-                    if sig is not None:
+                    # Always prefer explicitly named primary activation kwargs (incl. variadic `norm(aux, hidden_states=x)`)
+                    for pk in preferred_kw_names:
+                        if pk in kwargs:
+                            in_dtype = _first_fp_dtype(kwargs[pk])
+                            if in_dtype is not None:
+                                break
+                    if in_dtype is None and sig is not None:
                         try:
                             bound = sig.bind(*args, **kwargs)
                             for pk in preferred_kw_names:
@@ -3077,14 +3134,13 @@ def _build_torch_primitives():
         for pname, _p in model.named_parameters():
             if is_scale_mult_key(pname) or is_excluded_multimodal_key(pname) or is_moe_router_key(pname):
                 continue
+            if not is_rmsnorm_or_scalar_key(pname):
+                continue
             if is_layer_scalar_key(pname):
                 names.append(pname)
                 continue
             parent_prefix = pname.rsplit(".", 1)[0] if "." in pname else ""
-            if parent_prefix in norm_module_prefixes and pname.endswith(".weight"):
-                names.append(pname)
-                continue
-            if is_rmsnorm_or_scalar_key(pname) and pname.endswith(".weight"):
+            if (parent_prefix in norm_module_prefixes or is_rmsnorm_or_scalar_key(pname)) and pname.endswith(".weight"):
                 names.append(pname)
         return sorted(set(names))
 
@@ -3310,11 +3366,16 @@ def _build_torch_primitives():
         for p in model.parameters():
             p.requires_grad_(False)
 
+        allowed_scale_names = {
+            f"{mname}.scale_mult"
+            for mname, mod in model.named_modules()
+            if isinstance(mod, (FrozenInt4Linear, FrozenInt4Expert3D))
+        }
         scale_params: List["torch.nn.Parameter"] = []
         norm_params: List["torch.nn.Parameter"] = []
         trainable_names: List[str] = []
         for pname, p in model.named_parameters():
-            if pname.endswith(".scale_mult"):
+            if pname in allowed_scale_names:
                 if train_scales:
                     p.data = p.data.float()
                     p.requires_grad_(True)
@@ -3720,7 +3781,15 @@ def verify_polish_artifacts(
         if recorded_specs[k] != spec:
             raise ValueError(f"Overlay tensor spec mismatch for {k!r}: actual={spec} recorded={recorded_specs[k]}")
 
-    # Strict structural validation of overlay keys by mode
+    # Strict structural validation of overlay keys by mode (reject router & multimodal keys even for *.scale_mult!)
+    disallowed_excluded = [
+        k for k in arrays if is_moe_router_key(k) or is_excluded_multimodal_key(k)
+    ]
+    if disallowed_excluded:
+        raise ValueError(
+            f"Overlay contains excluded router/multimodal key(s) (e.g. {disallowed_excluded[0]!r}); "
+            "refusing to verify"
+        )
     scale_keys = [k for k in arrays if is_scale_mult_key(k)]
     norm_keys = [k for k in arrays if is_rmsnorm_or_scalar_key(k)]
     invalid_keys = [k for k in arrays if not (is_scale_mult_key(k) or is_rmsnorm_or_scalar_key(k))]
@@ -3858,6 +3927,18 @@ def _run_live_verify(args: argparse.Namespace, offline_res: Dict[str, Any]) -> D
 
     overlay_path = Path(offline_res["overlay"])
     arrays, _, _ = load_overlay_as_numpy(overlay_path)
+    allowed_scale_names = {
+        f"{mname}.scale_mult"
+        for mname, mod in model.named_modules()
+        if isinstance(mod, (tp["FrozenInt4Linear"], tp["FrozenInt4Expert3D"]))
+    }
+    for k in arrays:
+        if is_moe_router_key(k) or is_excluded_multimodal_key(k):
+            raise ValueError(f"Live verify refuses excluded router/multimodal overlay key {k!r}")
+        if is_scale_mult_key(k) and k not in allowed_scale_names:
+            raise ValueError(
+                f"Live verify refuses scale_mult key {k!r} that does not belong to a quantized int4 module"
+            )
     norm_names = set(tp["collect_rmsnorm_param_names"](model)) | {
         k for k in arrays if not is_scale_mult_key(k)
     }
