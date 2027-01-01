@@ -29,10 +29,73 @@ pub const MONGREL_KV_VERSION: u16 = 1;
 pub const MONGREL_KV_VERSION_V2: u16 = 2;
 /// Header `quant_id` sentinel indicating mixed per-layer quantization in `MongrelKV` v2.
 pub const MONGREL_KV_QUANT_MIXED_V2: u8 = 0xFF;
-/// Upper bound on decoded/encoded `MongrelKV` blob size (256 MiB normative default, v1 and v2).
-pub const MAX_MONGREL_KV_BLOB_BYTES: usize = 256 * 1024 * 1024;
+/// Upper bound on encoded/decoded `MongrelKV` wire blob size (1 GiB default, v1 and v2;
+/// override via `MONGRELKV_MAX_BLOB_BYTES` up to `MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES`).
+pub const MAX_MONGREL_KV_BLOB_BYTES: usize = 1024 * 1024 * 1024;
 /// Upper bound on explicitly-opted-in long-context `MongrelKV` blobs (3 GiB, matching llama.cpp).
 pub const MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES: usize = 3 * 1024 * 1024 * 1024;
+/// Default upper bound on expanded FP32 K+V decoded payload size (4 GiB on 64-bit;
+/// override via `MONGRELKV_MAX_DECODED_BYTES` up to `MAX_MONGREL_KV_LONG_CONTEXT_DECODED_BYTES`).
+#[cfg(target_pointer_width = "64")]
+pub const MAX_MONGREL_KV_DECODED_BYTES: usize = 4 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_MONGREL_KV_DECODED_BYTES: usize = usize::MAX;
+/// Hard ceiling on expanded FP32 K+V decoded payload size (8 GiB on 64-bit, matching llama.cpp/vLLM).
+#[cfg(target_pointer_width = "64")]
+pub const MAX_MONGREL_KV_LONG_CONTEXT_DECODED_BYTES: usize = 8 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_MONGREL_KV_LONG_CONTEXT_DECODED_BYTES: usize = usize::MAX;
+
+fn parse_mkkv_limit_str(var_name: &str, raw: &str, hard_max: usize) -> Result<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MindfallError::Validation(format!(
+            "{var_name} must be a positive base-10 integer byte count"
+        )));
+    }
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        MindfallError::Validation(format!(
+            "{var_name} value '{raw}' exceeds supported integer range"
+        ))
+    })?;
+    if parsed == 0 || parsed > hard_max {
+        return Err(MindfallError::Validation(format!(
+            "{var_name} ({parsed}) must be in 1..={hard_max}"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Resolve the active `MongrelKV` wire-blob ceiling (default `MAX_MONGREL_KV_BLOB_BYTES`,
+/// overridable fail-closed via `MONGRELKV_MAX_BLOB_BYTES` up to `MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES`).
+pub fn resolve_max_mongrel_kv_blob_bytes() -> Result<usize> {
+    match std::env::var("MONGRELKV_MAX_BLOB_BYTES") {
+        Ok(raw) => parse_mkkv_limit_str(
+            "MONGRELKV_MAX_BLOB_BYTES",
+            &raw,
+            MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES,
+        ),
+        Err(std::env::VarError::NotPresent) => Ok(MAX_MONGREL_KV_BLOB_BYTES),
+        Err(std::env::VarError::NotUnicode(_)) => Err(MindfallError::Validation(
+            "MONGRELKV_MAX_BLOB_BYTES must be valid UTF-8 ASCII digits".into(),
+        )),
+    }
+}
+
+/// Resolve the active `MongrelKV` expanded FP32 decoded ceiling (default `MAX_MONGREL_KV_DECODED_BYTES`,
+/// overridable fail-closed via `MONGRELKV_MAX_DECODED_BYTES` up to `MAX_MONGREL_KV_LONG_CONTEXT_DECODED_BYTES`).
+pub fn resolve_max_mongrel_kv_decoded_bytes() -> Result<usize> {
+    match std::env::var("MONGRELKV_MAX_DECODED_BYTES") {
+        Ok(raw) => parse_mkkv_limit_str(
+            "MONGRELKV_MAX_DECODED_BYTES",
+            &raw,
+            MAX_MONGREL_KV_LONG_CONTEXT_DECODED_BYTES,
+        ),
+        Err(std::env::VarError::NotPresent) => Ok(MAX_MONGREL_KV_DECODED_BYTES),
+        Err(std::env::VarError::NotUnicode(_)) => Err(MindfallError::Validation(
+            "MONGRELKV_MAX_DECODED_BYTES must be valid UTF-8 ASCII digits".into(),
+        )),
+    }
+}
 /// Canonical production quantization default for K-only 1-plane MLA (`scope_id = 9`).
 ///
 /// MLA compressed latent vectors pack both K and V information into a single 576-dim tensor;
@@ -565,7 +628,7 @@ fn validate_mongrel_kv_v2_page(blob: &MongrelKvPageBlob) -> Result<()> {
 
 /// Encode a `MongrelKvPageBlob` into canonical little-endian `MongrelKV` v1 bytes.
 pub fn encode_mongrel_kv_blob(blob: &MongrelKvPageBlob) -> Result<Vec<u8>> {
-    encode_mongrel_kv_blob_with_max_bytes(blob, MAX_MONGREL_KV_BLOB_BYTES)
+    encode_mongrel_kv_blob_with_max_bytes(blob, resolve_max_mongrel_kv_blob_bytes()?)
 }
 
 /// Encode a `MongrelKvPageBlob` into canonical `MongrelKV` v1 bytes with an explicit bounded
@@ -647,7 +710,7 @@ pub fn encode_mongrel_kv_blob_with_max_bytes(
 /// (`0` for `bf16`, `32` for `int8_g32`/`int4_g32`), `reserved0:u8=0`, `reserved1:u8=0`,
 /// `k_data_len:u32`, `v_data_len:u32`, `k_scales_len:u32`, `v_scales_len:u32`.
 pub fn encode_mongrel_kv_blob_v2(blob: &MongrelKvPageBlob) -> Result<Vec<u8>> {
-    encode_mongrel_kv_blob_v2_with_max_bytes(blob, MAX_MONGREL_KV_BLOB_BYTES)
+    encode_mongrel_kv_blob_v2_with_max_bytes(blob, resolve_max_mongrel_kv_blob_bytes()?)
 }
 
 /// Encode a mixed-precision `MongrelKvPageBlob` into canonical `MongrelKV` v2 bytes with an
@@ -726,7 +789,7 @@ pub fn encode_mongrel_kv_blob_v2_with_max_bytes(
 
 /// Decode and strictly validate a canonical little-endian `MongrelKV` v1 or v2 binary payload.
 pub fn decode_mongrel_kv_blob(bytes: &[u8]) -> Result<MongrelKvPageBlob> {
-    decode_mongrel_kv_blob_with_max_bytes(bytes, MAX_MONGREL_KV_BLOB_BYTES)
+    decode_mongrel_kv_blob_with_max_bytes(bytes, resolve_max_mongrel_kv_blob_bytes()?)
 }
 
 /// Decode and strictly validate a canonical `MongrelKV` v1 or v2 payload under an explicit
@@ -742,7 +805,7 @@ pub fn decode_mongrel_kv_blob_with_max_bytes(
     }
     if bytes.len() > max_blob_bytes {
         return Err(MindfallError::Validation(format!(
-            "MongrelKV blob length {} exceeds limit {max_blob_bytes}",
+            "MongrelKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES or pass max_blob_bytes to override)",
             bytes.len()
         )));
     }
@@ -1078,9 +1141,10 @@ fn validate_f16_scales_finite(slice: &[u8], label: &str) -> Result<()> {
 }
 
 fn validate_mongrel_kv_layout(bytes: &[u8], check_finite: bool) -> Result<MongrelKvMetadata> {
-    if bytes.len() > MAX_MONGREL_KV_BLOB_BYTES {
+    let max_blob = resolve_max_mongrel_kv_blob_bytes()?;
+    if bytes.len() > max_blob {
         return Err(MindfallError::Validation(format!(
-            "MongrelKV blob length {} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}",
+            "MongrelKV blob length {} exceeds limit {max_blob} (set MONGRELKV_MAX_BLOB_BYTES to override)",
             bytes.len()
         )));
     }
@@ -1534,9 +1598,10 @@ fn expected_tok_wire_strides(
 
 /// Parse and strictly validate a `MongrelKV` v2 payload into zero-copy borrowed layer slices.
 fn parse_mongrel_kv_v2_wire_view(bytes: &[u8]) -> Result<MongrelKvV2WireView<'_>> {
-    if bytes.len() > MAX_MONGREL_KV_BLOB_BYTES {
+    let max_blob = resolve_max_mongrel_kv_blob_bytes()?;
+    if bytes.len() > max_blob {
         return Err(MindfallError::Validation(format!(
-            "MongrelKV blob length {} exceeds limit {MAX_MONGREL_KV_BLOB_BYTES}",
+            "MongrelKV blob length {} exceeds limit {max_blob} (set MONGRELKV_MAX_BLOB_BYTES to override)",
             bytes.len()
         )));
     }
@@ -13702,5 +13767,92 @@ mod hybrid_composite_tests {
             .unwrap(),
             blob_v2_i8
         );
+    }
+
+    #[test]
+    fn mongrel_kv_caps_1gib_blob_4gib_decoded_and_fail_closed_parser() {
+        assert_eq!(MAX_MONGREL_KV_BLOB_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(
+            resolve_max_mongrel_kv_blob_bytes().unwrap(),
+            MAX_MONGREL_KV_BLOB_BYTES
+        );
+        assert_eq!(
+            resolve_max_mongrel_kv_decoded_bytes().unwrap(),
+            MAX_MONGREL_KV_DECODED_BYTES
+        );
+        assert_eq!(
+            parse_mkkv_limit_str(
+                "MONGRELKV_MAX_BLOB_BYTES",
+                "2147483648",
+                MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES
+            )
+            .unwrap(),
+            2 * 1024 * 1024 * 1024
+        );
+        for bad in ["", "0", "-1", "+1024", " 1024", "1024 ", "1GiB", "abc"] {
+            assert!(
+                parse_mkkv_limit_str(
+                    "MONGRELKV_MAX_BLOB_BYTES",
+                    bad,
+                    MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES
+                )
+                .is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
+        assert!(parse_mkkv_limit_str(
+            "MONGRELKV_MAX_BLOB_BYTES",
+            &(MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES + 1).to_string(),
+            MAX_MONGREL_KV_LONG_CONTEXT_BLOB_BYTES
+        )
+        .is_err());
+
+        // Gemma-4-31B 4,004-token mixed v2 page (10 global layers, n_kv_heads=4, head_dim=512,
+        // 9x int4_g32 + 1x int8_g32): ~95.8 MiB wire, ~625 MiB expanded FP32 (> 256 MiB!).
+        let n_tokens = 4_004u32;
+        let n_kv_heads = 4u16;
+        let head_dim = 512u16;
+        let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (head_dim as usize);
+        let scales_len = (n_el / 32) * 2;
+        let global_lids: [u16; 10] = [5, 11, 17, 23, 29, 35, 41, 47, 53, 59];
+        let mut layers = Vec::with_capacity(global_lids.len());
+        for (i, &lid) in global_lids.iter().enumerate() {
+            let lq = if i + 1 == global_lids.len() {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            };
+            let data_len = if lq == KvQuantKind::Int8Group32 {
+                n_el
+            } else {
+                n_el / 2
+            };
+            layers.push(MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim,
+                is_global: true,
+                quant: Some(lq),
+                k_data: vec![0u8; data_len],
+                v_data: vec![0u8; data_len],
+                k_scales_f16: vec![0u8; scales_len],
+                v_scales_f16: vec![0u8; scales_len],
+            });
+        }
+        let g4_blob = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: true,
+            layers,
+        };
+        let wire = encode_mongrel_kv_blob_v2(&g4_blob).expect("4K Gemma-4-31B blob must encode");
+        assert!(wire.len() > 95 * 1024 * 1024 && wire.len() < 105 * 1024 * 1024);
+        let meta = inspect_mongrel_kv_metadata(&wire).expect("4K Gemma-4-31B blob must inspect");
+        assert_eq!(meta.n_tokens, n_tokens);
+        assert_eq!(meta.n_layers, 10);
+        // Tighter explicit cap fails closed
+        assert!(decode_mongrel_kv_blob_with_max_bytes(&wire, wire.len() - 1).is_err());
     }
 }

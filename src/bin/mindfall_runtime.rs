@@ -2747,7 +2747,7 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-const MAX_BENCH_MONGREL_KV_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BENCH_MONGREL_KV_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BENCH_PROMPT_BYTES: u64 = 4 * 1024 * 1024;
 
 fn read_bounded_bytes(path: &PathBuf, max_bytes: u64) -> mindfall::Result<Vec<u8>> {

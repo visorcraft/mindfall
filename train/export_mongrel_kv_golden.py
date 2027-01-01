@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import struct
 import sys
 from pathlib import Path
@@ -49,7 +50,31 @@ MONGREL_KV_MAGIC = b"MKKV"  # TriPi v1.16.2 wire-protocol literal (4-byte binary
 MONGREL_KV_VERSION = 1
 MONGREL_KV_VERSION_V2 = 2
 MONGREL_KV_QUANT_MIXED_V2 = 0xFF
-MAX_MONGREL_KV_BLOB_BYTES = 256 * 1024 * 1024
+MAX_MONGREL_KV_BLOB_BYTES = 1024 * 1024 * 1024
+HARD_MAX_MONGREL_KV_BLOB_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def resolve_max_blob_bytes(max_blob_bytes: Optional[int] = None) -> int:
+    """Resolve active MKKV blob ceiling (kwarg > MONGRELKV_MAX_BLOB_BYTES > module default)."""
+    if max_blob_bytes is not None:
+        if isinstance(max_blob_bytes, bool) or not isinstance(max_blob_bytes, int):
+            raise ValueError("max_blob_bytes must be a positive integer")
+        if max_blob_bytes <= 0 or max_blob_bytes > HARD_MAX_MONGREL_KV_BLOB_BYTES:
+            raise ValueError(
+                f"max_blob_bytes ({max_blob_bytes}) must be in 1..={HARD_MAX_MONGREL_KV_BLOB_BYTES}"
+            )
+        return max_blob_bytes
+    raw = os.environ.get("MONGRELKV_MAX_BLOB_BYTES")
+    if raw is None:
+        return int(MAX_MONGREL_KV_BLOB_BYTES)
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError("MONGRELKV_MAX_BLOB_BYTES must be a positive base-10 integer byte count")
+    parsed = int(raw)
+    if parsed <= 0 or parsed > HARD_MAX_MONGREL_KV_BLOB_BYTES:
+        raise ValueError(
+            f"MONGRELKV_MAX_BLOB_BYTES ({parsed}) must be in 1..={HARD_MAX_MONGREL_KV_BLOB_BYTES}"
+        )
+    return parsed
 MONGREL_KV_HEADER_FMT = "<4sHBBHHIHH"
 MONGREL_KV_HEADER_BYTES = struct.calcsize(MONGREL_KV_HEADER_FMT)  # 20
 MONGREL_KV_LAYER_DESC_FMT = "<HHBBIIII"
@@ -287,15 +312,21 @@ def encode_mongrel_kv_v1(
         out.extend(v_data)
         out.extend(k_scales)
         out.extend(v_scales)
-        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
-            raise ValueError(f"MongrelKV encoded blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
+        max_blob = resolve_max_blob_bytes()
+        if len(out) > max_blob:
+            raise ValueError(
+                f"MongrelKV encoded blob exceeds {max_blob} bytes (set MONGRELKV_MAX_BLOB_BYTES to override)"
+            )
     return bytes(out)
 
 
 def decode_mongrel_kv_v1(blob: bytes) -> Dict[str, Any]:
     """Decode and validate an `MongrelKV` v1 binary payload into float32 numpy arrays."""
-    if len(blob) > MAX_MONGREL_KV_BLOB_BYTES:
-        raise ValueError(f"MongrelKV blob length {len(blob)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
+    max_blob = resolve_max_blob_bytes()
+    if len(blob) > max_blob:
+        raise ValueError(
+            f"MongrelKV blob length {len(blob)} exceeds {max_blob} bytes (set MONGRELKV_MAX_BLOB_BYTES to override)"
+        )
     if len(blob) < MONGREL_KV_HEADER_BYTES:
         raise ValueError("MongrelKV blob truncated before header")
     magic, ver, scope_id, quant_id, gs, n_kv_heads, n_tokens, n_layers, flags = struct.unpack_from(
@@ -452,15 +483,21 @@ def encode_mongrel_kv_v2(
         out.extend(v_data)
         out.extend(k_scales)
         out.extend(v_scales)
-        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
-            raise ValueError(f"MongrelKV v2 encoded blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
+        max_blob = resolve_max_blob_bytes()
+        if len(out) > max_blob:
+            raise ValueError(
+                f"MongrelKV v2 encoded blob exceeds {max_blob} bytes (set MONGRELKV_MAX_BLOB_BYTES to override)"
+            )
     return bytes(out)
 
 
 def decode_mongrel_kv_v2(blob: bytes) -> Dict[str, Any]:
     """Decode and validate an `MongrelKV` v2 mixed-precision binary payload."""
-    if len(blob) > MAX_MONGREL_KV_BLOB_BYTES:
-        raise ValueError(f"MongrelKV v2 blob length {len(blob)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
+    max_blob = resolve_max_blob_bytes()
+    if len(blob) > max_blob:
+        raise ValueError(
+            f"MongrelKV v2 blob length {len(blob)} exceeds {max_blob} bytes (set MONGRELKV_MAX_BLOB_BYTES to override)"
+        )
     if len(blob) < MONGREL_KV_HEADER_BYTES:
         raise ValueError("MongrelKV v2 blob truncated before header")
     magic, ver, scope_id, quant_id, gs, n_kv_heads, n_tokens, n_layers, flags = struct.unpack_from(
@@ -554,8 +591,11 @@ def decode_mongrel_kv_v2(blob: bytes) -> Dict[str, Any]:
 
 def decode_mongrel_kv(blob: bytes) -> Dict[str, Any]:
     """Decode an `MongrelKV` v1 or v2 binary payload by inspecting its header version."""
-    if len(blob) > MAX_MONGREL_KV_BLOB_BYTES:
-        raise ValueError(f"MongrelKV blob length {len(blob)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes")
+    max_blob = resolve_max_blob_bytes()
+    if len(blob) > max_blob:
+        raise ValueError(
+            f"MongrelKV blob length {len(blob)} exceeds {max_blob} bytes (set MONGRELKV_MAX_BLOB_BYTES to override)"
+        )
     if len(blob) < MONGREL_KV_HEADER_BYTES:
         raise ValueError("MongrelKV blob truncated before header")
     magic, ver = struct.unpack_from("<4sH", blob, 0)
