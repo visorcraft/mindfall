@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{MindfallError, Result};
+use crate::model_family::ModelFamily;
 
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 pub const GGUF_HEADER_READ_CAP: usize = 64 * 1024 * 1024;
@@ -53,6 +54,12 @@ pub struct StampedMindfallGgufContract {
     pub embedder_file: Option<String>,
     pub embedder_sha256: Option<String>,
     pub family_contract_json: Option<String>,
+    /// GGUF `general.architecture`, when present.
+    pub architecture: Option<String>,
+    /// GGUF `general.name`, when present.
+    pub general_name: Option<String>,
+    /// Family resolved from GGUF architecture/name metadata, when present.
+    pub resolved_family: Option<String>,
 }
 
 /// Fast sidecar cache identity `(size, mtime_ns, inode)` to avoid re-hashing
@@ -541,6 +548,8 @@ struct ParsedGgufShardHeader {
     split_no: Option<u64>,
     split_count: Option<u64>,
     mf_kv: BTreeMap<String, GgufVal>,
+    architecture: Option<String>,
+    general_name: Option<String>,
     file: File,
 }
 
@@ -586,6 +595,8 @@ fn parse_gguf_shard_header(path: &Path, collect_mf_kv: bool) -> Result<ParsedGgu
     let mut split_no: Option<u64> = None;
     let mut split_count: Option<u64> = None;
     let mut mf_kv: BTreeMap<String, GgufVal> = BTreeMap::new();
+    let mut architecture: Option<String> = None;
+    let mut general_name: Option<String> = None;
     for _ in 0..n_kv {
         let key_bytes = read_str_bytes(&head, &mut pos, Some(GGUF_MAX_KEY_BYTES))?;
         let key = String::from_utf8_lossy(key_bytes).into_owned();
@@ -593,7 +604,13 @@ fn parse_gguf_shard_header(path: &Path, collect_mf_kv: bool) -> Result<ParsedGgu
         let is_mf = collect_mf_kv && key.starts_with("mindfall.");
         let is_align = key == "general.alignment";
         let is_split = key == "split.no" || key == "split.count";
-        let val = read_value(&head, &mut pos, vtype, is_mf || is_align || is_split)?;
+        let is_family_meta = key == "general.architecture" || key == "general.name";
+        let val = read_value(
+            &head,
+            &mut pos,
+            vtype,
+            is_mf || is_align || is_split || is_family_meta,
+        )?;
         if is_align {
             if let GgufVal::Uint(a) = val {
                 if a > 0 {
@@ -618,6 +635,39 @@ fn parse_gguf_shard_header(path: &Path, collect_mf_kv: bool) -> Result<ParsedGgu
                         "invalid non-unsigned split.count metadata in {}",
                         path.display()
                     )));
+                }
+            }
+        } else if key == "general.architecture" {
+            match val {
+                GgufVal::Str(s) if !s.trim().is_empty() => {
+                    if architecture.is_some() {
+                        return Err(MindfallError::Validation(
+                            "duplicate general.architecture metadata in GGUF header".into(),
+                        ));
+                    }
+                    architecture = Some(s);
+                }
+                _ => {
+                    return Err(MindfallError::Validation(
+                        "general.architecture must be a non-empty string".into(),
+                    ));
+                }
+            }
+        } else if key == "general.name" {
+            match val {
+                GgufVal::Str(s) if !s.trim().is_empty() => {
+                    if general_name.is_some() {
+                        return Err(MindfallError::Validation(
+                            "duplicate general.name metadata in GGUF header".into(),
+                        ));
+                    }
+                    general_name = Some(s);
+                }
+                GgufVal::Str(_) => {}
+                _ => {
+                    return Err(MindfallError::Validation(
+                        "general.name must be a string".into(),
+                    ));
                 }
             }
         } else if is_mf && mf_kv.insert(key.clone(), val).is_some() {
@@ -663,6 +713,8 @@ fn parse_gguf_shard_header(path: &Path, collect_mf_kv: bool) -> Result<ParsedGgu
         split_no,
         split_count,
         mf_kv,
+        architecture,
+        general_name,
         file: fh,
     })
 }
@@ -879,6 +931,20 @@ pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufC
         }
     };
 
+    let architecture = parsed.architecture.clone();
+    let general_name = parsed.general_name.clone();
+    let resolved_family = match (architecture.as_deref(), general_name.as_deref()) {
+        (Some(arch), name) => Some(
+            ModelFamily::from_gguf_metadata(Some(arch), name)?
+                .as_str()
+                .to_string(),
+        ),
+        (None, Some(name)) => ModelFamily::from_model_name(name)
+            .ok()
+            .map(|family| family.as_str().to_string()),
+        (None, None) => None,
+    };
+
     let family_contract_json = match mf_kv.get("mindfall.family_contract_json") {
         None => None,
         Some(GgufVal::Str(raw)) => {
@@ -982,6 +1048,9 @@ pub fn verify_mindfall_gguf_contract(path: &Path) -> Result<StampedMindfallGgufC
         embedder_file,
         embedder_sha256,
         family_contract_json,
+        architecture,
+        general_name,
+        resolved_family,
     })
 }
 
@@ -997,6 +1066,16 @@ mod tests {
     }
 
     fn build_synthetic_gguf(stamped: bool, mode: &str, bad_embedder: bool) -> Vec<u8> {
+        build_synthetic_gguf_with_meta(stamped, mode, bad_embedder, "gemma4", None)
+    }
+
+    fn build_synthetic_gguf_with_meta(
+        stamped: bool,
+        mode: &str,
+        bad_embedder: bool,
+        architecture: &str,
+        general_name: Option<&str>,
+    ) -> Vec<u8> {
         let payload = vec![0x5Au8; 64];
         let mut tensor_tbl = Vec::new();
         push_str(&mut tensor_tbl, "blk.0.weight");
@@ -1021,8 +1100,16 @@ mod tests {
         let mut e0 = Vec::new();
         push_str(&mut e0, "general.architecture");
         e0.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
-        push_str(&mut e0, "gemma4");
+        push_str(&mut e0, architecture);
         kv_entries.push(e0);
+
+        if let Some(name) = general_name {
+            let mut e_name = Vec::new();
+            push_str(&mut e_name, "general.name");
+            e_name.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
+            push_str(&mut e_name, name);
+            kv_entries.push(e_name);
+        }
 
         if stamped {
             let mut e1 = Vec::new();
@@ -1104,6 +1191,8 @@ mod tests {
         let contract = verify_mindfall_gguf_contract(&valid_p).unwrap();
         assert!(contract.enabled);
         assert_eq!(contract.mode, "mongrel_kv_v2");
+        assert_eq!(contract.architecture.as_deref(), Some("gemma4"));
+        assert_eq!(contract.resolved_family.as_deref(), Some("bolt"));
         assert_eq!(contract.kv_layers, vec![5, 11, 17, 23]);
         assert_eq!(
             contract.embedder_file.as_deref(),
@@ -1334,5 +1423,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(miss_err.contains("missing split GGUF shard"), "{miss_err}");
+    }
+
+    #[test]
+    fn gguf_metadata_recognizes_muse_glimmer_and_fails_closed_on_unknown_arch() {
+        let tmp = TempDir::new().unwrap();
+        let muse_p = tmp.path().join("muse.gguf");
+        fs::write(
+            &muse_p,
+            build_synthetic_gguf_with_meta(
+                true,
+                "mongrel_kv_v2",
+                false,
+                "muse-glimmer",
+                Some("Muse-Glimmer-1.5-30B"),
+            ),
+        )
+        .unwrap();
+        let muse = verify_mindfall_gguf_contract(&muse_p).unwrap();
+        assert_eq!(muse.architecture.as_deref(), Some("muse-glimmer"));
+        assert_eq!(muse.general_name.as_deref(), Some("Muse-Glimmer-1.5-30B"));
+        assert_eq!(muse.resolved_family.as_deref(), Some("muse"));
+
+        let unknown_p = tmp.path().join("unknown.gguf");
+        fs::write(
+            &unknown_p,
+            build_synthetic_gguf_with_meta(true, "mongrel_kv_v2", false, "unknown_arch", None),
+        )
+        .unwrap();
+        let err = verify_mindfall_gguf_contract(&unknown_p).unwrap_err();
+        assert!(err.to_string().contains("unknown architecture"));
     }
 }

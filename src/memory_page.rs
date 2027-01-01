@@ -13362,6 +13362,87 @@ mod hybrid_composite_tests {
     }
 
     #[test]
+    fn mongrel_kv_generic_global_scope8_muse_glimmer_13_nope_layers() {
+        use crate::model_family::{
+            ModelFamily, MUSE_GLOBAL_LAYER_IDS, MUSE_HEAD_DIM, MUSE_MONGREL_KV_SCOPE_ID,
+            MUSE_N_KV_HEADS,
+        };
+
+        assert_eq!(scope_to_wire_id(MongrelKvScope::GenericGlobal), 8);
+        assert_eq!(MUSE_MONGREL_KV_SCOPE_ID, 8);
+        assert_eq!(MUSE_GLOBAL_LAYER_IDS.len(), 13);
+
+        let n_tokens = 2u32;
+        let build_layer = |lid: u16| -> MongrelKvLayerBlob {
+            let n_el = (n_tokens as usize) * (MUSE_N_KV_HEADS as usize) * (MUSE_HEAD_DIM as usize);
+            let k_vals: Vec<f32> = (0..n_el)
+                .map(|i| (((i + lid as usize * 5) % 13) as f32 - 6.0) * 0.125)
+                .collect();
+            let v_vals: Vec<f32> = (0..n_el)
+                .map(|i| (((i + lid as usize * 7) % 11) as f32 - 5.0) * 0.0625)
+                .collect();
+            let (k_data, k_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&k_vals, KvQuantKind::Int8Group32).unwrap();
+            let (v_data, v_scales_f16) =
+                quantize_tensor_to_mongrel_kv(&v_vals, KvQuantKind::Int8Group32).unwrap();
+            MongrelKvLayerBlob {
+                layer_id: lid,
+                head_dim: MUSE_HEAD_DIM,
+                is_global: true,
+                quant: None,
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            }
+        };
+
+        let blob = MongrelKvPageBlob {
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Int8Group32,
+            group_size: 32,
+            n_tokens,
+            n_kv_heads: MUSE_N_KV_HEADS,
+            is_mixed_v2: false,
+            layers: MUSE_GLOBAL_LAYER_IDS
+                .iter()
+                .copied()
+                .map(build_layer)
+                .collect(),
+        };
+        let wire = encode_mongrel_kv_blob(&blob).unwrap();
+        assert_eq!(wire[6], 8);
+        assert_eq!(decode_mongrel_kv_blob(&wire).unwrap(), blob);
+        let meta = inspect_mongrel_kv_metadata(&wire).unwrap();
+        assert_eq!(meta.scope, MongrelKvScope::GenericGlobal);
+        assert_eq!(meta.n_kv_heads, MUSE_N_KV_HEADS);
+        assert_eq!(meta.n_layers, 13);
+        assert_eq!(meta.layer_head_dims, vec![MUSE_HEAD_DIM; 13]);
+        let layer_ids: Vec<u16> = meta.layer_quants.iter().map(|&(lid, _)| lid).collect();
+        assert_eq!(layer_ids, MUSE_GLOBAL_LAYER_IDS);
+        ModelFamily::Muse
+            .validate_mongrel_kv_page(
+                meta.scope,
+                meta.n_kv_heads,
+                &layer_ids,
+                &meta.layer_head_dims,
+            )
+            .unwrap();
+        validate_mongrel_kv_wire_finite(&wire).unwrap();
+
+        let mut bolt_scope = blob.clone();
+        bolt_scope.scope = MongrelKvScope::Fa5To23GlobalOnly;
+        assert!(ModelFamily::Muse
+            .validate_mongrel_kv_page(
+                bolt_scope.scope,
+                bolt_scope.n_kv_heads,
+                &layer_ids,
+                &meta.layer_head_dims,
+            )
+            .is_err());
+    }
+
+    #[test]
     fn generic_mla_scope9_k_only_policy_and_session_roundtrip() {
         assert_eq!(scope_to_wire_id(MongrelKvScope::GenericMla), 9);
         assert_eq!(scope_from_wire_id(9).unwrap(), MongrelKvScope::GenericMla);

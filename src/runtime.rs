@@ -1012,7 +1012,7 @@ impl TriPiBackend {
         self.last_prompt_sha256.as_deref()
     }
 
-    /// Bolt `MKKV` staging is permitted only on the Bolt family; Cascade 3 and
+    /// MongrelKV staging is permitted on Bolt and Muse; Cascade 3 and
     /// Qwen4 never stage `MKKV` pages or POST `/v1/mongrelkv`.
     fn allows_mongrel_kv_staging(&self) -> bool {
         match self.discovered_arch.as_deref() {
@@ -1024,11 +1024,19 @@ impl TriPiBackend {
     }
 
     /// Chat stop sequences derived from the family registry: Bolt keeps its
-    /// byte-for-byte list, Cascade 3 and Qwen4 start from the contract `stop`.
+    /// byte-for-byte list, Muse uses Glimmer stops, Cascade 3 and Qwen4 start
+    /// from the contract `stop`.
     fn chat_stop_sequences(&self) -> Vec<String> {
         match self.family_contract.as_deref() {
             Some(contract) => contract.stop_sequences().to_vec(),
-            None => ModelFamily::bolt_chat_stop_sequences(),
+            None => match self
+                .discovered_arch
+                .as_deref()
+                .and_then(|arch| ModelFamily::from_arch(arch).ok())
+            {
+                Some(ModelFamily::Muse) => ModelFamily::muse_chat_stop_sequences(),
+                _ => ModelFamily::bolt_chat_stop_sequences(),
+            },
         }
     }
 
@@ -1816,6 +1824,12 @@ impl TriPiBackend {
                         &self.base_chat_messages,
                         &self.inline_assistant_turn,
                     );
+                    let inline_stop =
+                        if matches!(ModelFamily::from_arch(arch).ok(), Some(ModelFamily::Muse)) {
+                            ModelFamily::muse_inline_completions_stop_sequences()
+                        } else {
+                            ModelFamily::bolt_inline_completions_stop_sequences()
+                        };
                     let mut obj = serde_json::json!({
                         "prompt": inline_prompt,
                         "max_tokens": effective_max_tokens,
@@ -1824,12 +1838,7 @@ impl TriPiBackend {
                         "enable_thinking": false,
                         "pin_prefix": self.config.pin_prefix,
                         "conversation_id": self.session_conversation_id,
-                        "stop": [
-                            "</mem_query>",
-                            "<turn|>",
-                            "<eos>",
-                            "<|im_end|>"
-                        ]
+                        "stop": inline_stop
                     });
                     if let Some(rp) = self.config.repeat_penalty {
                         obj["repeat_penalty"] = serde_json::json!(rp);
@@ -2389,7 +2398,13 @@ fn render_arch_inline_prompt(
     inline_assistant_turn: &str,
 ) -> String {
     let mut out = String::new();
-    match arch {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "muse-glimmer" | "muse_glimmer" => {
+            return crate::model_family::render_muse_inline_prompt(
+                base_messages,
+                inline_assistant_turn,
+            );
+        }
         "gemma4" | "gemma3n" => {
             for (role, content) in base_messages {
                 let mapped = match role.as_str() {
@@ -2447,6 +2462,8 @@ fn is_supported_inline_arch(arch: &str) -> bool {
             | "qwen3"
             | "qwen3.5"
             | "chatml"
+            | "muse-glimmer"
+            | "muse_glimmer"
     )
 }
 
@@ -3038,6 +3055,18 @@ impl LlamaBackend for TriPiBackend {
             return Err(MindfallError::Validation(
                 "PreparedKvPage has empty raw_mongrel_kv_bytes; cannot inject over HTTP".into(),
             ));
+        }
+        if let Some(arch) = self.discovered_arch.as_deref() {
+            if matches!(ModelFamily::from_arch(arch).ok(), Some(ModelFamily::Muse)) {
+                let meta = crate::memory_page::inspect_mongrel_kv_metadata(raw)?;
+                let layer_ids: Vec<u16> = meta.layer_quants.iter().map(|&(lid, _)| lid).collect();
+                ModelFamily::Muse.validate_mongrel_kv_page(
+                    meta.scope,
+                    meta.n_kv_heads,
+                    &layer_ids,
+                    &meta.layer_head_dims,
+                )?;
+            }
         }
         let t_stage = std::time::Instant::now();
         self.confirmed_mongrel_kv_injected = false;
@@ -7475,12 +7504,56 @@ mod tests {
     fn inline_arch_allowlist_excludes_cascade_and_qwen4() {
         use super::is_supported_inline_arch;
         assert!(is_supported_inline_arch("gemma4"));
+        assert!(is_supported_inline_arch("muse-glimmer"));
+        assert!(is_supported_inline_arch("muse_glimmer"));
         for arch in ["qwen4exp", "qwen4", "nemotron_h", "nemotron_h_moe"] {
             assert!(
                 !is_supported_inline_arch(arch),
                 "arch '{arch}' must stay off the inline continuation allowlist"
             );
         }
+    }
+
+    #[test]
+    fn muse_inline_prompt_rendering_and_generic_global_route() {
+        use super::render_arch_inline_prompt;
+        use crate::kv_economics::MongrelKvScope;
+        use crate::model_family::{
+            render_muse_chat_prompt, ModelFamily, MUSE_GLOBAL_LAYER_IDS, MUSE_HEAD_DIM,
+            MUSE_MONGREL_KV_SCOPE_ID, MUSE_N_KV_HEADS,
+        };
+
+        let prompt =
+            render_muse_chat_prompt(&[("user".into(), "Recall the timeout".into())], true, false);
+        assert!(prompt.contains("<|begin_of_text|>"));
+        assert!(prompt.contains("<|start|>user<|message|>Recall the timeout<|eot|>"));
+        assert!(prompt.ends_with("<|start|>assistant"));
+
+        let inline = render_arch_inline_prompt(
+            "muse-glimmer",
+            &[("user".into(), "Recall the timeout".into())],
+            "partial answer",
+        );
+        assert!(inline.ends_with("<|start|>assistantpartial answer"));
+        assert!(!inline.contains("<|im_start|>"));
+
+        assert_eq!(MUSE_MONGREL_KV_SCOPE_ID, 8);
+        assert_eq!(
+            crate::memory_page::scope_to_wire_id(MongrelKvScope::GenericGlobal),
+            8
+        );
+        ModelFamily::Muse
+            .validate_mongrel_kv_page(
+                MongrelKvScope::GenericGlobal,
+                MUSE_N_KV_HEADS,
+                &MUSE_GLOBAL_LAYER_IDS,
+                &[MUSE_HEAD_DIM; 13],
+            )
+            .unwrap();
+        assert!(ModelFamily::from_arch("muse-glimmer")
+            .unwrap()
+            .allows_mongrel_kv_staging());
+        assert_eq!(super::hybrid_family_for_arch("muse-glimmer"), None);
     }
 
     #[test]

@@ -4715,7 +4715,7 @@ fn hybrid_family_for_contract(contract: &FamilyContract) -> Option<HybridFamily>
     match contract.family().ok()? {
         ModelFamily::Cascade3 => Some(HybridFamily::Cascade),
         ModelFamily::Qwen4 => Some(HybridFamily::Qwen4),
-        ModelFamily::Bolt => None,
+        ModelFamily::Bolt | ModelFamily::Muse => None,
     }
 }
 

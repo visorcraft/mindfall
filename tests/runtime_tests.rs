@@ -1102,6 +1102,11 @@ fn test_tripi_continuation_mode_inline_vs_fallback() {
             TriPiContinuationMode::ChatUserFallback,
             true,
         ),
+        (
+            r#"{"status":"ok","arch":"muse-glimmer"}"#,
+            TriPiContinuationMode::InlineCompletions,
+            false,
+        ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3827,6 +3832,48 @@ fn tier1_scip_compact_evidence_and_mongrel_kv_v2_backend_hook() {
     let _ = srv.join();
     assert_eq!(tripi.discovered_supports_mongrel_kv_v2(), Some(true));
     assert!(tripi.supports_mongrel_kv_v2());
+
+    // Muse Glimmer /health arch stages MongrelKV the same way Bolt does.
+    let listener_muse = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_muse = listener_muse.local_addr().unwrap().port();
+    let srv_muse = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener_muse.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let body = r#"{"status":"ok","model":"Muse-Glimmer-1.5-30B","arch":"muse-glimmer","supports_mongrel_kv_v2":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let mut tripi_muse = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port: port_muse,
+            model_name: String::new(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: None,
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        repeat_penalty: None,
+        effective_context_window: None,
+        extra_cli_args: Vec::new(),
+    });
+    tripi_muse.ensure_capabilities_discovered();
+    let _ = srv_muse.join();
+    assert_eq!(tripi_muse.discovered_arch(), Some("muse-glimmer"));
+    assert_eq!(tripi_muse.discovered_supports_mongrel_kv_v2(), Some(true));
+    assert!(tripi_muse.supports_mongrel_kv_v2());
 
     // (d) TriPiBackend::inject_mongrel_kv_page sends base64 payload once, verifies
     //     mongrel_kv_injected: true, and fails closed if server omits confirmation.
@@ -8511,6 +8558,12 @@ fn s3_bolt_mkkv_staging_and_stop_lists_are_unchanged() {
     assert!(ModelFamily::Bolt.allows_mongrel_kv_staging());
     assert!(!ModelFamily::Cascade3.allows_mongrel_kv_staging());
     assert!(!ModelFamily::Qwen4.allows_mongrel_kv_staging());
+    assert!(ModelFamily::Muse.allows_mongrel_kv_staging());
+    assert_eq!(
+        ModelFamily::from_arch("muse-glimmer").unwrap(),
+        ModelFamily::Muse
+    );
+    assert!(ModelFamily::from_arch("unknown_arch").is_err());
     // Bolt never gets a family-scoped hybrid-state route.
     assert_eq!(mindfall::runtime::hybrid_family_for_arch("gemma4"), None);
     assert_eq!(

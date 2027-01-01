@@ -1,11 +1,12 @@
 //! Model-family registry and serving-contract loader (S1).
 //!
 //! The registry owns architecture recognition and family-level request semantics.
-//! It does not duplicate tokenizer IDs and does not reimplement TriPi chat templates.
+//! Muse chat rendering matches TriPi `tripi_chat_render` for `muse-glimmer`.
 
 use std::path::Path;
 
 use crate::error::{MindfallError, Result};
+use crate::kv_economics::MongrelKvScope;
 
 /// Control-span stop sequence that every Approach 1 turn must keep.
 pub const MEM_QUERY_STOP: &str = "</mem_query>";
@@ -14,15 +15,34 @@ pub const MEM_QUERY_STOP: &str = "</mem_query>";
 pub const BOLT_INLINE_COMPLETIONS_STOP: [&str; 4] =
     ["</mem_query>", "<turn|>", "<eos>", "<|im_end|>"];
 
+/// Muse Glimmer 1.5 30B decoder depth.
+pub const MUSE_N_LAYERS: u16 = 52;
+/// Muse Glimmer grouped-query KV head count.
+pub const MUSE_N_KV_HEADS: u16 = 2;
+/// Muse Glimmer attention head dimension.
+pub const MUSE_HEAD_DIM: u16 = 128;
+/// Muse Glimmer global NoPE layers: `layer % 4 == 3` across 52 layers.
+pub const MUSE_GLOBAL_LAYER_IDS: [u16; 13] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51];
+/// MongrelKV `generic_global` wire scope used by Muse global NoPE pages.
+pub const MUSE_MONGREL_KV_SCOPE_ID: u8 = 8;
+
+/// Default Muse Glimmer system preamble used by TriPi when thinking is off.
+pub const MUSE_DEFAULT_SYSTEM_PREAMBLE: &str = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.";
+
+/// Muse recipient policy block appended to the system turn.
+pub const MUSE_RECIPIENT_POLICY: &str = "Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".";
+
 /// Supported Mindfall model families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelFamily {
-    /// Bolt E4B (`gemma4`) — the unchanged default edge model.
+    /// Bolt E4B (`gemma4`), the unchanged default edge model.
     Bolt,
     /// Cascade 3 (`nemotron_h`, `nemotron_h_moe`).
     Cascade3,
     /// Qwen4 (`qwen4exp`, HF `qwen4_moe`).
     Qwen4,
+    /// Muse Glimmer 1.5 30B (`muse-glimmer`).
+    Muse,
 }
 
 impl ModelFamily {
@@ -36,6 +56,7 @@ impl ModelFamily {
             "gemma4" => Ok(ModelFamily::Bolt),
             "nemotron_h" | "nemotron_h_moe" => Ok(ModelFamily::Cascade3),
             "qwen4exp" | "qwen4_moe" => Ok(ModelFamily::Qwen4),
+            "muse-glimmer" | "muse_glimmer" => Ok(ModelFamily::Muse),
             "qwen4" => Err(MindfallError::Validation(
                 "arch 'qwen4' is not a recognized Mindfall arch string; the Qwen4 backbone arch is 'qwen4exp' (or HF 'qwen4_moe')"
                     .to_string(),
@@ -46,14 +67,60 @@ impl ModelFamily {
         }
     }
 
+    /// Resolve a family from a served model name or GGUF filename.
+    ///
+    /// Muse Glimmer identifiers are accepted. Unknown names fail closed.
+    pub fn from_model_name(name: &str) -> Result<Self> {
+        let normalized = normalize_model_ident(name);
+        if normalized.contains("muse-glimmer") || normalized.contains("museglimmer") {
+            return Ok(ModelFamily::Muse);
+        }
+        Err(MindfallError::Validation(format!(
+            "unknown model name '{}'; failing closed",
+            name.trim()
+        )))
+    }
+
+    /// Resolve a family from GGUF `general.architecture` and optional `general.name`.
+    ///
+    /// Architecture is authoritative. When both fields resolve, they must agree.
+    /// Missing or unknown metadata fails closed.
+    pub fn from_gguf_metadata(architecture: Option<&str>, name: Option<&str>) -> Result<Self> {
+        match (
+            architecture.map(str::trim).filter(|s| !s.is_empty()),
+            name.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(arch), Some(model_name)) => {
+                let family = Self::from_arch(arch)?;
+                if let Ok(named) = Self::from_model_name(model_name) {
+                    if named != family {
+                        return Err(MindfallError::Validation(format!(
+                            "GGUF architecture '{arch}' maps to family '{}' but general.name '{model_name}' maps to '{}'",
+                            family.as_str(),
+                            named.as_str()
+                        )));
+                    }
+                }
+                Ok(family)
+            }
+            (Some(arch), None) => Self::from_arch(arch),
+            (None, Some(model_name)) => Self::from_model_name(model_name),
+            (None, None) => Err(MindfallError::Validation(
+                "GGUF metadata is missing general.architecture and general.name; failing closed"
+                    .into(),
+            )),
+        }
+    }
+
     /// Resolve a family from the serving-contract `family` field.
     pub fn from_contract_family(family: &str) -> Result<Self> {
         match family.trim() {
             "bolt" => Ok(ModelFamily::Bolt),
             "cascade3" => Ok(ModelFamily::Cascade3),
             "qwen4" => Ok(ModelFamily::Qwen4),
+            "muse" => Ok(ModelFamily::Muse),
             other => Err(MindfallError::Validation(format!(
-                "unknown family-contract family '{other}' (expected bolt, cascade3, or qwen4)"
+                "unknown family-contract family '{other}' (expected bolt, cascade3, qwen4, or muse)"
             ))),
         }
     }
@@ -64,6 +131,7 @@ impl ModelFamily {
             ModelFamily::Bolt => "bolt",
             ModelFamily::Cascade3 => "cascade3",
             ModelFamily::Qwen4 => "qwen4",
+            ModelFamily::Muse => "muse",
         }
     }
 
@@ -73,17 +141,75 @@ impl ModelFamily {
             ModelFamily::Bolt => &["gemma4"],
             ModelFamily::Cascade3 => &["nemotron_h", "nemotron_h_moe"],
             ModelFamily::Qwen4 => &["qwen4exp", "qwen4_moe"],
+            ModelFamily::Muse => &["muse-glimmer", "muse_glimmer"],
         }
     }
 
     /// Whether a turn on this family requires `--family-contract`.
     pub fn requires_family_contract(&self) -> bool {
-        !matches!(self, ModelFamily::Bolt)
+        matches!(self, ModelFamily::Cascade3 | ModelFamily::Qwen4)
     }
 
-    /// Whether Bolt MongrelKV v1/v2 staging is permitted on this family.
+    /// Whether MongrelKV v1/v2 staging is permitted on this family.
     pub fn allows_mongrel_kv_staging(&self) -> bool {
-        matches!(self, ModelFamily::Bolt)
+        matches!(self, ModelFamily::Bolt | ModelFamily::Muse)
+    }
+
+    /// Family-owned MongrelKV scope, if the family uses a single canonical scope.
+    pub fn mongrel_kv_scope(&self) -> Option<MongrelKvScope> {
+        match self {
+            ModelFamily::Muse => Some(MongrelKvScope::GenericGlobal),
+            ModelFamily::Bolt | ModelFamily::Cascade3 | ModelFamily::Qwen4 => None,
+        }
+    }
+
+    /// Canonical Muse global NoPE layer IDs (`layer % 4 == 3` over 52 layers).
+    pub fn muse_global_layer_ids() -> &'static [u16] {
+        &MUSE_GLOBAL_LAYER_IDS
+    }
+
+    /// Validate that a MongrelKV page matches this family's staging geometry.
+    pub fn validate_mongrel_kv_page(
+        &self,
+        scope: MongrelKvScope,
+        n_kv_heads: u16,
+        layer_ids: &[u16],
+        head_dims: &[u16],
+    ) -> Result<()> {
+        match self {
+            ModelFamily::Muse => {
+                if scope != MongrelKvScope::GenericGlobal {
+                    return Err(MindfallError::Validation(format!(
+                        "Muse MongrelKV pages require scope_id={MUSE_MONGREL_KV_SCOPE_ID} (generic_global); got '{}'",
+                        scope.as_str()
+                    )));
+                }
+                if n_kv_heads != MUSE_N_KV_HEADS {
+                    return Err(MindfallError::Validation(format!(
+                        "Muse MongrelKV n_kv_heads must be {MUSE_N_KV_HEADS}; got {n_kv_heads}"
+                    )));
+                }
+                if layer_ids != MUSE_GLOBAL_LAYER_IDS {
+                    return Err(MindfallError::Validation(format!(
+                        "Muse MongrelKV generic_global layers must be {:?}; got {layer_ids:?}",
+                        MUSE_GLOBAL_LAYER_IDS
+                    )));
+                }
+                if head_dims.len() != layer_ids.len()
+                    || head_dims.iter().any(|&hd| hd != MUSE_HEAD_DIM)
+                {
+                    return Err(MindfallError::Validation(format!(
+                        "Muse MongrelKV head_dim must be {MUSE_HEAD_DIM} on every global layer"
+                    )));
+                }
+                Ok(())
+            }
+            ModelFamily::Bolt => Ok(()),
+            ModelFamily::Cascade3 | ModelFamily::Qwen4 => Err(MindfallError::Validation(format!(
+                "family '{}' does not stage MongrelKV pages",
+                self.as_str()
+            ))),
+        }
     }
 
     /// Bolt chat stop list, preserved byte-for-byte.
@@ -98,6 +224,88 @@ impl ModelFamily {
             .map(|s| (*s).to_string())
             .collect()
     }
+
+    /// Muse chat stop list. Always includes `</mem_query>`.
+    pub fn muse_chat_stop_sequences() -> Vec<String> {
+        vec![
+            MEM_QUERY_STOP.to_string(),
+            "<|eot|>".to_string(),
+            "<|end_of_text|>".to_string(),
+        ]
+    }
+
+    /// Muse inline `/v1/completions` stop list.
+    pub fn muse_inline_completions_stop_sequences() -> Vec<String> {
+        Self::muse_chat_stop_sequences()
+    }
+}
+
+fn normalize_model_ident(name: &str) -> String {
+    name.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c == '_' || c == ' ' { '-' } else { c })
+        .collect()
+}
+
+/// Render a Muse Glimmer chat prompt matching TriPi `tripi_chat_render`.
+///
+/// Mindfall serving keeps thinking off (`Reasoning strength: 8.`).
+pub fn render_muse_chat_prompt(
+    messages: &[(String, String)],
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+) -> String {
+    let mut out = String::new();
+    out.push_str("<|begin_of_text|><|start|>system<|message|>");
+    out.push_str(MUSE_DEFAULT_SYSTEM_PREAMBLE);
+    let has_sys0 = messages
+        .first()
+        .is_some_and(|(role, _)| role == "system" || role == "developer");
+    if has_sys0 {
+        if let Some((_, content)) = messages.first() {
+            if !content.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(content);
+            }
+        }
+    }
+    if enable_thinking {
+        out.push_str("\n\nReasoning strength: 512.");
+    } else {
+        out.push_str("\n\nReasoning strength: 8.");
+    }
+    out.push_str("\n\n");
+    out.push_str(MUSE_RECIPIENT_POLICY);
+    out.push_str("<|eot|>");
+    let start = if has_sys0 { 1 } else { 0 };
+    for (role, content) in messages.iter().skip(start) {
+        if role == "assistant" {
+            out.push_str("<|start|>assistant to=user<|message|>");
+            out.push_str(content);
+            out.push_str("<|eot|>");
+        } else {
+            out.push_str("<|start|>");
+            out.push_str(role);
+            out.push_str("<|message|>");
+            out.push_str(content);
+            out.push_str("<|eot|>");
+        }
+    }
+    if add_generation_prompt {
+        out.push_str("<|start|>assistant");
+    }
+    out
+}
+
+/// Render a Muse inline assistant continuation prompt for mid-turn `<mem_result>` injection.
+pub fn render_muse_inline_prompt(
+    base_messages: &[(String, String)],
+    inline_assistant_turn: &str,
+) -> String {
+    let mut out = render_muse_chat_prompt(base_messages, true, false);
+    out.push_str(inline_assistant_turn);
+    out
 }
 
 /// One recorded prompt-matrix row of the serving contract.
@@ -114,7 +322,7 @@ pub struct PromptMatrixEntry {
 /// Recorded live TriPi serving contract for one family (`--family-contract`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct FamilyContract {
-    /// Family label (`bolt`, `cascade3`, `qwen4`).
+    /// Family label (`bolt`, `cascade3`, `qwen4`, `muse`).
     pub family: String,
     /// Served architecture string.
     pub arch: String,
@@ -349,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_recognizes_bolt_cascade_and_qwen4_archs() {
+    fn registry_recognizes_bolt_cascade_qwen4_and_muse_archs() {
         assert_eq!(ModelFamily::from_arch("gemma4").unwrap(), ModelFamily::Bolt);
         assert_eq!(
             ModelFamily::from_arch("nemotron_h").unwrap(),
@@ -367,24 +575,212 @@ mod tests {
             ModelFamily::from_arch("qwen4_moe").unwrap(),
             ModelFamily::Qwen4
         );
+        assert_eq!(
+            ModelFamily::from_arch("muse-glimmer").unwrap(),
+            ModelFamily::Muse
+        );
+        assert_eq!(
+            ModelFamily::from_arch("muse_glimmer").unwrap(),
+            ModelFamily::Muse
+        );
+        assert_eq!(
+            ModelFamily::from_arch("  MUSE-GLIMMER  ").unwrap(),
+            ModelFamily::Muse
+        );
         assert!(!ModelFamily::Bolt.requires_family_contract());
         assert!(ModelFamily::Cascade3.requires_family_contract());
         assert!(ModelFamily::Qwen4.requires_family_contract());
+        assert!(!ModelFamily::Muse.requires_family_contract());
         assert!(ModelFamily::Bolt.allows_mongrel_kv_staging());
         assert!(!ModelFamily::Cascade3.allows_mongrel_kv_staging());
         assert!(!ModelFamily::Qwen4.allows_mongrel_kv_staging());
+        assert!(ModelFamily::Muse.allows_mongrel_kv_staging());
+        assert_eq!(
+            ModelFamily::Muse.mongrel_kv_scope(),
+            Some(crate::kv_economics::MongrelKvScope::GenericGlobal)
+        );
+        assert_eq!(MUSE_MONGREL_KV_SCOPE_ID, 8);
+        assert_eq!(ModelFamily::muse_global_layer_ids().len(), 13);
+        assert_eq!(
+            ModelFamily::muse_global_layer_ids(),
+            &[3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]
+        );
+        for (i, &lid) in ModelFamily::muse_global_layer_ids().iter().enumerate() {
+            assert_eq!(lid, (i as u16) * 4 + 3);
+            assert!(lid < MUSE_N_LAYERS);
+        }
+    }
+
+    #[test]
+    fn registry_detects_muse_glimmer_model_names_and_gguf_metadata() {
+        for name in [
+            "Muse-Glimmer-1.5-30B",
+            "muse-glimmer-1.5",
+            "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            "muse_glimmer",
+            "Muse Glimmer 1.5 30B",
+        ] {
+            assert_eq!(
+                ModelFamily::from_model_name(name).unwrap(),
+                ModelFamily::Muse,
+                "model name '{name}' must resolve to Muse"
+            );
+        }
+        assert_eq!(
+            ModelFamily::from_gguf_metadata(Some("muse-glimmer"), Some("Muse-Glimmer-1.5-30B"))
+                .unwrap(),
+            ModelFamily::Muse
+        );
+        assert_eq!(
+            ModelFamily::from_gguf_metadata(Some("muse_glimmer"), None).unwrap(),
+            ModelFamily::Muse
+        );
+        assert_eq!(
+            ModelFamily::from_contract_family("muse").unwrap(),
+            ModelFamily::Muse
+        );
+        assert_eq!(ModelFamily::Muse.as_str(), "muse");
+        assert_eq!(
+            ModelFamily::Muse.arch_strings(),
+            &["muse-glimmer", "muse_glimmer"]
+        );
+    }
+
+    #[test]
+    fn muse_generic_global_page_geometry_is_accepted_and_mismatches_fail_closed() {
+        let lids = ModelFamily::muse_global_layer_ids();
+        let dims = vec![MUSE_HEAD_DIM; lids.len()];
+        ModelFamily::Muse
+            .validate_mongrel_kv_page(
+                crate::kv_economics::MongrelKvScope::GenericGlobal,
+                MUSE_N_KV_HEADS,
+                lids,
+                &dims,
+            )
+            .unwrap();
+        assert!(ModelFamily::Muse
+            .validate_mongrel_kv_page(
+                crate::kv_economics::MongrelKvScope::Fa5To23GlobalOnly,
+                MUSE_N_KV_HEADS,
+                lids,
+                &dims,
+            )
+            .is_err());
+        assert!(ModelFamily::Muse
+            .validate_mongrel_kv_page(
+                crate::kv_economics::MongrelKvScope::GenericGlobal,
+                4,
+                lids,
+                &dims,
+            )
+            .is_err());
+        let mut bad_lids = lids.to_vec();
+        bad_lids.pop();
+        let bad_dims = vec![MUSE_HEAD_DIM; bad_lids.len()];
+        assert!(ModelFamily::Muse
+            .validate_mongrel_kv_page(
+                crate::kv_economics::MongrelKvScope::GenericGlobal,
+                MUSE_N_KV_HEADS,
+                &bad_lids,
+                &bad_dims,
+            )
+            .is_err());
+        let wrong_dims = vec![256u16; lids.len()];
+        assert!(ModelFamily::Muse
+            .validate_mongrel_kv_page(
+                crate::kv_economics::MongrelKvScope::GenericGlobal,
+                MUSE_N_KV_HEADS,
+                lids,
+                &wrong_dims,
+            )
+            .is_err());
+        assert!(ModelFamily::Cascade3
+            .validate_mongrel_kv_page(
+                crate::kv_economics::MongrelKvScope::GenericGlobal,
+                MUSE_N_KV_HEADS,
+                lids,
+                &dims,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn muse_chat_prompt_rendering_matches_tripi_thinking_off_tokens() {
+        let rendered = render_muse_chat_prompt(
+            &[("user".into(), "What is the timeout?".into())],
+            true,
+            false,
+        );
+        assert!(rendered.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+        assert!(rendered.contains(MUSE_DEFAULT_SYSTEM_PREAMBLE));
+        assert!(rendered.contains("Reasoning strength: 8."));
+        assert!(!rendered.contains("Reasoning strength: 512."));
+        assert!(rendered.contains(MUSE_RECIPIENT_POLICY));
+        assert!(rendered.contains("<|start|>user<|message|>What is the timeout?<|eot|>"));
+        assert!(rendered.ends_with("<|start|>assistant"));
+        assert!(!rendered.contains("<|im_start|>"));
+        assert!(!rendered.contains("<|turn>"));
+
+        let with_system = render_muse_chat_prompt(
+            &[
+                ("system".into(), "Answer briefly.".into()),
+                ("user".into(), "Hi".into()),
+                ("assistant".into(), "Hello.".into()),
+                ("user".into(), "Again?".into()),
+            ],
+            true,
+            false,
+        );
+        assert!(with_system.contains("Answer briefly."));
+        assert!(with_system.contains("<|start|>assistant to=user<|message|>Hello.<|eot|>"));
+        assert!(with_system.ends_with("<|start|>assistant"));
+
+        let inline = render_muse_inline_prompt(
+            &[("user".into(), "Need memory".into())],
+            "partial<mem_result id=\"1\">fact</mem_result>",
+        );
+        assert!(inline.ends_with("<|start|>assistantpartial<mem_result id=\"1\">fact</mem_result>"));
+        assert_eq!(
+            ModelFamily::muse_chat_stop_sequences(),
+            vec![
+                "</mem_query>".to_string(),
+                "<|eot|>".to_string(),
+                "<|end_of_text|>".to_string()
+            ]
+        );
     }
 
     #[test]
     fn registry_rejects_qwen4_arch_string_and_unknown_archs() {
         let err = ModelFamily::from_arch("qwen4").unwrap_err();
         assert!(err.to_string().contains("qwen4exp"));
-        for arch in ["", "unknown_arch", "gemma3n", "llama3", "qwen3"] {
+        for arch in [
+            "",
+            "unknown_arch",
+            "gemma3n",
+            "llama3",
+            "qwen3",
+            "muse",
+            "glimmer",
+            "supermuse",
+        ] {
             assert!(
                 ModelFamily::from_arch(arch).is_err(),
                 "arch '{arch}' must fail closed"
             );
         }
+        for name in ["", "unknown-model", "llama-3", "museum-guide", "qwen4"] {
+            assert!(
+                ModelFamily::from_model_name(name).is_err(),
+                "model name '{name}' must fail closed"
+            );
+        }
+        assert!(ModelFamily::from_gguf_metadata(Some("unknown_arch"), None).is_err());
+        assert!(ModelFamily::from_gguf_metadata(None, None).is_err());
+        assert!(
+            ModelFamily::from_gguf_metadata(Some("gemma4"), Some("Muse-Glimmer-1.5-30B")).is_err()
+        );
+        assert!(ModelFamily::from_contract_family("muse-glimmer").is_err());
     }
 
     #[test]
@@ -421,6 +817,11 @@ mod tests {
             FamilyContract::from_json_str(&valid_contract_json("qwen4", "qwen4exp")).unwrap();
         assert_eq!(qwen.family().unwrap(), ModelFamily::Qwen4);
         assert_eq!(qwen.reasoning_effort(), None);
+
+        let muse =
+            FamilyContract::from_json_str(&valid_contract_json("muse", "muse-glimmer")).unwrap();
+        assert_eq!(muse.family().unwrap(), ModelFamily::Muse);
+        assert_eq!(muse.arch(), "muse-glimmer");
     }
 
     #[test]
