@@ -182,7 +182,18 @@ GGML_TYPE_BLOCK_GEOMETRY: Dict[int, Tuple[int, int]] = {
     34: (256, 54),  # TQ1_0
     35: (256, 66),  # TQ2_0
     39: (32, 17),   # MXFP4
+    40: (64, 36),   # NVFP4
+    41: (128, 18),  # Q1_0
+    42: (64, 18),   # Q2_0
+    43: (1, 1),     # F8_E4M3
+    143: (128, 28), # PTQ1_0
 }
+
+# GGUF architectures whose HF RMSNorm weights are zero-centered (`1 + w`), EXCEPT
+# direct multiplicative `ssm_norm` (`linear_attn.norm.weight`) and `layer_output_scale`.
+GGUF_ZERO_CENTERED_MIXED_ARCHES = frozenset(
+    {"qwen4exp", "qwen3next", "qwen35", "qwen35moe", "clef2"}
+)
 
 SAFETENSORS_DTYPE_SIZES: Dict[str, int] = {
     "BOOL": 1,
@@ -243,7 +254,8 @@ def _require_transformers():
 
 
 def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
-    """Exact IEEE-754 FP32 -> BF16 round-to-nearest-even (fail-closed on NaN/Inf)."""
+    """Exact IEEE-754 FP32 -> BF16 round-to-nearest-even (fail-closed on NaN/Inf, preserves 0D)."""
+    orig_shape = np.asarray(arr).shape
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
     if not np.all(np.isfinite(f32)):
         raise ValueError("Cannot convert non-finite float32 values to BF16")
@@ -254,17 +266,18 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     )
     if np.any((bf16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
         raise ValueError("BF16 conversion overflowed to non-finite value")
-    return np.ascontiguousarray(bf16, dtype="<u2")
+    return np.ascontiguousarray(bf16, dtype="<u2").reshape(orig_shape)
 
 
 def bf16_u16_to_f32(arr_u16: np.ndarray) -> np.ndarray:
-    """Decode little-endian BF16 `uint16` array to float32 (fail-closed on NaN/Inf)."""
+    """Decode little-endian BF16 `uint16` array to float32 (fail-closed on NaN/Inf, preserves 0D)."""
+    orig_shape = np.asarray(arr_u16).shape
     u16 = np.ascontiguousarray(arr_u16, dtype="<u2")
     u32 = (u16.astype(np.uint32)) << np.uint32(16)
     f32 = u32.view(np.float32)
     if not np.all(np.isfinite(f32)):
         raise ValueError("Decoded BF16 tensor contains non-finite values")
-    return f32
+    return f32.reshape(orig_shape)
 
 
 def encode_float_bytes(arr_f32: np.ndarray, target_dtype: str) -> bytes:
@@ -315,13 +328,6 @@ def _shape_numel(shape: Sequence[int]) -> int:
             raise ValueError(f"Invalid tensor dimension: {d!r}")
         total *= d
     return total
-
-
-def _squeezed_shape(shape: Sequence[int]) -> Tuple[int, ...]:
-    dims = list(shape)
-    while len(dims) > 1 and dims[-1] == 1:
-        dims.pop()
-    return tuple(dims)
 
 
 def _validate_sha256_hex(val: str, label: str) -> str:
@@ -763,11 +769,12 @@ _MOE_EXPERT_3D_PARAM_NAMES = frozenset(
 
 
 def is_moe_router_key(name: str) -> bool:
-    """Return True if `name` identifies an MoE router / expert-gate projection (never quantized).
+    """Return True if `name` identifies an MoE router / expert-gate projection or its child tensors.
 
-    Matches router module/parameter paths (`*.router`, `*.router.proj`, `*.router_proj`,
-    `*.router_gate`, `*.moe_router`, `*.mlp.gate`, `*.mlp.shared_expert_gate`, `ffn_gate_inp*`)
-    while strictly preserving SwiGLU/GeGLU `gate_proj`, `gate_up_proj`, and `ffn_gate*_exps` weights.
+    Matches any path segment containing `router` (e.g. `router`, `router_proj`, `moe_router_proj`)
+    or exact router/gate leaf names (`gate`, `shared_expert_gate`, `gate_inp`, `ffn_gate_inp*`)
+    anywhere in the path (catching descendants like `mlp.gate.e_score_correction_bias` and
+    `mlp.gate.norm.weight`), while preserving SwiGLU/GeGLU `gate_proj`, `gate_up_proj`, and `ffn_gate*_exps`.
     """
     parts = [p.lower() for p in name.split(".") if p]
     if not parts:
@@ -777,9 +784,9 @@ def is_moe_router_key(name: str) -> bool:
     if not parts:
         return False
     for seg in parts:
-        if seg == "router" or seg.startswith("router") or seg.endswith("_router"):
+        if "router" in seg or seg in _MOE_ROUTER_LEAF_NAMES:
             return True
-    return parts[-1] in _MOE_ROUTER_LEAF_NAMES
+    return False
 
 
 def is_moe_expert_3d_param_key(name: str) -> bool:
@@ -803,8 +810,11 @@ def is_moe_expert_3d_param_key(name: str) -> bool:
 _LAYER_SCALAR_RE = re.compile(
     r"(?:^|\.)(?:layer_scalar|layer_output_scale(?:\.weight)?)$", re.IGNORECASE
 )
+_DIRECT_MULT_MIXED_ARCH_RE = re.compile(
+    r"(?:^|\.)(?:ssm_norm|linear_attn\.norm)(?:\.weight)?$", re.IGNORECASE
+)
 _HC_NORM_KEY_RE = re.compile(
-    r"(?:^|\.)(?:hc_norm|hc_attn_norm|hc_ffn_norm|output_hc_norm)(?:\.weight)?$",
+    r"(?:^|\.)(?:hc_norm|hc_attn_norm|hc_ffn_norm|hc_head_norm|output_hc_norm)(?:\.weight)?$",
     re.IGNORECASE,
 )
 _RMSNORM_KEY_RE = re.compile(
@@ -814,7 +824,8 @@ _RMSNORM_KEY_RE = re.compile(
     r"pre_ffw_norm(?:_\d+)?|post_ffw_norm(?:_\d+)?|ffn_norm(?:_\d+)?|"
     r"attn_norm(?:_\d+)?|attn_q_norm|attn_k_norm|q_norm|k_norm|"
     r"q_layernorm|k_layernorm|ssm_norm|"
-    r"hc_norm|hc_attn_norm|hc_ffn_norm|output_hc_norm|"
+    r"hc_norm|hc_attn_norm|hc_ffn_norm|hc_head_norm|output_hc_norm|"
+    r"ple_norm_key|ple_norm_query|ple_norm_conv|"
     r"norm_key|norm_query|norm_conv|eh_proj_norm|enorm|hnorm|shared_head_norm|"
     r"pre_fc_norm_embedding|pre_fc_norm_hidden|"
     r"post_per_layer_input_norm|post_norm|per_layer_projection_norm|per_layer_proj_norm|"
@@ -841,11 +852,24 @@ def is_hyper_connection_norm_key(name: str) -> bool:
 
 def is_rmsnorm_or_scalar_key(name: str) -> bool:
     """Return True if a tensor key names an RMSNorm weight or Gemma4 layer scalar."""
+    lower = name.lower()
+    if lower.endswith((".bias", ".base_scale_f16", ".q_packed", ".scale_mult")):
+        return False
     if is_scale_mult_key(name) or is_excluded_multimodal_key(name) or is_moe_router_key(name):
         return False
     if is_layer_scalar_key(name):
         return True
     return bool(_RMSNORM_KEY_RE.search(name))
+
+
+def _is_direct_mult_in_mixed_arch(okey: str, tname: str) -> bool:
+    """Return True for tensors that stay direct multiplicative (`0.0` offset) in mixed zero-centered arches."""
+    return (
+        is_layer_scalar_key(tname)
+        or is_layer_scalar_key(okey)
+        or bool(_DIRECT_MULT_MIXED_ARCH_RE.search(tname))
+        or bool(_DIRECT_MULT_MIXED_ARCH_RE.search(okey))
+    )
 
 
 _HF_LAYER_RE = re.compile(r"^(?:model\.language_model\.)?(?:model\.)?layers\.(\d+)\.(.+)$")
@@ -885,9 +909,9 @@ def map_overlay_key_to_gguf(
         "model.ple.norm_key.weight": ("ple.norm_key.weight",),
         "model.ple.norm_query.weight": ("ple.norm_query.weight",),
         "model.ple.norm_conv.weight": ("ple.norm_conv.weight",),
-        "nextn_hc_head.hc_norm.weight": ("nextn_hc_head.hc_norm.weight",),
-        "model.nextn_hc_head.hc_norm.weight": ("nextn_hc_head.hc_norm.weight",),
-        "mtp.hc_head.hc_norm.weight": ("nextn_hc_head.hc_norm.weight",),
+        "nextn_hc_head.hc_norm.weight": ("nextn.hc_head_norm.weight", "nextn_hc_head.hc_norm.weight"),
+        "model.nextn_hc_head.hc_norm.weight": ("nextn.hc_head_norm.weight", "nextn_hc_head.hc_norm.weight"),
+        "mtp.hc_head.hc_norm.weight": ("nextn.hc_head_norm.weight", "nextn_hc_head.hc_norm.weight"),
         "mtp.pre_fc_norm_embedding.weight": ("nextn.enorm.weight",),
         "mtp.pre_fc_norm_hidden.weight": ("nextn.hnorm.weight",),
         "mtp.norm.weight": ("nextn.shared_head_norm.weight",),
@@ -934,9 +958,25 @@ def map_overlay_key_to_gguf(
         "self_attn.indexer.k_layernorm.weight": (f"blk.{bid}.indexer.k_norm.weight",),
         "self_attn.indexer.q_norm.weight": (f"blk.{bid}.indexer.q_norm.weight",),
         "self_attn.indexer.k_norm.weight": (f"blk.{bid}.indexer.k_norm.weight",),
-        "ple.norm_key.weight": ("ple.norm_key.weight", f"blk.{bid}.ple.norm_key.weight"),
-        "ple.norm_query.weight": ("ple.norm_query.weight", f"blk.{bid}.ple.norm_query.weight"),
-        "ple.norm_conv.weight": ("ple.norm_conv.weight", f"blk.{bid}.ple.norm_conv.weight"),
+        "ple.norm_key.weight": (
+            f"blk.{bid}.ple_norm_key.weight",
+            f"blk.{bid}.ple.norm_key.weight",
+            "ple.norm_key.weight",
+        ),
+        "ple.norm_query.weight": (
+            f"blk.{bid}.ple_norm_query.weight",
+            f"blk.{bid}.ple.norm_query.weight",
+            "ple.norm_query.weight",
+        ),
+        "ple.norm_conv.weight": (
+            f"blk.{bid}.ple_norm_conv.weight",
+            f"blk.{bid}.ple.norm_conv.weight",
+            "ple.norm_conv.weight",
+        ),
+        "nextn_hc_head.hc_norm.weight": (
+            f"blk.{bid}.nextn.hc_head_norm.weight",
+            f"blk.{bid}.nextn_hc_head.hc_norm.weight",
+        ),
     }
     for cand in per_layer_map.get(suffix, ()):
         if cand in gguf_tensor_names:
@@ -1070,8 +1110,12 @@ def parse_gguf_tensors(path: Path) -> Dict[str, Any]:
         seen_names.add(name)
         n_dims, pos = _gguf_read_u32(buf, pos)
         dims: List[int] = []
-        for _ in range(n_dims):
+        for dim_idx in range(n_dims):
             d, pos = _gguf_read_u64(buf, pos)
+            if d == 0:
+                raise ValueError(
+                    f"GGUF tensor {name!r} has zero-valued dimension at axis {dim_idx}"
+                )
             dims.append(int(d))
         ggml_type, pos = _gguf_read_u32(buf, pos)
         rel_offset, pos = _gguf_read_u64(buf, pos)
@@ -1112,24 +1156,28 @@ def parse_gguf_tensors(path: Path) -> Dict[str, Any]:
         t["slot_end"] = next_start
         t["slot_bytes"] = next_start - abs_start
         geom = GGML_TYPE_BLOCK_GEOMETRY.get(t["ggml_type"])
-        if geom is not None:
-            blck_size, type_size = geom
-            dims = t["dims"]
-            numel = _shape_numel(dims)
-            if blck_size > 1:
-                if not dims or dims[0] % blck_size != 0:
-                    raise ValueError(
-                        f"GGUF tensor {t['name']!r} (ggml_type={t['ggml_type']}) has invalid dims {dims} "
-                        f"for block size {blck_size}"
-                    )
-            encoded_bytes = (numel // blck_size) * type_size
-            if encoded_bytes > t["slot_bytes"] or abs_start + encoded_bytes > file_size:
+        if geom is None:
+            raise ValueError(
+                f"GGUF tensor {t['name']!r} has unknown/unsupported ggml_type={t['ggml_type']}; "
+                "refusing to patch without verified block geometry"
+            )
+        blck_size, type_size = geom
+        dims = t["dims"]
+        numel = _shape_numel(dims)
+        if blck_size > 1:
+            if not dims or dims[0] % blck_size != 0:
                 raise ValueError(
-                    f"GGUF tensor {t['name']!r} (ggml_type={t['ggml_type']}) encoded size "
-                    f"{encoded_bytes} bytes exceeds available slot {t['slot_bytes']} bytes "
-                    "(overlapping or truncated tensor data)"
+                    f"GGUF tensor {t['name']!r} (ggml_type={t['ggml_type']}) has invalid dims {dims} "
+                    f"for block size {blck_size}"
                 )
-            t["encoded_bytes"] = encoded_bytes
+        encoded_bytes = (numel // blck_size) * type_size
+        if encoded_bytes > t["slot_bytes"] or abs_start + encoded_bytes > file_size:
+            raise ValueError(
+                f"GGUF tensor {t['name']!r} (ggml_type={t['ggml_type']}) encoded size "
+                f"{encoded_bytes} bytes exceeds available slot {t['slot_bytes']} bytes "
+                "(overlapping or truncated tensor data)"
+            )
+        t["encoded_bytes"] = encoded_bytes
         tensors_by_name[t["name"]] = t
 
     return {
@@ -1184,9 +1232,8 @@ def _prepare_rmsnorm_overlay_items(
             )
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Overlay tensor {k!r} contains non-finite values")
-        squeezed = _squeezed_shape(arr.shape)
         max_ndim = 2 if is_hyper_connection_norm_key(k) else 1
-        if len(squeezed) > max_ndim:
+        if len(arr.shape) > max_ndim:
             raise ValueError(
                 f"Overlay RMSNorm tensor {k!r} must be <= {max_ndim}D, got shape {arr.shape}"
             )
@@ -1199,8 +1246,10 @@ def _prepare_rmsnorm_overlay_items(
 def _resolve_norm_offset(
     okey: str,
     tname: str,
-    default_offset: float,
+    default_offset: Optional[float],
     per_key_offsets: Optional[Dict[str, float]] = None,
+    *,
+    gguf_arch: str = "",
 ) -> Tuple[float, List[str]]:
     if per_key_offsets is not None:
         has_o = okey in per_key_offsets
@@ -1218,7 +1267,17 @@ def _resolve_norm_offset(
             return float(per_key_offsets[tname]), [tname]
     if is_layer_scalar_key(tname) or is_layer_scalar_key(okey):
         return 0.0, []
-    return float(default_offset), []
+    if gguf_arch in GGUF_ZERO_CENTERED_MIXED_ARCHES:
+        if default_offset is not None:
+            raise ValueError(
+                f"GGUF architecture {gguf_arch!r} uses mixed RMSNorm conventions (`1 + w` for "
+                f"zero-centered RMSNorm/HC/PLE/indexer norms, direct `w` for `ssm_norm`). "
+                f"Refusing uniform --norm-weight-offset={default_offset} on {tname!r}; omit "
+                "--norm-weight-offset to use automatic architecture offsets, or pass explicit "
+                "--norm-weight-offsets covering this tensor."
+            )
+        return (0.0 if _is_direct_mult_in_mixed_arch(okey, tname) else 1.0), []
+    return (0.0 if default_offset is None else float(default_offset)), []
 
 
 def _assert_all_norm_offsets_matched(
@@ -1261,35 +1320,74 @@ def _validate_hc_or_norm_shape(
     *,
     is_gguf: bool,
 ) -> None:
-    """Enforce strict ndim and 2D orientation parity for RMSNorm / hyper-connection norm patching."""
-    o_sq = _squeezed_shape(o_shape)
-    t_sq = _squeezed_shape(t_shape)
+    """Enforce strict physical rank and 2D orientation parity for RMSNorm / hyper-connection norm patching."""
+    o_dims = tuple(int(d) for d in o_shape)
+    t_dims = tuple(int(d) for d in t_shape)
     target_is_hc = is_hyper_connection_norm_key(tname)
     max_t_ndim = 2 if target_is_hc else 1
-    if len(t_sq) > max_t_ndim:
+    if len(t_dims) > max_t_ndim:
         raise ValueError(
-            f"Target tensor {tname!r} has shape {list(t_shape)} exceeding max ndim {max_t_ndim}; refusing to patch"
+            f"Target tensor {tname!r} has shape {list(t_dims)} exceeding max ndim {max_t_ndim}; refusing to patch"
         )
-    if _shape_numel(t_shape) != _shape_numel(o_shape):
+    if _shape_numel(t_dims) != _shape_numel(o_dims):
         raise ValueError(
-            f"Shape/numel mismatch for {tname!r}: target shape {list(t_shape)} ({_shape_numel(t_shape)} elems) "
-            f"!= overlay {okey!r} shape {list(o_shape)} ({_shape_numel(o_shape)} elems)"
+            f"Shape/numel mismatch for {tname!r}: target shape {list(t_dims)} ({_shape_numel(t_dims)} elems) "
+            f"!= overlay {okey!r} shape {list(o_dims)} ({_shape_numel(o_dims)} elems)"
         )
-    if len(o_sq) == 2 and len(t_sq) == 2:
-        expected_t_sq = tuple(reversed(o_sq)) if is_gguf else o_sq
-        if t_sq != expected_t_sq:
-            order_desc = "GGML reversed [H, hc]" if is_gguf else "exact [hc, H]"
+    if not is_gguf:
+        if t_dims == o_dims:
+            return
+        if (
+            is_layer_scalar_key(tname)
+            and is_layer_scalar_key(okey)
+            and set((o_dims, t_dims)) == {(), (1,)}
+        ):
+            return
+        if len(o_dims) == 2 and len(t_dims) == 2:
             raise ValueError(
-                f"2D hyper-connection norm shape mismatch for {tname!r}: target {list(t_sq)} != "
-                f"expected {list(expected_t_sq)} ({order_desc}) for overlay {okey!r} shape {list(o_sq)}"
+                f"2D hyper-connection norm shape mismatch for safetensors target {tname!r}: "
+                f"target {list(t_dims)} != exact overlay {okey!r} {list(o_dims)}"
             )
-    elif len(t_sq) == 2 and len(o_sq) != 2:
         raise ValueError(
-            f"Refusing to reshape 1D overlay {okey!r} {list(o_sq)} into 2D target {tname!r} {list(t_sq)}"
+            f"Physical shape mismatch for safetensors target {tname!r}: target {list(t_dims)} != "
+            f"overlay {okey!r} {list(o_dims)}"
         )
-    elif not is_gguf and len(o_sq) == 2 and len(t_sq) != 2:
+
+    # GGUF shape validation (exact GGML reversed 2D `[H, hc]` for HC norms, no trailing-1 squeezing)
+    if len(o_dims) == 2:
+        if not target_is_hc:
+            raise ValueError(
+                f"Refusing to patch 2D hyper-connection overlay {okey!r} {list(o_dims)} into "
+                f"non-HC GGUF tensor {tname!r} {list(t_dims)}"
+            )
+        if len(t_dims) == 2:
+            expected_t = (o_dims[1], o_dims[0])
+            if t_dims != expected_t:
+                raise ValueError(
+                    f"2D hyper-connection norm shape mismatch for {tname!r}: target {list(t_dims)} != "
+                    f"expected {list(expected_t)} (GGML reversed [H, hc]) for overlay {okey!r} shape {list(o_dims)}"
+                )
+            return
+        if len(t_dims) == 1:
+            # GGUF HC norm stored flattened 1D with matching numel
+            return
         raise ValueError(
-            f"Refusing to flatten 2D overlay {okey!r} {list(o_sq)} into 1D safetensors target {tname!r} {list(t_sq)}"
+            f"Incompatible GGUF shape {list(t_dims)} for 2D overlay {okey!r} {list(o_dims)}"
+        )
+
+    if len(t_dims) == 2:
+        raise ValueError(
+            f"Refusing to reshape 1D overlay {okey!r} {list(o_dims)} into 2D GGUF target {tname!r} {list(t_dims)}"
+        )
+    if len(o_dims) == 0 or len(t_dims) == 0:
+        if is_layer_scalar_key(tname) and is_layer_scalar_key(okey) and _shape_numel(t_dims) == 1:
+            return
+        raise ValueError(
+            f"0D scalar shape mismatch for GGUF target {tname!r} {list(t_dims)} vs overlay {okey!r} {list(o_dims)}"
+        )
+    if t_dims != o_dims:
+        raise ValueError(
+            f"1D GGUF shape mismatch for {tname!r}: target {list(t_dims)} != overlay {okey!r} {list(o_dims)}"
         )
 
 
@@ -1346,7 +1444,7 @@ def patch_safetensors_rmsnorm(
     overlay_arrays: Dict[str, np.ndarray],
     *,
     custom_name_map: Optional[Dict[str, str]] = None,
-    norm_weight_offset: float = 0.0,
+    norm_weight_offset: Optional[float] = None,
     norm_weight_offsets: Optional[Dict[str, float]] = None,
     ignore_scale_mult: bool = False,
     allow_partial: bool = False,
@@ -1356,7 +1454,9 @@ def patch_safetensors_rmsnorm(
     """Patch RMSNorm/layer-scalar tensors in a `.safetensors` file while verifying non-RMSNorm bit-identity."""
     if not src_path.is_file():
         raise FileNotFoundError(f"Source safetensors file not found: {src_path}")
-    if isinstance(norm_weight_offset, bool) or not math.isfinite(float(norm_weight_offset)):
+    if norm_weight_offset is not None and (
+        isinstance(norm_weight_offset, bool) or not math.isfinite(float(norm_weight_offset))
+    ):
         raise ValueError(f"norm_weight_offset must be finite, got {norm_weight_offset!r}")
     per_key_offsets = _validate_norm_weight_offsets(norm_weight_offsets)
     same_target = _paths_collide(src_path, dst_path)
@@ -1395,8 +1495,10 @@ def patch_safetensors_rmsnorm(
             raise ValueError(f"Target tensor {tname!r} is an MoE router tensor; refusing to patch")
         if is_excluded_multimodal_key(tname):
             raise ValueError(f"Target tensor {tname!r} is an excluded multimodal tensor; refusing to patch")
-        if not is_rmsnorm_or_scalar_key(tname) and not (custom_name_map and okey in custom_name_map):
-            raise ValueError(f"Target tensor {tname!r} is not an RMSNorm/layer-scalar tensor")
+        if not is_rmsnorm_or_scalar_key(tname):
+            raise ValueError(
+                f"Target tensor {tname!r} is not an RMSNorm/layer-scalar tensor; refusing to patch"
+            )
         t_shape = info["shape"]
         _validate_hc_or_norm_shape(okey, oarr.shape, tname, t_shape, is_gguf=False)
         target_to_overlay[tname] = (okey, oarr)
@@ -1482,7 +1584,7 @@ def patch_safetensors_rmsnorm(
         "unchanged_tensors_verified": len(non_patched_sha_before),
         "non_rmsnorm_bit_identical": True,
         "patched_payloads_verified": True,
-        "norm_weight_offset": norm_weight_offset,
+        "norm_weight_offset": 0.0 if norm_weight_offset is None else float(norm_weight_offset),
         "norm_weight_offsets_applied": applied_offsets,
         "output_bytes": dst_path.stat().st_size,
         "dst_sha256": compute_file_sha256(dst_path),
@@ -1495,7 +1597,7 @@ def patch_gguf_rmsnorm(
     overlay_arrays: Dict[str, np.ndarray],
     *,
     custom_name_map: Optional[Dict[str, str]] = None,
-    norm_weight_offset: float = 0.0,
+    norm_weight_offset: Optional[float] = None,
     norm_weight_offsets: Optional[Dict[str, float]] = None,
     ignore_scale_mult: bool = False,
     allow_partial: bool = False,
@@ -1509,7 +1611,9 @@ def patch_gguf_rmsnorm(
     """
     if not src_path.is_file():
         raise FileNotFoundError(f"Source GGUF file not found: {src_path}")
-    if isinstance(norm_weight_offset, bool) or not math.isfinite(float(norm_weight_offset)):
+    if norm_weight_offset is not None and (
+        isinstance(norm_weight_offset, bool) or not math.isfinite(float(norm_weight_offset))
+    ):
         raise ValueError(f"norm_weight_offset must be finite, got {norm_weight_offset!r}")
     per_key_offsets = _validate_norm_weight_offsets(norm_weight_offsets)
     same_target = _paths_collide(src_path, dst_path)
@@ -1526,6 +1630,9 @@ def patch_gguf_rmsnorm(
     parsed = parse_gguf_tensors(src_path)
     tensors = parsed["tensors"]
     target_names = set(tensors.keys())
+    arch_raw = parsed["kv_map"].get("general.architecture")
+    gguf_arch = str(arch_raw).strip().lower() if isinstance(arch_raw, str) else ""
+    is_mixed_arch = gguf_arch in GGUF_ZERO_CENTERED_MIXED_ARCHES
 
     # Resolve and validate every target tensor BEFORE writing any bytes
     patches: Dict[str, Tuple[str, int, bytes]] = {}  # tname -> (okey, abs_start, payload_bytes)
@@ -1553,8 +1660,10 @@ def patch_gguf_rmsnorm(
             raise ValueError(f"Target GGUF tensor {tname!r} is an MoE router tensor; refusing to patch")
         if is_excluded_multimodal_key(tname):
             raise ValueError(f"Target GGUF tensor {tname!r} is an excluded multimodal tensor; refusing to patch")
-        if not is_rmsnorm_or_scalar_key(tname) and not (custom_name_map and okey in custom_name_map):
-            raise ValueError(f"Target GGUF tensor {tname!r} is not an RMSNorm/layer-scalar tensor")
+        if not is_rmsnorm_or_scalar_key(tname):
+            raise ValueError(
+                f"Target GGUF tensor {tname!r} is not an RMSNorm/layer-scalar tensor; refusing to patch"
+            )
         dims = tinfo["dims"]
         _validate_hc_or_norm_shape(okey, oarr.shape, tname, dims, is_gguf=True)
         numel = _shape_numel(dims)
@@ -1565,11 +1674,12 @@ def patch_gguf_rmsnorm(
             )
         val = oarr.astype(np.float32).reshape(-1)
         eff_offset, matched_off_keys = _resolve_norm_offset(
-            okey, tname, norm_weight_offset, per_key_offsets
+            okey, tname, norm_weight_offset, per_key_offsets, gguf_arch=gguf_arch
         )
         used_offset_keys.update(matched_off_keys)
         if eff_offset != 0.0:
             val = val + np.float32(eff_offset)
+        if eff_offset != 0.0 or is_mixed_arch or matched_off_keys:
             applied_offsets[tname] = float(eff_offset)
         payload = encode_float_bytes(val, dtype_name)
         if len(payload) != expected_nbytes:
@@ -1660,7 +1770,9 @@ def patch_gguf_rmsnorm(
         "non_rmsnorm_bit_identical": True,
         "patched_payloads_verified": True,
         "header_bit_identical": True,
-        "norm_weight_offset": norm_weight_offset,
+        "gguf_architecture": gguf_arch or None,
+        "architecture_auto_offset_applied": bool(is_mixed_arch and norm_weight_offset is None),
+        "norm_weight_offset": 0.0 if (norm_weight_offset is None and not is_mixed_arch) else norm_weight_offset,
         "norm_weight_offsets_applied": applied_offsets,
         "requires_restamp": had_mindfall_stamp,
         "output_bytes": dst_path.stat().st_size,
@@ -1675,7 +1787,7 @@ def apply_rmsnorm_overlay(
     *,
     fmt: str = "auto",
     name_map_path: Optional[Path] = None,
-    norm_weight_offset: float = 0.0,
+    norm_weight_offset: Optional[float] = None,
     norm_weight_offsets_path: Optional[Path] = None,
     ignore_scale_mult: bool = False,
     allow_partial: bool = False,
@@ -2227,15 +2339,17 @@ def _build_torch_primitives():
             )
 
         def _apply(self, fn, recurse: bool = True):
-            # Preserve frozen buffer/parameter dtypes (`q_packed`=uint8, `base_scale_f16`=fp16,
-            # `scale_mult`=fp32) across parent `.to(dtype=...)` / `.bfloat16()` calls while
-            # faithfully moving device and updating `self.compute_dtype`.
+            # Delegate non-dtype transforms (e.g. `share_memory()`, `to_empty()`, device moves with
+            # `non_blocking=True`, custom `fn`) directly to `super()._apply`; intercept dtype casts
+            # so `q_packed` (uint8), `base_scale_f16` (fp16), and `scale_mult` (fp32) stay immutable.
             dev = self.q_packed.device
             p32 = fn(torch.empty(0, dtype=torch.float32, device=dev))
             p16 = fn(torch.empty(0, dtype=torch.float16, device=dev))
-            target_dev = p32.device
-            if p32.dtype == p16.dtype and p32.is_floating_point():
+            if p32.dtype == torch.float32 and p16.dtype == torch.float16:
+                return super()._apply(fn, recurse=recurse)
+            if p32.is_floating_point():
                 self.compute_dtype = p32.dtype
+            target_dev = p32.device
             if target_dev != dev:
                 self._buffers["q_packed"] = self.q_packed.to(device=target_dev)
                 self._buffers["base_scale_f16"] = self.base_scale_f16.to(device=target_dev)
@@ -2317,15 +2431,16 @@ def _build_torch_primitives():
             )
 
         def _apply(self, fn, recurse: bool = True):
-            # Keep `q_packed` (uint8), `base_scale_f16` (fp16), and `scale_mult` (fp32) immutable in
-            # dtype across parent `.to(dtype=...)` / `.bfloat16()` / `.float()` calls while updating
-            # `self.compute_dtype` and migrating devices cleanly.
+            # Delegate non-dtype transforms (`share_memory()`, `to_empty()`, `non_blocking=True`,
+            # custom `fn`) to `super()._apply`; intercept dtype casts so frozen dtypes remain intact.
             dev = self.q_packed.device
             p32 = fn(torch.empty(0, dtype=torch.float32, device=dev))
             p16 = fn(torch.empty(0, dtype=torch.float16, device=dev))
-            target_dev = p32.device
-            if p32.dtype == p16.dtype and p32.is_floating_point():
+            if p32.dtype == torch.float32 and p16.dtype == torch.float16:
+                return super()._apply(fn, recurse=recurse)
+            if p32.is_floating_point():
                 self.compute_dtype = p32.dtype
+            target_dev = p32.device
             if target_dev != dev:
                 self._buffers["q_packed"] = self.q_packed.to(device=target_dev)
                 self._buffers["base_scale_f16"] = self.base_scale_f16.to(device=target_dev)
@@ -2384,12 +2499,30 @@ def _build_torch_primitives():
                 self.compute_dtype,
             )
 
-        def _dequant_dim0_dedup(self, idx_t: "torch.Tensor") -> Tuple["torch.Tensor", "torch.Tensor"]:
+        _VALID_INT_INDEX_DTYPES = (
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.uint8,
+        )
+
+        def _dequant_dim0_dedup(
+            self,
+            idx_t: "torch.Tensor",
+            *,
+            allow_bool: bool = True,
+            allow_negative: bool = True,
+        ) -> Tuple["torch.Tensor", "torch.Tensor"]:
             """Deduplicate integer expert indices along dim 0 so each active expert is unpacked once."""
             dev = self.q_packed.device
             if idx_t.device != dev:
                 idx_t = idx_t.to(device=dev)
             if idx_t.dtype == torch.bool:
+                if not allow_bool:
+                    raise RuntimeError(
+                        "index_select(): Expected integer dtype (int32/int64) for index, got bool"
+                    )
                 if idx_t.ndim != 1 or idx_t.shape[0] != self.num_experts:
                     raise IndexError(
                         f"Boolean mask along dim 0 must have shape ({self.num_experts},), got {tuple(idx_t.shape)}"
@@ -2398,33 +2531,50 @@ def _build_torch_primitives():
                 w_uniq = self._dequant_dim0_direct(nz)
                 inv = torch.arange(nz.numel(), device=dev, dtype=torch.long)
                 return w_uniq, inv
+            if idx_t.dtype not in self._VALID_INT_INDEX_DTYPES:
+                raise IndexError(
+                    f"tensors used as indices must be long, int, byte or bool tensors, got {idx_t.dtype}"
+                )
             idx_long = idx_t.long()
             if idx_long.numel() > 0:
-                if bool((idx_long < -self.num_experts).any()) or bool((idx_long >= self.num_experts).any()):
-                    raise IndexError(
-                        f"Expert index out of range for num_experts={self.num_experts}"
-                    )
-                norm = torch.where(idx_long < 0, idx_long + self.num_experts, idx_long)
+                if not allow_negative:
+                    if bool((idx_long < 0).any()) or bool((idx_long >= self.num_experts).any()):
+                        raise IndexError(
+                            f"index out of range in index_select for num_experts={self.num_experts}"
+                        )
+                    norm = idx_long
+                else:
+                    if bool((idx_long < -self.num_experts).any()) or bool((idx_long >= self.num_experts).any()):
+                        raise IndexError(
+                            f"Expert index out of range for num_experts={self.num_experts}"
+                        )
+                    norm = torch.where(idx_long < 0, idx_long + self.num_experts, idx_long)
             else:
                 norm = idx_long
             uniq, inv = torch.unique(norm, return_inverse=True)
             w_uniq = self._dequant_dim0_direct(uniq)
             return w_uniq, inv
 
+        def _to_index_tensor(self, obj) -> "torch.Tensor":
+            if isinstance(obj, torch.Tensor):
+                return obj
+            if isinstance(obj, list) and len(obj) == 0:
+                return torch.empty((0,), dtype=torch.long, device=self.q_packed.device)
+            return torch.as_tensor(obj, device=self.q_packed.device)
+
         def _dequant_dim0(self, idx0) -> "torch.Tensor":
-            if isinstance(idx0, torch.Tensor):
-                if idx0.dtype == torch.bool:
-                    return self._dequant_dim0_direct(idx0)
-                if idx0.ndim == 0 or idx0.numel() <= 1:
-                    return self._dequant_dim0_direct(idx0)
-                w_uniq, inv = self._dequant_dim0_dedup(idx0)
-                return w_uniq[inv]
-            if isinstance(idx0, (list, np.ndarray)):
-                t = torch.as_tensor(idx0, device=self.q_packed.device)
+            if isinstance(idx0, (torch.Tensor, list, np.ndarray)):
+                t = self._to_index_tensor(idx0)
                 if t.dtype == torch.bool:
+                    if t.ndim != 1:
+                        return self.dequantize_full()[t]
                     return self._dequant_dim0_direct(t)
-                if t.numel() <= 1:
-                    return self._dequant_dim0_direct(t)
+                if t.dtype not in self._VALID_INT_INDEX_DTYPES:
+                    raise IndexError(
+                        f"tensors used as indices must be long, int, byte or bool tensors, got {t.dtype}"
+                    )
+                if t.ndim == 0 or t.numel() <= 1:
+                    return self._dequant_dim0_direct(t.long())
                 w_uniq, inv = self._dequant_dim0_dedup(t)
                 return w_uniq[inv]
             return self._dequant_dim0_direct(idx0)
@@ -2448,28 +2598,18 @@ def _build_torch_primitives():
                     return self.dequantize_full()[idx]
                 if len(rest) == 0:
                     return self._dequant_dim0(first)
-                if isinstance(first, (int, np.integer)) or (
-                    isinstance(first, torch.Tensor)
-                    and first.ndim == 0
-                    and first.dtype != torch.bool
-                ):
+                if isinstance(first, (int, np.integer)):
                     return self._dequant_dim0_direct(first)[rest]
+                if isinstance(first, torch.Tensor) and first.ndim == 0 and first.dtype != torch.bool:
+                    if first.dtype not in self._VALID_INT_INDEX_DTYPES:
+                        raise IndexError(
+                            f"tensors used as indices must be long, int, byte or bool tensors, got {first.dtype}"
+                        )
+                    return self._dequant_dim0_direct(first.long())[rest]
                 if isinstance(first, slice):
-                    if all(
-                        (isinstance(r, (int, np.integer, slice)) and not isinstance(r, bool))
-                        or r is None
-                        for r in rest
-                    ):
-                        return self._dequant_dim0_direct(first)[(slice(None),) + rest]
-                    start, stop, step = first.indices(self.num_experts)
-                    first_t = torch.arange(start, stop, step, device=self.q_packed.device, dtype=torch.long)
-                    w_uniq, inv = self._dequant_dim0_dedup(first_t)
-                    return w_uniq[(inv,) + rest]
+                    return self._dequant_dim0_direct(first)[(slice(None),) + rest]
                 if isinstance(first, (torch.Tensor, list, np.ndarray)):
-                    first_t = (
-                        first if isinstance(first, torch.Tensor)
-                        else torch.as_tensor(first, device=self.q_packed.device)
-                    )
+                    first_t = self._to_index_tensor(first)
                     if first_t.dtype == torch.bool and first_t.ndim > 1:
                         return self.dequantize_full()[idx]
                     w_uniq, inv = self._dequant_dim0_dedup(first_t)
@@ -2514,18 +2654,36 @@ def _build_torch_primitives():
         @classmethod
         def __torch_function__(cls, func, types, args=(), kwargs=None):
             kw = kwargs or {}
-            # Lazy fast path for `torch.index_select(experts, dim=0, index=ids)` (avoids full 3D materialization)
-            if func is torch.index_select and len(args) >= 1 and isinstance(args[0], cls):
-                target = args[0]
+            # Lazy fast path for `torch.index_select(experts, dim=0, index=ids)` (positional or keyword-only)
+            if func is torch.index_select:
+                target = args[0] if len(args) >= 1 else kw.get("input")
                 dim_val = args[1] if len(args) >= 2 else kw.get("dim")
                 idx_val = args[2] if len(args) >= 3 else kw.get("index")
                 out_kw = kw.get("out")
-                if out_kw is None and dim_val in (0, -3) and isinstance(idx_val, torch.Tensor):
+                if (
+                    isinstance(target, cls)
+                    and out_kw is None
+                    and isinstance(dim_val, (int, np.integer))
+                    and not isinstance(dim_val, bool)
+                    and int(dim_val) in (0, -3)
+                    and isinstance(idx_val, torch.Tensor)
+                ):
+                    if idx_val.dtype not in (torch.int32, torch.int64):
+                        raise RuntimeError(
+                            f"index_select(): Expected dtype int32 or int64 for index, got {idx_val.dtype}"
+                        )
                     if idx_val.ndim > 1:
                         raise IndexError("index_select(): Index is supposed to be a vector")
                     if idx_val.ndim == 0:
-                        return target._dequant_dim0_direct(idx_val).unsqueeze(0)
-                    w_uniq, inv = target._dequant_dim0_dedup(idx_val)
+                        iv = int(idx_val.item())
+                        if iv < 0 or iv >= target.num_experts:
+                            raise IndexError(
+                                f"index out of range in index_select for num_experts={target.num_experts}"
+                            )
+                        return target._dequant_dim0_direct(idx_val.long()).unsqueeze(0)
+                    w_uniq, inv = target._dequant_dim0_dedup(
+                        idx_val, allow_bool=False, allow_negative=False
+                    )
                     return w_uniq[inv]
 
             def _unwrap(obj):
@@ -2679,9 +2837,46 @@ def _build_torch_primitives():
                 fwd_sig = None
 
             def _make_wrapped(fn, sig):
+                preferred_kw_names = ("hidden_states", "x", "input")
+
+                def _first_fp_dtype(obj):
+                    if isinstance(obj, torch.Tensor) and obj.is_floating_point():
+                        return obj.dtype
+                    if isinstance(obj, (tuple, list)):
+                        for item in obj:
+                            dt = _first_fp_dtype(item)
+                            if dt is not None:
+                                return dt
+                    if isinstance(obj, dict):
+                        for pk in preferred_kw_names:
+                            if pk in obj:
+                                dt = _first_fp_dtype(obj[pk])
+                                if dt is not None:
+                                    return dt
+                        for val in obj.values():
+                            dt = _first_fp_dtype(val)
+                            if dt is not None:
+                                return dt
+                    return None
+
                 def _cast_fp(v):
                     if isinstance(v, torch.Tensor) and v.is_floating_point() and v.dtype != torch.float32:
                         return v.float()
+                    if isinstance(v, tuple):
+                        return tuple(_cast_fp(x) for x in v)
+                    if isinstance(v, list):
+                        return [_cast_fp(x) for x in v]
+                    if isinstance(v, dict):
+                        return {k: _cast_fp(val) for k, val in v.items()}
+                    return v
+
+                def _cast_out(v, target_dt):
+                    if isinstance(v, torch.Tensor) and v.is_floating_point() and v.dtype != target_dt:
+                        return v.to(target_dt)
+                    if isinstance(v, tuple):
+                        return tuple(_cast_out(x, target_dt) for x in v)
+                    if isinstance(v, list):
+                        return [_cast_out(x, target_dt) for x in v]
                     return v
 
                 def _wrapped(*args, **kwargs):
@@ -2689,32 +2884,27 @@ def _build_torch_primitives():
                     if sig is not None:
                         try:
                             bound = sig.bind(*args, **kwargs)
-                            for v in bound.arguments.values():
-                                if isinstance(v, torch.Tensor) and v.is_floating_point():
-                                    in_dtype = v.dtype
-                                    break
+                            for pk in preferred_kw_names:
+                                if pk in bound.arguments:
+                                    in_dtype = _first_fp_dtype(bound.arguments[pk])
+                                    if in_dtype is not None:
+                                        break
+                            if in_dtype is None:
+                                for v in bound.arguments.values():
+                                    in_dtype = _first_fp_dtype(v)
+                                    if in_dtype is not None:
+                                        break
                         except TypeError:
                             pass
                     if in_dtype is None:
-                        for a in args:
-                            if isinstance(a, torch.Tensor) and a.is_floating_point():
-                                in_dtype = a.dtype
-                                break
+                        in_dtype = _first_fp_dtype(args)
                     if in_dtype is None:
-                        for v in kwargs.values():
-                            if isinstance(v, torch.Tensor) and v.is_floating_point():
-                                in_dtype = v.dtype
-                                break
+                        in_dtype = _first_fp_dtype(kwargs)
                     c_args = tuple(_cast_fp(a) for a in args)
                     c_kwargs = {k: _cast_fp(v) for k, v in kwargs.items()}
                     out = fn(*c_args, **c_kwargs)
-                    if (
-                        in_dtype is not None
-                        and isinstance(out, torch.Tensor)
-                        and out.is_floating_point()
-                        and out.dtype != in_dtype
-                    ):
-                        return out.to(in_dtype)
+                    if in_dtype is not None:
+                        return _cast_out(out, in_dtype)
                     return out
 
                 return _wrapped
@@ -3799,7 +3989,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pa.add_argument("--force", action="store_true", help="Allow overwriting an existing --dst file")
     pa.add_argument("--format", choices=VALID_APPLY_FORMATS, default="auto", help="Target checkpoint format (default: auto)")
     pa.add_argument("--name-map", type=Path, default=None, help="Optional JSON mapping {overlay_key: target_tensor_name}")
-    pa.add_argument("--norm-weight-offset", type=float, default=0.0, help="Optional additive offset on raw multiplicative norm weights (default: 0.0; Gemma4/Llama/Qwen use 0.0)")
+    pa.add_argument(
+        "--norm-weight-offset",
+        type=float,
+        default=None,
+        help=(
+            "Optional uniform additive offset on raw multiplicative norm weights "
+            "(default: auto — 0.0 for Gemma4/Llama/Qwen2/Qwen3; automatic +1.0 zero-centered / "
+            "0.0 ssm_norm for mixed GGUF architectures qwen4exp/qwen3next/qwen35/qwen35moe/clef2)"
+        ),
+    )
     pa.add_argument("--norm-weight-offsets", type=Path, default=None, help="Optional JSON mapping {overlay_or_target_key: float_offset} overriding --norm-weight-offset for specific norms")
     pa.add_argument("--ignore-scale-mult", action="store_true", help="Ignore *.scale_mult entries and apply only the RMSNorm subset")
     pa.add_argument("--allow-partial", action="store_true", help="Allow overlay RMSNorm keys missing from target checkpoint")
