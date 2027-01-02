@@ -177,6 +177,14 @@ fn make_mhsp_v3_bytes(
 }
 
 fn write_test_contract(dir: &Path, mmproj_fp: Option<&str>, sys_prompt: &str) -> FamilyContract {
+    write_test_contract_opt(dir, mmproj_fp, Some(sys_prompt))
+}
+
+fn write_test_contract_opt(
+    dir: &Path,
+    mmproj_fp: Option<&str>,
+    sys_prompt: Option<&str>,
+) -> FamilyContract {
     let path = dir.join("minicpmv47_contract.json");
     let mut json = serde_json::json!({
         "family": "qwen4",
@@ -581,6 +589,27 @@ struct MockTriPiMmState {
     uploaded_quants: Vec<HybridRecurrentQuant>,
     uploaded_byte_lens: Vec<usize>,
     chat_payloads: Vec<serde_json::Value>,
+    capture_payloads: Vec<serde_json::Value>,
+    /// Pre-user message prefix (every message before the first `user` message) of the capture
+    /// request that produced each page, keyed by page SHA-256. Mirrors real tripi-server, which
+    /// re-renders the restore request's pre-user prefix and rejects it with HTTP 400 unless it
+    /// matches the tokens captured in the MHSP v3 page.
+    captured_pre_user: HashMap<String, Vec<serde_json::Value>>,
+    /// Suffix-only restore requests rejected because their pre-user prefix did not match.
+    prefix_mismatch_rejections: usize,
+}
+
+/// Every message before the first `user` message (system prompt / chat template prefix).
+fn pre_user_prefix(messages: &serde_json::Value) -> Vec<serde_json::Value> {
+    messages
+        .as_array()
+        .map(|msgs| {
+            msgs.iter()
+                .take_while(|m| m["role"] != "user")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl MockTriPiMmState {
@@ -645,6 +674,7 @@ fn spawn_mock_tripi_mm_server(
                 let media_digest = hex32(&media_hex);
                 let mut st = state.lock().unwrap();
                 st.capture_calls += 1;
+                st.capture_payloads.push(req.clone());
                 let seed = st.capture_calls as u8;
                 drop(st);
 
@@ -661,6 +691,11 @@ fn spawn_mock_tripi_mm_server(
                     seed,
                 );
                 let page_sha = sha256_bytes_hex(&page_bytes);
+                state
+                    .lock()
+                    .unwrap()
+                    .captured_pre_user
+                    .insert(page_sha.clone(), pre_user_prefix(&req["messages"]));
                 let env = HybridEnvelope::decode(&page_bytes).unwrap();
                 let prefix_hex: String = env
                     .prefix_token_sha256
@@ -834,15 +869,32 @@ fn spawn_mock_tripi_mm_server(
                 let pin_digest = req["hybrid_state_media_digest"].as_str().unwrap_or("");
                 let mut st = state.lock().unwrap();
                 st.chat_payloads.push(req.clone());
-                let matched_digest = st
+                let resident = st
                     .resident
                     .get(&(tenant.to_string(), handle.to_string()))
-                    .map(|(_, _, _, _, d)| d.clone())
+                    .map(|(_, sha, _, _, d)| (sha.clone(), d.clone()));
+                let matched_digest = resident
+                    .as_ref()
+                    .map(|(_, d)| d.clone())
                     .unwrap_or_default();
+                let prefix_mismatch = resident
+                    .as_ref()
+                    .and_then(|(sha, _)| st.captured_pre_user.get(sha))
+                    .is_some_and(|captured| *captured != pre_user_prefix(&req["messages"]));
+                if prefix_mismatch {
+                    st.prefix_mismatch_rejections += 1;
+                }
                 let restored_override = st.override_chat_restored;
                 drop(st);
 
-                if !suffix_mode
+                if prefix_mismatch {
+                    let resp = "{\"error\":\"system prompt or chat template prefix does not match captured MHSP v3 page\"}";
+                    let raw = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes());
+                } else if !suffix_mode
                     || pin_digest.is_empty()
                     || !pin_digest.eq_ignore_ascii_case(&matched_digest)
                 {
@@ -853,7 +905,11 @@ fn spawn_mock_tripi_mm_server(
                     );
                     let _ = stream.write_all(raw.as_bytes());
                 } else {
-                    let q_text = req["messages"][0]["content"].as_str().unwrap_or("");
+                    let q_text = req["messages"]
+                        .as_array()
+                        .and_then(|msgs| msgs.iter().find(|m| m["role"] == "user"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("");
                     let mut tripi_stats = serde_json::json!({
                         "renderer_digest": "digest-minicpm-v47",
                         "prompt_sha256": "p-mm-suffix",
@@ -1172,13 +1228,33 @@ fn direct_v3_upload_idempotent_renew_and_http_507_lru_eviction_retry() {
             Some(64)
         );
         let msgs = chat["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0]["role"].as_str(), Some("user"));
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0],
+            serde_json::json!({"role": "system", "content": TEST_SYS_PROMPT}),
+            "suffix-only restore must carry the contract system prompt exactly as captured"
+        );
+        assert_eq!(msgs[1]["role"].as_str(), Some("user"));
         assert!(
-            msgs[0]["content"].is_string(),
+            msgs[1]["content"].is_string(),
             "suffix-only chat request must carry text-only question (zero image payload)"
         );
     }
+    assert_eq!(st.capture_payloads.len(), 4);
+    for cap in &st.capture_payloads {
+        assert_eq!(
+            pre_user_prefix(&cap["messages"]),
+            vec![serde_json::json!({"role": "system", "content": TEST_SYS_PROMPT})]
+        );
+    }
+    for chat in &st.chat_payloads {
+        assert_eq!(
+            pre_user_prefix(&chat["messages"]),
+            pre_user_prefix(&st.capture_payloads[0]["messages"]),
+            "capture and suffix-only restore must share an identical pre-user prefix"
+        );
+    }
+    assert_eq!(st.prefix_mismatch_rejections, 0);
     drop(st);
     drop(rt);
     srv_stop.store(true, Ordering::Release);
@@ -3593,6 +3669,222 @@ fn seeded_multi_duplicate_retirement_lock_free_embedder_64_cap_and_mmproj_prefix
         "failed DELETE during admission-error cleanup must preserve existing resident tracking"
     );
 
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}
+
+/// Capture one image page and run one suffix-only restore turn under a contract whose
+/// `system_prompt` is `sys_prompt`, then assert both requests carry an identical pre-user
+/// prefix: a single system message with the exact contract content iff `sys_prompt` is set.
+fn assert_capture_and_suffix_restore_share_pre_user_prefix(sys_prompt: Option<&str>) {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path().join("db"), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let page_store = Arc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
+    let contract = write_test_contract_opt(dir.path(), Some(TEST_MMPROJ_FP), sys_prompt);
+    assert_eq!(contract.system_prompt.as_deref(), sys_prompt);
+
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+
+    let img = b"\x89PNG\r\n\x1a\nSYSPROMPT-PREFIX-IMG".to_vec();
+    let rec = archive_multimodal_evidence(
+        &store,
+        embedder.as_ref(),
+        &MultimodalEvidenceInput {
+            tenant_id: 1,
+            repo_id: 1,
+            modality: MediaModality::Image,
+            media_ref: "sysprompt_prefix.png".into(),
+            media_bytes: img.clone(),
+            transcript_or_ocr: "sysprompt prefix receipt total 5005".into(),
+            captured_at_ns: 1_000,
+            source_revision: "rev-1".into(),
+        },
+    )
+    .unwrap();
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        make_tripi_backend(addr, &contract, true),
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 10_000,
+            mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+            ..Default::default()
+        },
+    )
+    .with_kv_page_store(Some(Arc::clone(&page_store)));
+
+    let cap = rt
+        .capture_multimodal_hybrid_page(
+            &[HybridMultimodalImageInput {
+                memory_id: rec.memory_id,
+                mime_type: "image/png".into(),
+                media_bytes: img,
+            }],
+            None,
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &page_store,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(cap, HybridCaptureOutcome::Published { .. }));
+
+    let question = "What is the sysprompt prefix receipt total?";
+    let out = match rt
+        .run_multimodal_turn_with_hybrid_state_for_memories(question, &[rec.memory_id], None, None)
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored with system_prompt={sys_prompt:?}, got {other:?}"),
+    };
+    assert_eq!(
+        out.backend_injection_confirmation,
+        BackendInjectionConfirmation::Confirmed
+    );
+    assert!(out.final_answer.contains(question));
+
+    let expected_prefix: Vec<serde_json::Value> = sys_prompt
+        .filter(|s| !s.is_empty())
+        .map(|sys| serde_json::json!({"role": "system", "content": sys}))
+        .into_iter()
+        .collect();
+    let st = srv_state.lock().unwrap();
+    assert_eq!(st.prefix_mismatch_rejections, 0);
+    assert_eq!(st.capture_payloads.len(), 1);
+    assert_eq!(st.chat_payloads.len(), 1);
+    let capture_msgs = &st.capture_payloads[0]["messages"];
+    let restore_msgs = &st.chat_payloads[0]["messages"];
+    assert_eq!(pre_user_prefix(capture_msgs), expected_prefix);
+    assert_eq!(
+        pre_user_prefix(restore_msgs),
+        pre_user_prefix(capture_msgs),
+        "capture and suffix-only restore must share an identical pre-user prefix"
+    );
+    let restore_arr = restore_msgs.as_array().unwrap();
+    assert_eq!(restore_arr.len(), expected_prefix.len() + 1);
+    let user = restore_arr.last().unwrap();
+    assert_eq!(user["role"].as_str(), Some("user"));
+    assert_eq!(user["content"].as_str(), Some(question));
+    assert_eq!(
+        restore_arr.iter().filter(|m| m["role"] == "system").count(),
+        usize::from(sys_prompt.is_some_and(|s| !s.is_empty())),
+        "restore carries a system message iff the contract sets a non-empty system_prompt"
+    );
+    drop(st);
+    drop(rt);
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}
+
+#[test]
+fn suffix_restore_pre_user_prefix_matches_capture_with_system_prompt() {
+    assert_capture_and_suffix_restore_share_pre_user_prefix(Some(TEST_SYS_PROMPT));
+}
+
+#[test]
+fn suffix_restore_pre_user_prefix_matches_capture_without_system_prompt() {
+    assert_capture_and_suffix_restore_share_pre_user_prefix(None);
+}
+
+#[test]
+fn suffix_restore_pre_user_prefix_matches_capture_with_empty_system_prompt() {
+    assert_capture_and_suffix_restore_share_pre_user_prefix(Some(""));
+}
+
+#[test]
+fn mock_rejects_suffix_restore_with_mismatched_pre_user_prefix() {
+    let dir = tempdir().unwrap();
+    let contract = write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), TEST_SYS_PROMPT);
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+
+    let media_hex = "5656565656565656565656565656565656565656565656565656565656565656";
+    let page = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        hex32(media_hex),
+        HybridRecurrentQuant::Int8Group32,
+        9,
+    );
+    let system_msg = serde_json::json!({"role": "system", "content": TEST_SYS_PROMPT});
+    srv_state
+        .lock()
+        .unwrap()
+        .captured_pre_user
+        .insert(sha256_bytes_hex(&page), vec![system_msg.clone()]);
+
+    let mut backend = make_tripi_backend(addr, &contract, false);
+    backend.ensure_capabilities_discovered();
+    backend.set_tenant_id("mf_t1".into());
+
+    // User-only suffix against a page captured with a system prompt: HTTP 400, fail closed.
+    assert!(matches!(
+        backend
+            .load_hybrid_state(HybridFamily::Qwen4, &page, "mf_t1", None)
+            .unwrap(),
+        HybridLoadOutcome::Stored { n_pos: 73 }
+    ));
+    backend
+        .stage_multimodal_hybrid_restore(
+            "mf_t1",
+            vec![serde_json::json!({"role": "user", "content": "q"})],
+            media_hex,
+        )
+        .unwrap();
+    backend.begin_hybrid_generation().unwrap();
+    let err = backend.sample_next_token().unwrap_err().to_string();
+    assert!(
+        err.contains("system prompt or chat template prefix does not match"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(srv_state.lock().unwrap().prefix_mismatch_rejections, 1);
+
+    // Identical pre-user prefix: accepted and confirmed.
+    backend.clear_hybrid_state();
+    assert!(matches!(
+        backend
+            .load_hybrid_state(HybridFamily::Qwen4, &page, "mf_t1", None)
+            .unwrap(),
+        HybridLoadOutcome::Stored { n_pos: 73 }
+    ));
+    backend
+        .stage_multimodal_hybrid_restore(
+            "mf_t1",
+            vec![
+                system_msg,
+                serde_json::json!({"role": "user", "content": "q"}),
+            ],
+            media_hex,
+        )
+        .unwrap();
+    backend.begin_hybrid_generation().unwrap();
+    backend.sample_next_token().unwrap();
+    assert_eq!(backend.confirmed_hybrid_state_restore(), Some(true));
+    assert_eq!(srv_state.lock().unwrap().prefix_mismatch_rejections, 1);
+
+    drop(backend);
     srv_stop.store(true, Ordering::Release);
     let _ = std::net::TcpStream::connect(addr);
     srv_handle.join().unwrap();

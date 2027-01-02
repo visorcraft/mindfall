@@ -9271,8 +9271,11 @@ impl TriPiBackend {
         let cap = effective_hybrid_cap(max_page_bytes, contract_cap)?;
         let (host, port) = self.hybrid_server()?;
 
+        // `system_prompt_sha256` hashes `system_prompt.unwrap_or("")`, so an empty system
+        // prompt and an absent one must render the same pre-user prefix; the suffix-only
+        // restore in `run_multimodal_turn_with_hybrid_state_inner` applies the same rule.
         let mut messages = Vec::with_capacity(2);
-        if let Some(system) = request.system_prompt {
+        if let Some(system) = request.system_prompt.filter(|s| !s.is_empty()) {
             messages.push(serde_json::json!({"role": "system", "content": system}));
         }
         let content_parts: Vec<serde_json::Value> = request
@@ -13225,10 +13228,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             });
         };
 
-        let suffix_messages = vec![serde_json::json!({
+        // The pre-user prefix must mirror `capture_multimodal_hybrid_state_impl` exactly:
+        // tripi-server re-renders the system prompt and chat template prefix and rejects the
+        // suffix-only restore unless those tokens match the captured MHSP v3 page. The page
+        // was selected by `sys_sha` of this same `contract.system_prompt`, and an empty system
+        // prompt is treated as absent on both sides because `sys_sha` cannot tell them apart.
+        let mut suffix_messages = Vec::with_capacity(2);
+        if let Some(sys) = contract.system_prompt.as_deref().filter(|s| !s.is_empty()) {
+            suffix_messages.push(serde_json::json!({"role": "system", "content": sys}));
+        }
+        suffix_messages.push(serde_json::json!({
             "role": "user",
             "content": question,
-        })];
+        }));
         self.backend.set_tenant_id(tenant.clone());
         self.backend
             .stage_multimodal_hybrid_restore(&tenant, suffix_messages, &media_digest)?;
