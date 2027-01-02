@@ -4859,8 +4859,8 @@ fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
                 if body.is_empty() {
                     lease_probes_c.fetch_add(1, Ordering::AcqRel);
                     probe_count += 1;
-                    if probe_count == 1 {
-                        // Turn 2 warm resident lease hit!
+                    if probe_count != 2 {
+                        // Turn 2 & Turn 4 warm resident lease hit!
                         let resp = serde_json::json!({
                             "stored": true,
                             "reused": true,
@@ -5088,21 +5088,14 @@ fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
         2,
         "tampered manifest must NOT upload to server"
     );
-    // Restore original manifest, then verify unauthorized manifest (retired memory / pending
-    // invalidation or elevated policy floor) emits ZERO lease probe and fails closed!
+    // Restore original manifest, then verify unauthorized policy_generation on the SAME
+    // already-warm `rt` (which still holds the active resident lease!) emits ZERO lease probe
+    // and fails closed before probing, then verify restoring min_policy_generation = 1 hits
+    // that exact active resident lease on Turn 4 (proving the zero-probe check is non-vacuous!).
     std::fs::write(&man_path, &orig_man_bytes).unwrap();
-    let mut unauth_cfg = cfg.clone();
-    unauth_cfg.min_policy_generation = 99;
-    let mut rt_unauth = MindfallRuntime::new(
-        Arc::clone(&store),
-        mk_backend(true),
-        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
-        unauth_cfg,
-    )
-    .with_kv_page_store(Some(Arc::clone(&page_store)))
-    .with_kv_page_ref(Some(captured_page_ref.clone()));
-    rt_unauth.backend_mut().ensure_capabilities_discovered();
-    let err_unauth = rt_unauth
+    let mut rt = rt.with_kv_page_ref(Some(captured_page_ref.clone()));
+    rt.config_mut().min_policy_generation = 99;
+    let err_unauth = rt
         .run_turn_with_hybrid_state("What port is the cobalt beacon on?")
         .expect_err("policy_generation below floor must fail closed before probing");
     assert!(
@@ -5112,8 +5105,23 @@ fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
     assert_eq!(
         lease_probes.load(Ordering::Acquire),
         2,
-        "unauthorized manifest must NOT emit a warm lease probe"
+        "unauthorized manifest on warm backend must NOT emit a warm lease probe"
     );
+    assert_eq!(
+        full_uploads.load(Ordering::Acquire),
+        2,
+        "unauthorized manifest on warm backend must NOT upload to server"
+    );
+
+    // Turn 4: restoring min_policy_generation = 1 immediately hits the active resident lease!
+    rt.config_mut().min_policy_generation = 1;
+    let t4 = rt
+        .run_turn_with_hybrid_routing("What port is the cobalt beacon on?")
+        .unwrap();
+    let tel4 = t4.kv_telemetry.expect("turn 4 telemetry");
+    assert!(tel4.used_resident_handle);
+    assert_eq!(lease_probes.load(Ordering::Acquire), 3);
+    assert_eq!(full_uploads.load(Ordering::Acquire), 2);
 
     // Arm 1: cold hybrid_text_rag sends exact packed evidence without page handle
     cfg.hybrid_text_rag = true;
