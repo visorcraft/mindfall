@@ -673,6 +673,8 @@ struct CliArgs {
     family_contract: Option<PathBuf>,
     /// Explicit `--max-hybrid-page-bytes` cap (1..=256 MiB).
     max_hybrid_page_bytes: Option<usize>,
+    /// Fallback hybrid page cap loaded from `--family-contract` when `--max-hybrid-page-bytes` is omitted.
+    contract_max_hybrid_page_bytes: Option<usize>,
     /// Explicit `--query-limit` override (`1..=MAX_QUERY_LIMIT`, default `5`).
     query_limit: usize,
     /// Explicit `--hybrid-prefix-limit` override (`1..=MAX_QUERY_LIMIT`).
@@ -856,6 +858,7 @@ where
         lora_memory_scale: None,
         family_contract: None,
         max_hybrid_page_bytes: None,
+        contract_max_hybrid_page_bytes: None,
         query_limit: 5,
         hybrid_prefix_limit: None,
         hybrid_prefix_max_tokens: None,
@@ -2146,11 +2149,11 @@ where
         let family = contract
             .family()
             .map_err(|e| format!("invalid --family-contract '{}': {e}", path.display()))?;
-        if cli.max_hybrid_page_bytes.is_none() && contract.max_hybrid_page_bytes > 0 {
+        if contract.max_hybrid_page_bytes > 0 {
             let capped = contract
                 .max_hybrid_page_bytes
                 .min(MAX_CLI_HYBRID_PAGE_BYTES as u64);
-            cli.max_hybrid_page_bytes = Some(capped as usize);
+            cli.contract_max_hybrid_page_bytes = Some(capped as usize);
         }
         cli.hybrid_separator = Some(contract.separator.clone());
         if family.requires_family_contract() {
@@ -4960,7 +4963,12 @@ fn build_runtime_kv_attachments(
             .and_then(|path| FamilyContract::load(path).ok())
             .and_then(|contract| hybrid_family_for_contract(&contract)),
     ) {
-        return build_hybrid_kv_page_attachment(page_path, family, cli.max_hybrid_page_bytes);
+        return build_hybrid_kv_page_attachment(
+            page_path,
+            family,
+            cli.max_hybrid_page_bytes
+                .or(cli.contract_max_hybrid_page_bytes),
+        );
     }
 
     if cli.kv_page.is_none() && cli.kv_page_dir.is_none() {
@@ -7836,7 +7844,10 @@ fn main() {
             })
             .with_lora_memory_scale(cli_for_tripi.lora_memory_scale);
             let backend = attach_family_contract(backend, &cli_for_tripi);
-            let backend = match cli_for_tripi.max_hybrid_page_bytes {
+            let backend = match cli_for_tripi
+                .max_hybrid_page_bytes
+                .or(cli_for_tripi.contract_max_hybrid_page_bytes)
+            {
                 Some(cap) => backend.with_max_hybrid_page_bytes(cap),
                 None => backend,
             };

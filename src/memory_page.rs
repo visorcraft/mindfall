@@ -17261,6 +17261,7 @@ pub struct HybridPageSummary {
     pub recurrent_quant: HybridRecurrentQuant,
     pub n_pos: u32,
     pub tmax: u32,
+    pub expanded_fp32_bytes: u64,
     pub prefix_token_sha256_hex: String,
     pub ordered_memory_ids: Vec<i64>,
 }
@@ -17402,6 +17403,35 @@ pub fn hybrid_manifest_geometry(
     }
 }
 
+/// Compute the exact materialized FP32 byte footprint of a validated `CHSP` or `MHSP` `.lat` blob.
+pub fn hybrid_page_expanded_fp32_bytes(family: HybridFamily, latent: &[u8]) -> Result<u64> {
+    let magic_family = detect_hybrid_family(latent)?;
+    if magic_family != family {
+        return Err(MindfallError::Validation(format!(
+            "hybrid page magic family '{}' != expected '{}'",
+            magic_family.as_str(),
+            family.as_str()
+        )));
+    }
+    match family {
+        HybridFamily::Cascade => {
+            let page = CascadeStatePage::decode(latent)?;
+            page.header.expanded_fp32_bytes(page.envelope.n_pos)
+        }
+        HybridFamily::Qwen4 => {
+            let page = Qwen4StatePage::decode(latent)?;
+            let rows: Vec<_> = page.layers.iter().map(|l| l.row).collect();
+            Ok(crate::qwen4_state_page::estimate_mhsp_page_sizes(
+                &page.header,
+                &rows,
+                page.envelope.n_pos,
+                page.recurrent_quant()?,
+            )?
+            .expanded_total_bytes)
+        }
+    }
+}
+
 /// Decode and cross-check a hybrid-state `.lat` blob against its manifest.
 ///
 /// A present `.lat` that is neither `MKKV` nor the manifest's declared family codec fails closed.
@@ -17429,14 +17459,23 @@ pub fn verify_manifest_and_hybrid_blob(
     }
     let envelope = HybridEnvelope::decode(latent)?;
     let recurrent_quant = envelope.recurrent_quant()?;
-    match magic_family {
+    let expanded_fp32_bytes = match magic_family {
         HybridFamily::Cascade => {
-            CascadeStatePage::decode(latent)?;
+            let page = CascadeStatePage::decode(latent)?;
+            page.header.expanded_fp32_bytes(page.envelope.n_pos)?
         }
         HybridFamily::Qwen4 => {
-            Qwen4StatePage::decode(latent)?;
+            let page = Qwen4StatePage::decode(latent)?;
+            let rows: Vec<_> = page.layers.iter().map(|l| l.row).collect();
+            crate::qwen4_state_page::estimate_mhsp_page_sizes(
+                &page.header,
+                &rows,
+                page.envelope.n_pos,
+                recurrent_quant,
+            )?
+            .expanded_total_bytes
         }
-    }
+    };
     verify_manifest_matches_hybrid_envelope(manifest, &envelope, declared, magic_family)?;
     Ok(HybridPageSummary {
         family: magic_family,
@@ -17444,6 +17483,7 @@ pub fn verify_manifest_and_hybrid_blob(
         recurrent_quant,
         n_pos: envelope.n_pos,
         tmax: envelope.tmax,
+        expanded_fp32_bytes,
         prefix_token_sha256_hex: envelope
             .prefix_token_sha256
             .iter()

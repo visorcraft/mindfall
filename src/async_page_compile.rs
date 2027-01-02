@@ -173,6 +173,10 @@ pub struct AsyncPageCompileRequest {
     /// (`n_pos <= ceiling`) so async compilation respects the same cap as synchronous capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid_max_prefix_tokens: Option<u32>,
+    /// Optional effective hybrid page byte ceiling (`wire <= cap && expanded_fp32 <= cap`)
+    /// enforced on compiled hybrid-state pages so async compilation respects `eff_cap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_max_page_bytes: Option<u64>,
     /// Optional exact expected `HybridEnvelope::prefix_token_sha256` hex digest when known
     /// upfront by the caller (e.g. from local tokenizer pre-check or contract).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +299,7 @@ impl AsyncPageCompileRequest {
             hybrid_packed_evidence: None,
             hybrid_tmax: None,
             hybrid_max_prefix_tokens: None,
+            hybrid_max_page_bytes: None,
             hybrid_expected_prefix_sha256: None,
         })
     }
@@ -369,6 +374,14 @@ impl AsyncPageCompileRequest {
                 );
             }
         }
+        if let Some(max_bytes) = self.hybrid_max_page_bytes {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_max_page_bytes".to_string(),
+                    serde_json::json!(max_bytes),
+                );
+            }
+        }
         self.prefix_key = sha256_bytes_hex(&serde_json::to_vec(&key_payload)?);
         Ok(())
     }
@@ -382,6 +395,24 @@ impl AsyncPageCompileRequest {
             ));
         }
         self.hybrid_max_prefix_tokens = max_prefix_tokens;
+        if self.hybrid_family.is_some() {
+            self.recompute_hybrid_prefix_key()?;
+        }
+        Ok(self)
+    }
+
+    /// Bind an optional effective page byte ceiling (`wire <= max_page_bytes && expanded_fp32 <=
+    /// max_page_bytes`) to a hybrid compile request and fold it into `prefix_key` when set.
+    pub fn with_hybrid_max_page_bytes(mut self, max_page_bytes: Option<u64>) -> Result<Self> {
+        if let Some(cap) = max_page_bytes {
+            if cap == 0 || cap > crate::hybrid_state_page::MAX_HYBRID_PAGE_BYTES as u64 {
+                return Err(MindfallError::Validation(format!(
+                    "hybrid_max_page_bytes {cap} out of range 1..={}",
+                    crate::hybrid_state_page::MAX_HYBRID_PAGE_BYTES
+                )));
+            }
+        }
+        self.hybrid_max_page_bytes = max_page_bytes;
         if self.hybrid_family.is_some() {
             self.recompute_hybrid_prefix_key()?;
         }
@@ -673,6 +704,16 @@ impl CompiledPageArtifact {
                 return Err(MindfallError::Validation(format!(
                     "compiled hybrid page n_pos {} exceeds requested hybrid_max_prefix_tokens ceiling {max_prefix_tokens}",
                     env.n_pos
+                )));
+            }
+        }
+        if let Some(max_page_bytes) = request.hybrid_max_page_bytes {
+            let expanded =
+                crate::memory_page::hybrid_page_expanded_fp32_bytes(family, &hybrid_bytes)?;
+            if (hybrid_bytes.len() as u64) > max_page_bytes || expanded > max_page_bytes {
+                return Err(MindfallError::Validation(format!(
+                    "compiled hybrid page size (wire={} B, expanded_fp32={expanded} B) exceeds requested hybrid_max_page_bytes ceiling {max_page_bytes}",
+                    hybrid_bytes.len()
                 )));
             }
         }
@@ -2657,6 +2698,17 @@ impl SchedulerInner {
                         return Err(CompileRejectReason::Failed(format!(
                             "compiled hybrid page n_pos {} exceeds effective hybrid_max_prefix_tokens ceiling {max_prefix_tokens}",
                             summary.n_pos
+                        )));
+                    }
+                }
+                if let Some(max_page_bytes) = req.hybrid_max_page_bytes {
+                    if (latent.len() as u64) > max_page_bytes
+                        || summary.expanded_fp32_bytes > max_page_bytes
+                    {
+                        return Err(CompileRejectReason::Failed(format!(
+                            "compiled hybrid page size (wire={} B, expanded_fp32={} B) exceeds effective hybrid_max_page_bytes ceiling {max_page_bytes}",
+                            latent.len(),
+                            summary.expanded_fp32_bytes
                         )));
                     }
                 }

@@ -299,9 +299,15 @@ pub trait LlamaBackend: Send {
     fn exact_model_token_count(&self, _text: &str, _add_special: bool) -> Option<usize> {
         None
     }
-    /// Optional exact model-geometry parameters `(fixed_expanded_bytes, expanded_bytes_per_token)`
-    /// for bounding hybrid prefix packing inside `MAX_HYBRID_PAGE_BYTES`.
+    /// Optional explicit model-geometry parameters `(fixed_expanded_bytes, expanded_bytes_per_token)`
+    /// configured on this backend (takes precedence over `FamilyContract` geometry).
     fn hybrid_page_budget_geometry(&self) -> Option<HybridPageBudgetGeometry> {
+        None
+    }
+    /// Optional model-geometry parameters discovered dynamically from `/health` (used ONLY
+    /// when neither `RuntimeConfig`, explicit backend override, nor `FamilyContract` provides
+    /// exact geometry).
+    fn discovered_hybrid_page_budget_geometry(&self) -> Option<HybridPageBudgetGeometry> {
         None
     }
     /// Bind the adapter fingerprint every hybrid-state page envelope must carry.
@@ -2601,15 +2607,15 @@ impl ServerDiscovery {
 fn parse_hybrid_budget_geometry_from_health(
     health: &serde_json::Value,
 ) -> Option<HybridPageBudgetGeometry> {
-    let explicit_fixed = health
+    // Never guess fixed recurrent-state overhead (which varies widely with Mamba/GDN dims):
+    // require explicit `hybrid_fixed_expanded_bytes` on `/health`.
+    let fixed_expanded_bytes = health
         .get("hybrid_fixed_expanded_bytes")
-        .and_then(|v| v.as_u64());
-    let explicit_per_tok = health
+        .and_then(|v| v.as_u64())?;
+    if let Some(expanded_bytes_per_token) = health
         .get("hybrid_expanded_bytes_per_token")
         .and_then(|v| v.as_u64())
-        .filter(|&v| v > 0);
-    if let (Some(fixed_expanded_bytes), Some(expanded_bytes_per_token)) =
-        (explicit_fixed, explicit_per_tok)
+        .filter(|&v| v > 0)
     {
         return Some(HybridPageBudgetGeometry {
             fixed_expanded_bytes,
@@ -2641,18 +2647,19 @@ fn parse_hybrid_budget_geometry_from_health(
             .checked_mul(head_dim)?
             .checked_mul(4)?;
         let idx_hd = health.get("idx_hd").and_then(|v| v.as_u64()).unwrap_or(128);
+        // Default omitted `idx_kpool` conservatively to `1` (worst-case pooling density) so
+        // models with `idx_kpool = 4` (Qwen4-35B) are never under-bounded.
         let idx_kpool = health
             .get("idx_kpool")
             .and_then(|v| v.as_u64())
             .filter(|&v| v > 0)
-            .unwrap_or(8);
+            .unwrap_or(1);
         let pool_per_tok = idx_hd.checked_mul(4)?.div_ceil(idx_kpool);
         let per_tok = kv_per_tok
             .checked_add(4)?
             .checked_add(n_qsa.checked_mul(pool_per_tok)?)?;
-        let fixed = explicit_fixed.unwrap_or(QWEN4_DEFAULT_FIXED_EXPANDED_BYTES as u64);
         return Some(HybridPageBudgetGeometry {
-            fixed_expanded_bytes: fixed,
+            fixed_expanded_bytes,
             expanded_bytes_per_token: per_tok,
         });
     }
@@ -2666,9 +2673,8 @@ fn parse_hybrid_budget_geometry_from_health(
             .checked_mul(n_kv_heads)?
             .checked_mul(head_dim)?
             .checked_mul(4)?;
-        let fixed = explicit_fixed.unwrap_or(CASCADE_DEFAULT_FIXED_EXPANDED_BYTES as u64);
         return Some(HybridPageBudgetGeometry {
-            fixed_expanded_bytes: fixed,
+            fixed_expanded_bytes,
             expanded_bytes_per_token: per_tok,
         });
     }
@@ -3351,7 +3357,10 @@ impl LlamaBackend for TriPiBackend {
 
     fn hybrid_page_budget_geometry(&self) -> Option<HybridPageBudgetGeometry> {
         self.explicit_hybrid_budget_geometry
-            .or(self.discovered_hybrid_budget_geometry)
+    }
+
+    fn discovered_hybrid_page_budget_geometry(&self) -> Option<HybridPageBudgetGeometry> {
+        self.discovered_hybrid_budget_geometry
     }
 
     fn set_expected_hybrid_adapter_fingerprint(
@@ -6904,6 +6913,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                     .and_then(|r| {
                                         r.with_hybrid_max_prefix_tokens(hctx.max_prefix_tokens)
                                     })
+                                    .and_then(|r| r.with_hybrid_max_page_bytes(hctx.max_page_bytes))
                                 {
                                     let _ = sched.enqueue(req);
                                 }
@@ -7039,6 +7049,7 @@ struct HybridMissCompileContext {
     adapter_fingerprint: Option<String>,
     tmax: u32,
     max_prefix_tokens: Option<u32>,
+    max_page_bytes: Option<u64>,
 }
 
 fn ordered_selected_memory_ids(pages: &[crate::memory_page::PreparedKvPage]) -> Vec<i64> {
@@ -9156,6 +9167,24 @@ pub fn effective_hybrid_prefix_token_budget(
     )
 }
 
+/// Effective hybrid page byte ceiling resolved from `RuntimeConfig::max_hybrid_page_bytes`,
+/// `FamilyContract::max_hybrid_page_bytes`, and `MAX_HYBRID_PAGE_BYTES`.
+pub fn effective_hybrid_page_byte_cap(
+    config: &RuntimeConfig,
+    contract_max_hybrid_page_bytes: Option<u64>,
+) -> usize {
+    let contract_cap = contract_max_hybrid_page_bytes
+        .filter(|&b| b > 0)
+        .map(|b| b.min(MAX_HYBRID_PAGE_BYTES as u64) as usize);
+    match (config.max_hybrid_page_bytes, contract_cap) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => MAX_HYBRID_PAGE_BYTES,
+    }
+    .clamp(1, MAX_HYBRID_PAGE_BYTES)
+}
+
 /// Geometry-aware variant of [`effective_hybrid_prefix_token_budget`].
 pub fn effective_hybrid_prefix_token_budget_with_geometry(
     config: &RuntimeConfig,
@@ -9163,33 +9192,27 @@ pub fn effective_hybrid_prefix_token_budget_with_geometry(
     contract_max_hybrid_page_bytes: Option<u64>,
     geometry: Option<HybridPageBudgetGeometry>,
 ) -> usize {
-    let contract_cap = contract_max_hybrid_page_bytes
-        .filter(|&b| b > 0)
-        .map(|b| b.min(MAX_HYBRID_PAGE_BYTES as u64) as usize);
-    let eff_cap = match (config.max_hybrid_page_bytes, contract_cap) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => MAX_HYBRID_PAGE_BYTES,
-    }
-    .clamp(1, MAX_HYBRID_PAGE_BYTES);
+    let eff_cap = effective_hybrid_page_byte_cap(config, contract_max_hybrid_page_bytes);
     let auto_ceiling = if let Some(geom) = geometry {
         geom.max_tokens_for_cap(eff_cap)
     } else {
+        // Reserve full unshrunk family fixed recurrent-state overhead so sub-256 MiB byte caps
+        // (e.g. 64 MiB) never under-reserve fixed Mamba/GDN state and overshoot `eff_cap`.
         let (fixed, per_tok) = match family {
             Some(HybridFamily::Cascade) => (
-                (eff_cap / 8).min(CASCADE_DEFAULT_FIXED_EXPANDED_BYTES),
+                CASCADE_DEFAULT_FIXED_EXPANDED_BYTES,
                 CASCADE_DEFAULT_EXPANDED_BYTES_PER_TOKEN,
             ),
             Some(HybridFamily::Qwen4) | None => (
-                (eff_cap.saturating_mul(5) / 16).min(QWEN4_DEFAULT_FIXED_EXPANDED_BYTES),
+                QWEN4_DEFAULT_FIXED_EXPANDED_BYTES,
                 QWEN4_DEFAULT_EXPANDED_BYTES_PER_TOKEN,
             ),
         };
         let usable = eff_cap.saturating_sub(fixed);
         let raw = usable / per_tok;
-        if eff_cap >= AUTO_HYBRID_PREFIX_FLOOR_MIN_CAP_BYTES
-            && config.hybrid_prefix_max_tokens.is_none()
+        if config.hybrid_prefix_max_tokens.is_none()
+            && config.max_hybrid_page_bytes.is_none()
+            && eff_cap >= AUTO_HYBRID_PREFIX_FLOOR_MIN_CAP_BYTES
         {
             raw.max(AUTO_HYBRID_PREFIX_TOKEN_BUDGET_FLOOR)
         } else {
@@ -9599,6 +9622,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .hybrid_page_budget_geometry
             .or_else(|| self.backend.hybrid_page_budget_geometry())
             .or_else(|| contract.hybrid_budget_geometry())
+            .or_else(|| self.backend.discovered_hybrid_page_budget_geometry())
     }
 
     /// Exact-match candidate selection over the shared page store.
@@ -9619,6 +9643,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 )
             })?
             .clone();
+        let eff_cap =
+            effective_hybrid_page_byte_cap(&self.config, Some(contract.max_hybrid_page_bytes));
         let eff_geometry = self.resolve_hybrid_budget_geometry(&contract);
         let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
             &self.config,
@@ -9826,6 +9852,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 }
                 continue;
             }
+            if latent_bytes.len() > eff_cap || summary.expanded_fp32_bytes > eff_cap as u64 {
+                if explicit_target.is_some() {
+                    return Err(MindfallError::Validation(format!(
+                        "page {page_ref} size (wire={} B, expanded_fp32={} B) exceeds effective max_hybrid_page_bytes ceiling {eff_cap}",
+                        latent_bytes.len(),
+                        summary.expanded_fp32_bytes
+                    )));
+                }
+                continue;
+            }
             return Ok(Some(HybridPageSelection {
                 page_ref,
                 manifest,
@@ -10010,6 +10046,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let system_prompt = contract.system_prompt.clone();
         let frozen_read_ts = self.next_op_ts();
         let snap = self.store.begin_turn_snapshot();
+        let eff_cap =
+            effective_hybrid_page_byte_cap(&self.config, Some(contract.max_hybrid_page_bytes));
         let eff_geometry = self.resolve_hybrid_budget_geometry(&contract);
         let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
             &self.config,
@@ -10063,6 +10101,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 adapter_fingerprint: adapter_fp,
                 tmax,
                 max_prefix_tokens: u32::try_from(eff_tok_ceiling).ok().filter(|&v| v > 0),
+                max_page_bytes: Some(eff_cap as u64),
             }
         };
         let Some(selection) = self.select_hybrid_page(family, &packed, &page_store)? else {
@@ -10347,6 +10386,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             return Err(MindfallError::Validation(format!(
                 "hybrid capture n_pos {} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}",
                 page.n_pos
+            )));
+        }
+        let expanded_fp32_bytes =
+            crate::memory_page::hybrid_page_expanded_fp32_bytes(family, &page.bytes)?;
+        if page.bytes.len() > cap || expanded_fp32_bytes > cap as u64 {
+            return Err(MindfallError::Validation(format!(
+                "hybrid capture page size (wire={} B, expanded_fp32={expanded_fp32_bytes} B) exceeds effective max_hybrid_page_bytes ceiling {cap}",
+                page.bytes.len()
             )));
         }
         let effective_tmax = page.envelope.tmax;

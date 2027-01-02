@@ -1285,7 +1285,7 @@ fn make_compact_chsp_bytes(
 fn make_family_contract(family: HybridFamily) -> FamilyContract {
     let (fam_str, arch_str) = match family {
         HybridFamily::Qwen4 => ("qwen4", "qwen4exp"),
-        HybridFamily::Cascade => ("cascade3", "cascade3"),
+        HybridFamily::Cascade => ("cascade3", "nemotron_h_moe"),
     };
     let geom = match family {
         HybridFamily::Qwen4 => {
@@ -1318,7 +1318,7 @@ fn make_family_contract(family: HybridFamily) -> FamilyContract {
         "add_generation_prompt": true,
         "system_prompt": "You answer strictly from injected memory evidence.",
         "stop": ["</mem_query>"],
-        "assistant_prefix_utf8": "",
+        "assistant_prefix_utf8": "<|im_start|>assistant\n",
         "assistant_prefix_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "continuation_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "prompt_matrix": [{"name": "user_thinking_off", "sha256": "aa", "utf8_path": "a"}]

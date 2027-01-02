@@ -164,10 +164,7 @@ impl CascadeHeader {
         )
     }
 
-    /// Derive exact linear expanded-FP32 budget geometry `(fixed_expanded_bytes,
-    /// expanded_bytes_per_token)` from this `CascadeHeader` so callers can bound hybrid prefix
-    /// packing strictly inside `MAX_HYBRID_PAGE_BYTES` for any `n_attn` / `n_kv_heads` / `head_dim`.
-    pub fn expanded_budget_geometry(&self) -> Result<HybridPageBudgetGeometry> {
+    fn expanded_fp32_linear_parts(&self) -> Result<(u64, u64)> {
         self.validate()?;
         let header_bytes = (HYBRID_ENVELOPE_BYTES as u64)
             .checked_add(self.encoded_len()? as u64)
@@ -194,12 +191,32 @@ impl CascadeHeader {
             .and_then(|v| v.checked_mul(self.head_dim as u64))
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| MindfallError::Validation("CHSP per-token FP32 overflow".into()))?;
+        Ok((fixed, per_tok))
+    }
+
+    /// Derive exact linear expanded-FP32 budget geometry `(fixed_expanded_bytes,
+    /// expanded_bytes_per_token)` from this `CascadeHeader` so callers can bound hybrid prefix
+    /// packing strictly inside `MAX_HYBRID_PAGE_BYTES` for any `n_attn` / `n_kv_heads` / `head_dim`.
+    pub fn expanded_budget_geometry(&self) -> Result<HybridPageBudgetGeometry> {
+        let (fixed, per_tok) = self.expanded_fp32_linear_parts()?;
         let geom = HybridPageBudgetGeometry {
             fixed_expanded_bytes: fixed,
             expanded_bytes_per_token: per_tok,
         };
         geom.validate()?;
         Ok(geom)
+    }
+
+    /// Exact materialized FP32 byte length of a `CHSP` page at `n_pos` tokens (supports both
+    /// pure-Mamba `n_attn == 0` and hybrid `n_attn > 0` topologies).
+    pub fn expanded_fp32_bytes(&self, n_pos: u32) -> Result<u64> {
+        let (fixed, per_tok) = self.expanded_fp32_linear_parts()?;
+        let variable = (n_pos as u64).checked_mul(per_tok).ok_or_else(|| {
+            MindfallError::Validation("CHSP expanded FP32 variable overflow".into())
+        })?;
+        fixed
+            .checked_add(variable)
+            .ok_or_else(|| MindfallError::Validation("CHSP expanded FP32 size overflow".into()))
     }
 
     /// Serialized family-header byte length.

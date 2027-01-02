@@ -10131,6 +10131,19 @@ fn s3_cli_prompt_turn_routes_into_hybrid_state() {
     let db = fx._dir.path().join("db");
     let pages_dir = fx.pages.root().to_path_buf();
     let contract = fx.contract_path.clone();
+    // Stamp the tiny synthetic mock Cascade model's real geometry into this CLI test's contract
+    // so explicit `--max-hybrid-page-bytes 8388608` (8 MiB < production 32 MiB Mamba state)
+    // reflects the mock model's actual footprint.
+    let mock_page =
+        mindfall::cascade_state_page::CascadeStatePage::decode(&s3_chsp_page(8, 4096)).unwrap();
+    let mock_geom = mock_page.header.expanded_budget_geometry().unwrap();
+    let mut contract_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&contract).unwrap()).unwrap();
+    contract_json["hybrid_fixed_expanded_bytes"] =
+        serde_json::json!(mock_geom.fixed_expanded_bytes);
+    contract_json["hybrid_expanded_bytes_per_token"] =
+        serde_json::json!(mock_geom.expanded_bytes_per_token);
+    std::fs::write(&contract, contract_json.to_string()).unwrap();
     let port = fx.port;
     let seen = Arc::clone(&fx.seen);
     // Release the in-process store handles before the binary opens the same directory.
