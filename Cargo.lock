@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "mindfall"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bincode",
  "candle-core",
@@ -1048,9 +1048,9 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "mongreldb-core"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be4548ce88bf1c342ba6dd46c3595c7839cdb6471063fba1c5a8ec29fb7334a5"
+checksum = "c2faa6f413d0d07b1804b4c8597032746290c3881ef059c3bb65c647bd81ae7d"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1089,18 +1089,18 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-fault"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e6adb414e2e58e314ac18fd1736e55abef331a7cf3996a67aabd37c26ef315"
+checksum = "e4cc70f828495f0a263a5e664f5dfd1cd14e80db7d99955c66654255853e10c6"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "mongreldb-log"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d75d28cbe217f87e81e445c8b931459f419167d5b3dc30a6c8b18a827a7757c"
+checksum = "1028dca79ce11c90bef0c151caa47fcc699139d5a7ef831697f81e111b783df4"
 dependencies = [
  "mongreldb-types",
  "serde",
@@ -1110,9 +1110,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-types"
-version = "0.71.1"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ba9c59a33a06106199aeaabaf918a55a55ef8eb4f14f3a2f21d43bc3d406fd"
+checksum = "790645e15fd9bb19e2cbb03c6ac202625b107724ccd20795db1f58549953e82d"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
