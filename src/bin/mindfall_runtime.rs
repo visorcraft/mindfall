@@ -5654,13 +5654,13 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
             out.events.len(),
             prompt_tokens,
             completion_tokens,
-            out.tokens_generated,
+            out.full_transcript.chars().count(),
             out.kv_tokens_ingested,
             out.final_kv_position
         );
     } else {
         eprintln!(
-            "[mindfall_runtime] events={} stream_chars={} kv_ingested={} kv_pos={}{route_suffix}{verify_suffix}",
+            "[mindfall_runtime] events={} tokens_generated={} kv_ingested={} kv_pos={}{route_suffix}{verify_suffix}",
             out.events.len(),
             out.tokens_generated,
             out.kv_tokens_ingested,

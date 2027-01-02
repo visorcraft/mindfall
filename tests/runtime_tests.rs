@@ -8982,6 +8982,7 @@ struct S3Fixture {
 #[derive(Default)]
 struct S3FixtureOpts {
     cap: Option<usize>,
+    max_tokens: Option<usize>,
     page_hmac_key: Option<Vec<u8>>,
     adapter_fp: Option<String>,
     chat_endpoint: Option<TriPiServerEndpoint>,
@@ -9045,6 +9046,9 @@ fn s3_fixture_with(cfg: S3MockCfg, opts: S3FixtureOpts) -> S3Fixture {
     };
     if let Some(floor) = opts.min_policy_generation {
         config.min_policy_generation = floor;
+    }
+    if let Some(mt) = opts.max_tokens {
+        config.max_tokens = mt;
     }
     let pages = Arc::new(MemoryPageStore::open(dir.path().join("pages")).unwrap());
     let rt = MindfallRuntime::new(
@@ -16777,4 +16781,590 @@ fn llama_server_dynamic_lora_gate_isolates_plain_and_memory_turns() {
         serde_json::json!([{"id": 0, "scale": 0.0}])
     );
     assert_eq!(reqs[2]["cache_prompt"], serde_json::json!(false));
+}
+
+#[test]
+fn tripi_standard_turn_max_tokens_96_does_not_truncate_250_char_answer_and_tracks_usage() {
+    let long_answer = concat!(
+        "Confirmed measurement summary for deployment alpha-77: steady TTFT dropped from ",
+        "2878.7 ms down to 63.8 ms across all 300 questions while preserving strict accuracy ",
+        "and refusing all 10 unanswerable prompts with zero hallucination. ",
+        "Final sentinel marker: END_250_INTACT."
+    );
+    assert!(
+        long_answer.chars().count() >= 250,
+        "test answer must exceed 250 chars (got {})",
+        long_answer.chars().count()
+    );
+    let rogue_answer = "Z".repeat(2_000);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_max_tokens: Arc<Mutex<Vec<Option<u64>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_max_tokens);
+    let ans1 = long_answer.to_string();
+    let ans2 = rogue_answer.clone();
+
+    let srv = thread::spawn(move || {
+        let mut post_idx = 0usize;
+        while post_idx < 3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut s);
+            let body = if req.starts_with("GET /health ") {
+                serde_json::json!({
+                    "status": "ok",
+                    "model": "gemma4-tokcap-test",
+                    "arch": "gemma4",
+                    "effective_context_window": 4096,
+                    "supports_assistant_prefill": true
+                })
+                .to_string()
+            } else {
+                let bstr = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value = serde_json::from_str(bstr).unwrap();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(parsed.get("max_tokens").and_then(|v| v.as_u64()));
+                let reply = match post_idx {
+                    0 => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": ans1}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 42, "completion_tokens": 50}
+                    }),
+                    1 => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": ans1}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 55, "completion_tokens": 48}
+                    }),
+                    _ => {
+                        // Rogue server ignoring max_tokens=4 and sending 2,000 chars.
+                        serde_json::json!({
+                            "choices": [{"message": {"role": "assistant", "content": ans2}, "finish_reason": "length"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+                        })
+                    }
+                };
+                post_idx += 1;
+                reply.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "minicpm-v-4.7-1b".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: false,
+        conversation_id: Some("conv-tokcap-std".into()),
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        // Larger than RuntimeConfig::max_tokens (96) to verify runtime turn budget clamps upstream.
+        max_tokens_per_step: 512,
+        repeat_penalty: None,
+        effective_context_window: Some(4096),
+        extra_cli_args: Vec::new(),
+    });
+
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        backend,
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        RuntimeConfig {
+            max_tokens: 96,
+            ..Default::default()
+        },
+    );
+
+    // 1. 250+ char (~50 BPE token) answer with max_tokens=96 must return completely intact.
+    let out = rt.run_turn("Summarize deployment alpha-77.").unwrap();
+    assert_eq!(out.final_answer, long_answer);
+    assert_eq!(out.tokens_generated, 50);
+    assert_eq!(rt.backend().last_usage(), Some((42, 50)));
+    assert_eq!(rt.backend().raw_max_tokens_per_step_override(), None);
+    assert_eq!(rt.backend().raw_turn_token_budget(), None);
+
+    // 1b. Back-to-back run_turn without reset_kv() still gets a fresh full 96 BPE token budget
+    //     and reports only this turn's generated tokens (48, not cumulative 98).
+    let out_b2b = rt.run_turn("Follow-up on deployment alpha-77.").unwrap();
+    assert_eq!(out_b2b.final_answer, long_answer);
+    assert_eq!(out_b2b.tokens_generated, 48);
+    assert_eq!(rt.backend().last_usage(), Some((97, 98)));
+
+    // 2. max_tokens=0 must fire zero HTTP requests and return an empty answer with 0 tokens.
+    let backend_zero = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "minicpm-v-4.7-1b".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: false,
+        conversation_id: Some("conv-tokcap-zero".into()),
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 96,
+        repeat_penalty: None,
+        effective_context_window: Some(4096),
+        extra_cli_args: Vec::new(),
+    });
+    let mut rt_zero = MindfallRuntime::new(
+        Arc::clone(&store),
+        backend_zero,
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        RuntimeConfig {
+            max_tokens: 0,
+            ..Default::default()
+        },
+    );
+    let out_zero = rt_zero.run_turn("Zero budget question").unwrap();
+    assert!(out_zero.final_answer.is_empty());
+    assert_eq!(out_zero.tokens_generated, 0);
+
+    // 3. Safety/DoS upper bound: a rogue response exceeding max_tokens * 128 chars is bounded.
+    let backend_dos = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "minicpm-v-4.7-1b".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: false,
+        conversation_id: Some("conv-tokcap-dos".into()),
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 4,
+        repeat_penalty: None,
+        effective_context_window: Some(4096),
+        extra_cli_args: Vec::new(),
+    });
+    let mut rt_dos = MindfallRuntime::new(
+        store,
+        backend_dos,
+        Some(embedder),
+        RuntimeConfig {
+            max_tokens: 4,
+            ..Default::default()
+        },
+    );
+    let out_dos = rt_dos.run_turn("Trigger rogue length").unwrap();
+    assert_eq!(out_dos.final_answer.chars().count(), 4 * 128);
+    assert_eq!(out_dos.finish_reason, "length");
+
+    srv.join().unwrap();
+    let caps = seen_max_tokens.lock().unwrap().clone();
+    assert_eq!(caps, vec![Some(96), Some(96), Some(4)]);
+}
+
+#[test]
+fn tripi_standard_turn_multibyte_utf8_and_mem_query_past_max_tokens_chars() {
+    let hop1_preamble = concat!(
+        "Vérification préliminaire (日本語・中文・한국어): ",
+        "inspecting archived deployment metrics ≤ 96 BPE tokens before issuing lookup 🚀✨. ",
+        "Extended reasoning prefix safely past 96 UTF-8 scalar characters. "
+    );
+    assert!(
+        hop1_preamble.chars().count() > 120,
+        "preamble must place <mem_query> past 96 chars"
+    );
+    let hop1_content = format!("{hop1_preamble}<mem_query mode=\"hybrid\">cobalt</mem_query>");
+    let hop2_answer = concat!(
+        "Résumé final: cobalt-service runs on port 9473 with median TTFT ≤ 63.8 ms, ",
+        "zero stale cache leaks (0/10), 日本語テスト完了, 中文校验通过, ",
+        "and full multi-byte UTF-8 preservation across boundaries 🔥✅. ",
+        "Tail check past two hundred fifty characters: UTF8_END_MARKER_OK."
+    );
+    assert!(
+        hop2_answer.chars().count() >= 250,
+        "hop2 answer must exceed 250 UTF-8 chars (got {})",
+        hop2_answer.chars().count()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_caps: Arc<Mutex<Vec<Option<u64>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_caps);
+    let h1 = hop1_content.clone();
+    let h2 = hop2_answer.to_string();
+
+    let srv = thread::spawn(move || {
+        let mut post_idx = 0usize;
+        while post_idx < 2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut s);
+            let body = if req.starts_with("GET /health ") {
+                serde_json::json!({
+                    "status": "ok",
+                    "model": "gemma4-utf8-test",
+                    "arch": "gemma4",
+                    "effective_context_window": 8192,
+                    "supports_assistant_prefill": true
+                })
+                .to_string()
+            } else {
+                let bstr = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value = serde_json::from_str(bstr).unwrap();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(parsed.get("max_tokens").and_then(|v| v.as_u64()));
+                let reply = if post_idx == 0 {
+                    serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": h1}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 60, "completion_tokens": 30}
+                    })
+                } else {
+                    serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": h2}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 110, "completion_tokens": 52}
+                    })
+                };
+                post_idx += 1;
+                reply.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    store
+        .insert_memory(&mindfall::store::MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 1,
+            symbol_path: "ops/cobalt.md".into(),
+            content: "cobalt-service listens on port 9473".into(),
+            dense_vec: None,
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
+                "cobalt-service listens on port 9473",
+                1.0,
+            ),
+            valid_from_ts: 1,
+            valid_to_ts: 10_000_000,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "qwen35-test".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: true,
+        conversation_id: Some("conv-utf8-hop".into()),
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 96,
+        repeat_penalty: None,
+        effective_context_window: Some(8192),
+        extra_cli_args: Vec::new(),
+    });
+
+    let mut rt = MindfallRuntime::new(
+        store,
+        backend,
+        Some(embedder),
+        RuntimeConfig {
+            max_tokens: 96,
+            ..Default::default()
+        },
+    );
+    let out = rt.run_turn("Check cobalt port with UTF-8 output").unwrap();
+    srv.join().unwrap();
+
+    // Protocol tag past char 96 was intercepted cleanly and hop 2 decremented BPE budget (96 - 30 = 66).
+    assert_eq!(out.events.len(), 1);
+    assert!(matches!(out.events[0].op, MemoryControlOp::Query(_)));
+    assert_eq!(seen_caps.lock().unwrap().as_slice(), &[Some(96), Some(66)]);
+    assert!(!out.final_answer.contains("<mem_query"));
+    assert!(out
+        .final_answer
+        .contains("Vérification préliminaire (日本語・中文・한국어)"));
+    assert!(out.final_answer.contains("UTF8_END_MARKER_OK."));
+    assert!(out.final_answer.contains("日本語テスト完了, 中文校验通过"));
+    assert_eq!(out.tokens_generated, 82);
+    assert_eq!(rt.backend().last_usage(), Some((170, 82)));
+}
+
+#[test]
+fn tripi_hybrid_text_turn_max_tokens_96_preserves_250_char_answer_and_guards_late_protocol_tag() {
+    let long_hybrid_answer = concat!(
+        "Hybrid restored résumé: cobalt beacon runs on port 9473 with median TTFT ≤ 63.8 ms ",
+        "and full 日本語 + UTF-8 integrity across all 300 queries while preserving exact BPE ",
+        "token accounting and refusing unanswerable prompts cleanly. ",
+        "Sentinel: HYBRID_250_CHAR_OK."
+    );
+    assert!(long_hybrid_answer.chars().count() >= 250);
+
+    let mut cfg = s3_ok_cfg("qwen4");
+    cfg.chat_content = long_hybrid_answer.to_string();
+    let mut fx = s3_fixture_with(
+        cfg,
+        S3FixtureOpts {
+            max_tokens: Some(96),
+            ..Default::default()
+        },
+    );
+    let cap = fx
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            Some(0),
+            Some(64),
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        cap,
+        mindfall::runtime::HybridCaptureOutcome::Published { .. }
+    ));
+
+    fx.seen.lock().unwrap().clear();
+    fx.rt.backend_mut().set_max_tokens_per_step(Some(96));
+    let out = fx.rt.run_turn_with_hybrid_state(S3_Q).unwrap();
+    assert_eq!(out.final_answer, long_hybrid_answer);
+    // Mock server reports usage.completion_tokens = 4 (real server BPE count, not char count).
+    assert_eq!(out.tokens_generated, 4);
+    assert_eq!(fx.rt.backend().raw_max_tokens_per_step_override(), Some(96));
+    let chat_req = s3_requests(&fx.seen)
+        .into_iter()
+        .find(|(f, _, _)| f.starts_with("POST /v1/chat/completions"))
+        .expect("hybrid chat request");
+    let chat_json: serde_json::Value = serde_json::from_slice(&chat_req.2).unwrap();
+    assert_eq!(chat_json["max_tokens"], serde_json::json!(96));
+
+    // A forbidden <mem_query> emitted past char 96 in a hybrid-state turn MUST still fail closed.
+    let late_tag_answer = format!(
+        "{} <mem_query mode=\"hybrid\">forbidden</mem_query> tail",
+        "Safe prefix padding beyond ninety-six characters before forbidden protocol tag emission. "
+            .repeat(2)
+    );
+    assert!(late_tag_answer.find("<mem_query").unwrap() > 120);
+    let mut cfg_bad = s3_ok_cfg("qwen4");
+    cfg_bad.chat_content = late_tag_answer;
+    let mut fx_bad = s3_fixture_with(
+        cfg_bad,
+        S3FixtureOpts {
+            max_tokens: Some(96),
+            ..Default::default()
+        },
+    );
+    let cap_bad = fx_bad
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            Some(0),
+            Some(64),
+            None,
+            &fx_bad.pages,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        cap_bad,
+        mindfall::runtime::HybridCaptureOutcome::Published { .. }
+    ));
+    let err = fx_bad
+        .rt
+        .run_turn_with_hybrid_state(S3_Q)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("<mem_query>/<mem_load> during a hybrid-state turn"),
+        "expected fail-closed validation error for late <mem_query>, got: {err}"
+    );
+}
+
+#[test]
+fn token_by_token_backend_enforces_exact_max_tokens_cap_on_standard_and_hybrid_turns() {
+    // 1. Standard turn on ScriptedLlamaBackend (1 step == 1 token) must cap strictly at max_tokens.
+    let long_script: String = (0..260)
+        .map(|i| match i % 4 {
+            0 => 'A',
+            1 => 'é',
+            2 => '日',
+            _ => '9',
+        })
+        .collect();
+    assert_eq!(long_script.chars().count(), 260);
+    let expected_96: String = long_script.chars().take(96).collect();
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path().join("std_db"), 32).unwrap());
+    let backend = ScriptedLlamaBackend::from_script(&long_script);
+    assert!(!backend.sample_steps_are_utf8_chars());
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        backend,
+        None,
+        RuntimeConfig {
+            max_tokens: 96,
+            ..Default::default()
+        },
+    );
+    let out = rt.run_turn("cap at 96 real tokens").unwrap();
+    assert_eq!(out.final_answer, expected_96);
+    assert_eq!(out.final_answer.chars().count(), 96);
+    assert_eq!(out.tokens_generated, 96);
+    assert_eq!(
+        out.final_kv_position,
+        out.kv_tokens_ingested + out.tokens_generated
+    );
+
+    // 2. Hybrid turn on a token-by-token mock backend (sample_steps_are_utf8_chars() == false)
+    //    must enforce sampled_steps >= max_tokens strictly at 20 tokens.
+    struct TokenStepHybridBackend {
+        inner: ScriptedLlamaBackend,
+        contract: mindfall::model_family::FamilyContract,
+        restored: bool,
+    }
+    impl LlamaBackend for TokenStepHybridBackend {
+        fn tokenize(&self, text: &str, add_special: bool) -> mindfall::Result<Vec<i32>> {
+            self.inner.tokenize(text, add_special)
+        }
+        fn detokenize(&self, token: i32) -> mindfall::Result<String> {
+            self.inner.detokenize(token)
+        }
+        fn ingest_tokens(&mut self, tokens: &[i32]) -> mindfall::Result<()> {
+            self.inner.ingest_tokens(tokens)
+        }
+        fn sample_next_token(&mut self) -> mindfall::Result<Option<i32>> {
+            self.inner.sample_next_token()
+        }
+        fn kv_position(&self) -> usize {
+            self.inner.kv_position()
+        }
+        fn reset_kv(&mut self) -> mindfall::Result<()> {
+            self.inner.reset_kv()
+        }
+        fn supports_qwen4_hybrid_state(&self) -> bool {
+            true
+        }
+        fn supports_hybrid_state(&self) -> bool {
+            true
+        }
+        fn hybrid_state_family(&self) -> Option<mindfall::hybrid_state_page::HybridFamily> {
+            Some(mindfall::hybrid_state_page::HybridFamily::Qwen4)
+        }
+        fn hybrid_serving_contract(&self) -> Option<&mindfall::model_family::FamilyContract> {
+            Some(&self.contract)
+        }
+        fn load_hybrid_state(
+            &mut self,
+            _family: mindfall::hybrid_state_page::HybridFamily,
+            _page_bytes: &[u8],
+            _tenant_id: &str,
+            _model: Option<&str>,
+        ) -> mindfall::Result<mindfall::runtime::HybridLoadOutcome> {
+            Ok(mindfall::runtime::HybridLoadOutcome::Stored { n_pos: 8 })
+        }
+        fn stage_hybrid_restore(
+            &mut self,
+            _tenant_id: &str,
+            _messages: Vec<serde_json::Value>,
+        ) -> mindfall::Result<()> {
+            Ok(())
+        }
+        fn begin_hybrid_generation(&mut self) -> mindfall::Result<()> {
+            self.restored = true;
+            Ok(())
+        }
+        fn confirmed_hybrid_state_restore(&self) -> Option<bool> {
+            self.restored.then_some(true)
+        }
+    }
+
+    // Reuse a valid captured hybrid page via s3_fixture, then attach TokenStepHybridBackend.
+    let mut fx = s3_fixture(s3_ok_cfg("qwen4"), None);
+    let cap = fx
+        .rt
+        .capture_hybrid_state_for_question(
+            S3_Q,
+            Some(S3_SYS_PROMPT),
+            None,
+            4096,
+            Some(0),
+            Some(64),
+            None,
+            &fx.pages,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        cap,
+        mindfall::runtime::HybridCaptureOutcome::Published { .. }
+    ));
+    let contract = mindfall::model_family::FamilyContract::load(&fx.contract_path).unwrap();
+    let tok_stream = "T".repeat(100);
+    let tok_backend = TokenStepHybridBackend {
+        inner: ScriptedLlamaBackend::from_script(&tok_stream),
+        contract,
+        restored: false,
+    };
+    assert!(!tok_backend.sample_steps_are_utf8_chars());
+    let mut rt_tok_hybrid = MindfallRuntime::new(
+        Arc::clone(&fx.store),
+        tok_backend,
+        Some(Arc::new(HashEmbeddingProvider::new(32))),
+        RuntimeConfig {
+            max_tokens: 20,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_store(Some(Arc::clone(&fx.pages)));
+    let out_h = rt_tok_hybrid.run_turn_with_hybrid_state(S3_Q).unwrap();
+    assert_eq!(out_h.final_answer, "T".repeat(20));
+    assert_eq!(out_h.tokens_generated, 20);
 }

@@ -585,6 +585,10 @@ struct MockTriPiMmState {
     /// When Some(Some(b)), chat completions sets `hybrid_state_restored: b`;
     /// when Some(None), chat completions omits `hybrid_state_restored` completely.
     override_chat_restored: Option<Option<bool>>,
+    /// Optional custom assistant content returned by mock `/v1/chat/completions`.
+    override_chat_content: Option<String>,
+    /// Optional custom `usage.completion_tokens` returned by mock `/v1/chat/completions`.
+    override_chat_completion_tokens: Option<usize>,
     uploaded_versions: Vec<u16>,
     uploaded_quants: Vec<HybridRecurrentQuant>,
     uploaded_byte_lens: Vec<usize>,
@@ -885,6 +889,8 @@ fn spawn_mock_tripi_mm_server(
                     st.prefix_mismatch_rejections += 1;
                 }
                 let restored_override = st.override_chat_restored;
+                let content_override = st.override_chat_content.clone();
+                let completion_tokens_override = st.override_chat_completion_tokens;
                 drop(st);
 
                 if prefix_mismatch {
@@ -918,14 +924,21 @@ fn spawn_mock_tripi_mm_server(
                         "pp_tps": 588.0,
                         "hybrid_state_inject_ms": 5.4
                     });
+                    let content_str = content_override.unwrap_or_else(|| {
+                        format!(
+                            "Restored suffix answer for: {q_text} [digest:{}]",
+                            &pin_digest[..8]
+                        )
+                    });
+                    let completion_toks = completion_tokens_override.unwrap_or(9);
                     let mut resp_json = serde_json::json!({
                         "choices": [{
                             "message": {
-                                "content": format!("Restored suffix answer for: {q_text} [digest:{}]", &pin_digest[..8])
+                                "content": content_str
                             },
                             "finish_reason": "stop"
                         }],
-                        "usage": {"prompt_tokens": 18, "completion_tokens": 9},
+                        "usage": {"prompt_tokens": 18, "completion_tokens": completion_toks},
                     });
                     match restored_override {
                         None => {
@@ -3885,6 +3898,178 @@ fn mock_rejects_suffix_restore_with_mismatched_pre_user_prefix() {
     assert_eq!(srv_state.lock().unwrap().prefix_mismatch_rejections, 1);
 
     drop(backend);
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}
+
+#[test]
+fn multimodal_hybrid_turn_max_tokens_96_preserves_full_250_char_and_utf8_answer() {
+    let dir = tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let page_dir = dir.path().join("pages");
+    let store = Arc::new(MindfallStore::create(&db_dir, 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let page_store = Arc::new(MemoryPageStore::open(&page_dir).unwrap());
+    let contract = write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), TEST_SYS_PROMPT);
+
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: 16 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            model_name: "minicpm-v-4.7-1b".to_string(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: contract.system_prompt.clone(),
+        pin_prefix: false,
+        conversation_id: Some("suite3-mm-tokcap".into()),
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 96,
+        repeat_penalty: None,
+        effective_context_window: Some(4096),
+        extra_cli_args: Vec::new(),
+    })
+    .with_family_contract(Some(contract.clone()))
+    .with_keep_hybrid_resident(true);
+
+    let cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 20_000,
+        max_tokens: 96,
+        hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+        mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+        ..Default::default()
+    };
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        backend,
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        cfg,
+    )
+    .with_kv_page_store(Some(Arc::clone(&page_store)));
+
+    let rec = archive_multimodal_evidence(
+        &store,
+        embedder.as_ref(),
+        &MultimodalEvidenceInput {
+            tenant_id: 1,
+            repo_id: 1,
+            modality: MediaModality::Image,
+            media_ref: "suite3_receipt_tokcap.png".into(),
+            media_bytes: b"PNG-SUITE3-RECEIPT-TOKCAP-96".to_vec(),
+            transcript_or_ocr: "suite3 invoice total 4820.50 USD benchmark receipt".into(),
+            captured_at_ns: 10_000,
+            source_revision: "rev-tokcap-1".into(),
+        },
+    )
+    .unwrap();
+    let cap = rt
+        .capture_multimodal_hybrid_page(
+            &[HybridMultimodalImageInput {
+                memory_id: rec.memory_id,
+                mime_type: "image/png".into(),
+                media_bytes: b"PNG-SUITE3-RECEIPT-TOKCAP-96".to_vec(),
+            }],
+            None,
+            None,
+            4096,
+            Some(64),
+            Some(64),
+            None,
+            &page_store,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(cap, HybridCaptureOutcome::Published { .. }));
+
+    // 1. 260+ char multi-byte UTF-8 (~50 BPE token) completion with max_tokens=96 must return intact.
+    let expected_answer = concat!(
+        "Résumé of suite3 invoice receipt: total billed amount is 4820.50 USD, ",
+        "latency ≤ 63.8 ms, verified against archived multimodal MHSP v3 state ",
+        "(日本語テスト・中文检验・éàü 🚀) with zero 96-char truncation across the ",
+        "complete assistant completion. Tail sentinel: MM_250_CHARS_INTACT."
+    );
+    assert!(
+        expected_answer.chars().count() >= 250,
+        "expected answer must exceed 250 UTF-8 chars (got {})",
+        expected_answer.chars().count()
+    );
+    {
+        let mut st = srv_state.lock().unwrap();
+        st.override_chat_content = Some(expected_answer.to_string());
+        st.override_chat_completion_tokens = Some(50);
+    }
+
+    let out = match rt
+        .run_multimodal_turn_with_hybrid_state("What is the suite3 invoice total?", None, None)
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored, got {other:?}"),
+    };
+    assert_eq!(out.final_answer, expected_answer);
+    assert_eq!(out.tokens_generated, 50);
+    assert_eq!(
+        out.backend_injection_confirmation,
+        BackendInjectionConfirmation::Confirmed
+    );
+    assert_eq!(rt.backend().raw_max_tokens_per_step_override(), None);
+    {
+        let st = srv_state.lock().unwrap();
+        let last_payload = st.chat_payloads.last().expect("chat payload");
+        assert_eq!(last_payload["max_tokens"], serde_json::json!(96));
+    }
+
+    // 2. Late <mem_query> past char 96 in multimodal hybrid turn MUST still fail closed.
+    let late_tag = format!(
+        "{} <mem_query mode=\"hybrid\">disallowed</mem_query> end",
+        "Prefix text intentionally longer than ninety-six UTF-8 characters before tag. ".repeat(2)
+    );
+    assert!(late_tag.find("<mem_query").unwrap() > 120);
+    {
+        let mut st = srv_state.lock().unwrap();
+        st.override_chat_content = Some(late_tag);
+        st.override_chat_completion_tokens = Some(42);
+    }
+    let err = rt
+        .run_multimodal_turn_with_hybrid_state("What is the suite3 invoice total?", None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("<mem_query>/<mem_load> during a multimodal hybrid-state turn"),
+        "expected fail-closed validation error for late <mem_query>, got: {err}"
+    );
+
+    // 3. Empty assistant completion drains cleanly without error.
+    {
+        let mut st = srv_state.lock().unwrap();
+        st.override_chat_content = Some(String::new());
+        st.override_chat_completion_tokens = Some(0);
+    }
+    let out_empty = match rt
+        .run_multimodal_turn_with_hybrid_state("What is the suite3 invoice total?", None, None)
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored for empty completion, got {other:?}"),
+    };
+    assert!(out_empty.final_answer.is_empty());
+    assert_eq!(out_empty.tokens_generated, 0);
+
     srv_stop.store(true, Ordering::Release);
     let _ = std::net::TcpStream::connect(addr);
     srv_handle.join().unwrap();

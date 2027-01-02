@@ -208,6 +208,23 @@ pub trait LlamaBackend: Send {
     fn effective_max_tokens_per_step(&self) -> Option<usize> {
         None
     }
+    /// Whether `sample_next_token()` drains a pre-generated UTF-8 character stream whose
+    /// real model token budget is already enforced upstream (e.g. `TriPiBackend` passing
+    /// `max_tokens` to `tripi-server` / `llama-server` / `tripi-cli`).
+    ///
+    /// Token-by-token backends (`LlamaCppBackend`, `ScriptedLlamaBackend`, and test mocks)
+    /// return `false` so `MindfallRuntime` enforces `sampled_steps >= max_tokens` directly.
+    fn sample_steps_are_utf8_chars(&self) -> bool {
+        false
+    }
+    /// Optional turn-level BPE token ceiling installed by `MindfallRuntime` for the active
+    /// turn without modifying the caller's `raw_max_tokens_per_step_override()`.
+    fn set_turn_token_budget(&mut self, _max_tokens: Option<usize>) {}
+    /// Raw turn-level BPE token ceiling currently installed by `MindfallRuntime` (`None` if
+    /// unset), used to save and restore cleanly across turns and fallbacks.
+    fn raw_turn_token_budget(&self) -> Option<usize> {
+        None
+    }
     /// Optional effective model context window (tokens) used for aggregate `<mem_result>` budgeting.
     fn effective_context_window(&self) -> Option<usize> {
         None
@@ -875,6 +892,8 @@ pub struct TriPiBackend {
     kv_pos: usize,
     step_count: usize,
     turn_max_tokens_override: Option<usize>,
+    runtime_turn_max_tokens: Option<usize>,
+    runtime_turn_completion_baseline: usize,
     pending_mongrel_kv_v2_raw: Option<Arc<Vec<u8>>>,
     pending_mongrel_kv_page_handle: Option<String>,
     pending_mongrel_kv_sha256: Option<String>,
@@ -1032,6 +1051,8 @@ impl TriPiBackend {
             kv_pos: 0,
             step_count: 0,
             turn_max_tokens_override: None,
+            runtime_turn_max_tokens: None,
+            runtime_turn_completion_baseline: 0,
             pending_mongrel_kv_v2_raw: None,
             pending_mongrel_kv_page_handle: None,
             pending_mongrel_kv_sha256: None,
@@ -1439,12 +1460,36 @@ impl TriPiBackend {
         }
     }
 
+    /// Effective BPE `max_tokens` budget for the next upstream generation request.
+    ///
+    /// - If a per-turn request override (`set_max_tokens_per_step`) is installed, it acts as a
+    ///   cumulative turn budget (also bounded by `runtime_turn_max_tokens` when set).
+    /// - Otherwise, each step is bounded by `self.config.max_tokens_per_step`, clamped by any
+    ///   remaining `runtime_turn_max_tokens` turn budget.
+    fn effective_request_max_tokens(&self) -> usize {
+        let turn_used = self
+            .accum_completion_tokens
+            .saturating_sub(self.runtime_turn_completion_baseline);
+        match (self.turn_max_tokens_override, self.runtime_turn_max_tokens) {
+            (Some(ov), Some(turn_cap)) => ov
+                .saturating_sub(self.accum_completion_tokens)
+                .min(turn_cap.saturating_sub(turn_used)),
+            (Some(ov), None) => ov.saturating_sub(self.accum_completion_tokens),
+            (None, Some(turn_cap)) => self
+                .config
+                .max_tokens_per_step
+                .min(turn_cap.saturating_sub(turn_used)),
+            (None, None) => self.config.max_tokens_per_step,
+        }
+    }
+
+    fn has_cumulative_turn_budget(&self) -> bool {
+        self.turn_max_tokens_override.is_some() || self.runtime_turn_max_tokens.is_some()
+    }
+
     fn fetch_next_chunk(&mut self) -> Result<String> {
-        let effective_max_tokens = match self.turn_max_tokens_override {
-            Some(budget) => budget.saturating_sub(self.accum_completion_tokens),
-            None => self.config.max_tokens_per_step,
-        };
-        if self.turn_max_tokens_override.is_some() && effective_max_tokens == 0 {
+        let effective_max_tokens = self.effective_request_max_tokens();
+        if self.has_cumulative_turn_budget() && effective_max_tokens == 0 {
             // Discard any unconsumed staged page without erasing an already-confirmed
             // injection from an earlier step in this same turn (Codex R22-P2-01).
             self.pending_mongrel_kv_v2_raw = None;
@@ -2664,6 +2709,21 @@ fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Re
 
 const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Generous upper bound on UTF-8 scalar characters per BPE model token used solely as a
+/// DoS/safety cap when draining pre-generated char-stream backends (`TriPiBackend`).
+/// Real BPE token limits are enforced upstream via `max_tokens` in the server/CLI request.
+const MAX_UTF8_CHARS_PER_MODEL_TOKEN: usize = 128;
+
+fn max_sample_steps_for_backend<B: LlamaBackend>(backend: &B, token_budget: usize) -> usize {
+    if backend.sample_steps_are_utf8_chars() {
+        token_budget
+            .saturating_mul(MAX_UTF8_CHARS_PER_MODEL_TOKEN)
+            .min(MAX_HTTP_RESPONSE_BYTES as usize)
+    } else {
+        token_budget
+    }
+}
+
 fn read_bounded_http_response(stream: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::new();
     let mut limited = stream.take(MAX_HTTP_RESPONSE_BYTES + 1);
@@ -3147,6 +3207,7 @@ impl LlamaBackend for TriPiBackend {
         self.discovery_attempted_this_turn = false;
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
+        self.runtime_turn_completion_baseline = 0;
         self.latest_prompt_tokens = None;
         self.latest_completion_tokens = None;
         self.usage_steps = 0;
@@ -3182,6 +3243,7 @@ impl LlamaBackend for TriPiBackend {
         self.discovery_attempted_this_turn = false;
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
+        self.runtime_turn_completion_baseline = 0;
         self.latest_prompt_tokens = None;
         self.latest_completion_tokens = None;
         self.usage_steps = 0;
@@ -3229,6 +3291,23 @@ impl LlamaBackend for TriPiBackend {
             .or(Some(self.config.max_tokens_per_step))
     }
 
+    fn sample_steps_are_utf8_chars(&self) -> bool {
+        true
+    }
+
+    fn set_turn_token_budget(&mut self, max_tokens: Option<usize>) {
+        self.runtime_turn_max_tokens = max_tokens;
+        self.runtime_turn_completion_baseline = if max_tokens.is_some() {
+            self.accum_completion_tokens
+        } else {
+            0
+        };
+    }
+
+    fn raw_turn_token_budget(&self) -> Option<usize> {
+        self.runtime_turn_max_tokens
+    }
+
     fn effective_context_window(&self) -> Option<usize> {
         self.config
             .effective_context_window
@@ -3248,10 +3327,7 @@ impl LlamaBackend for TriPiBackend {
     }
 
     fn remaining_generation_budget(&self) -> Option<usize> {
-        Some(match self.turn_max_tokens_override {
-            Some(b) => b.saturating_sub(self.accum_completion_tokens),
-            None => self.config.max_tokens_per_step,
-        })
+        Some(self.effective_request_max_tokens())
     }
 
     fn ensure_capabilities_discovered(&mut self) {
@@ -3554,6 +3630,7 @@ impl LlamaBackend for TriPiBackend {
         self.in_mid_turn_continuation = false;
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
+        self.runtime_turn_completion_baseline = 0;
         self.latest_prompt_tokens = None;
         self.latest_completion_tokens = None;
         self.usage_steps = 0;
@@ -4742,6 +4819,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         literal_hints: Option<&[String]>,
         hybrid_miss_ctx: Option<HybridMissCompileContext>,
     ) -> Result<RuntimeTurnOutput> {
+        let prev_turn_token_budget = self.backend.raw_turn_token_budget();
+        self.backend
+            .set_turn_token_budget(Some(self.config.max_tokens));
         let res = self.run_turn_with_kv_page_and_hints_inner(
             prompt,
             latent_signals,
@@ -4749,8 +4829,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             literal_hints,
             hybrid_miss_ctx,
         );
-        // Guarantee pending MongrelKV state and literal hints are cleared on EVERY turn exit,
-        // including early validation/protocol/generation errors (Codex P1-01).
+        // Guarantee pending MongrelKV state, literal hints, and turn token budget are
+        // restored on EVERY turn exit, including early validation/protocol/generation errors (Codex P1-01).
+        self.backend.set_turn_token_budget(prev_turn_token_budget);
         self.backend.clear_pending_mongrel_kv_state();
         res
     }
@@ -6051,18 +6132,26 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut final_answer = String::new();
         let mut pending = String::new();
         let mut events = Vec::new();
-        let mut tokens_generated = 0usize;
+        let mut sampled_steps = 0usize;
         let mut retires_this_turn = 0usize;
         let mut refused_write_intent_ops = 0usize;
         let mut saw_mutation_event = false;
         let mut saw_as_of_query = false;
         let mut query_hops = 0usize;
+        let prev_completion_tokens = self.backend.last_usage().map(|(_, c)| c).unwrap_or(0);
+        let effective_turn_token_budget = self
+            .backend
+            .raw_max_tokens_per_step_override()
+            .map(|ov| ov.min(self.config.max_tokens))
+            .unwrap_or(self.config.max_tokens);
+        let max_sample_steps =
+            max_sample_steps_for_backend(&self.backend, effective_turn_token_budget);
 
-        while tokens_generated < self.config.max_tokens {
+        while sampled_steps < max_sample_steps {
             let Some(tok) = self.backend.sample_next_token()? else {
                 break;
             };
-            tokens_generated += 1;
+            sampled_steps += 1;
             let piece = self.backend.detokenize(tok)?;
             full_transcript.push_str(&piece);
             pending.push_str(&piece);
@@ -7273,6 +7362,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             Some(sched.telemetry())
         } else {
             None
+        };
+
+        // Prefer authoritative server completion token count over char-stream steps when available.
+        let tokens_generated = if max_sample_steps == 0 {
+            0
+        } else {
+            self.backend
+                .last_usage()
+                .map(|(_, completion)| completion.saturating_sub(prev_completion_tokens))
+                .unwrap_or(sampled_steps)
         };
 
         Ok(RuntimeTurnOutput {
@@ -11637,8 +11736,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut answer = String::new();
         let mut sampled_steps = 0usize;
         let mut failure: Option<MindfallError> = None;
+        let max_sample_steps = max_sample_steps_for_backend(&self.backend, eff_max_tokens);
         loop {
-            if sampled_steps >= self.config.max_tokens {
+            if sampled_steps >= max_sample_steps {
                 break;
             }
             match self.backend.sample_next_token() {
@@ -11672,11 +11772,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             return Err(e);
         }
         // Prefer authoritative server completion token count over char-stream steps when available.
-        let tokens_generated = self
-            .backend
-            .last_usage()
-            .map(|(_, completion)| completion)
-            .unwrap_or(sampled_steps);
+        let tokens_generated = if max_sample_steps == 0 {
+            0
+        } else {
+            self.backend
+                .last_usage()
+                .map(|(_, completion)| completion)
+                .unwrap_or(sampled_steps)
+        };
 
         let backend_injection_confirmation = match self.backend.confirmed_hybrid_state_restore() {
             Some(true) => BackendInjectionConfirmation::Confirmed,
@@ -13255,8 +13358,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let mut answer = String::new();
         let mut sampled_steps = 0usize;
         let mut failure: Option<MindfallError> = None;
+        let max_sample_steps = max_sample_steps_for_backend(&self.backend, eff_max_tokens);
         loop {
-            if sampled_steps >= self.config.max_tokens {
+            if sampled_steps >= max_sample_steps {
                 break;
             }
             match self.backend.sample_next_token() {
@@ -13282,11 +13386,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if let Some(e) = failure {
             return Err(e);
         }
-        let tokens_generated = self
-            .backend
-            .last_usage()
-            .map(|(_, completion)| completion)
-            .unwrap_or(sampled_steps);
+        let tokens_generated = if max_sample_steps == 0 {
+            0
+        } else {
+            self.backend
+                .last_usage()
+                .map(|(_, completion)| completion)
+                .unwrap_or(sampled_steps)
+        };
         let backend_injection_confirmation = match self.backend.confirmed_hybrid_state_restore() {
             Some(true) => BackendInjectionConfirmation::Confirmed,
             Some(false) => BackendInjectionConfirmation::Denied,
@@ -13707,5 +13814,87 @@ mod hybrid_state_transport_tests {
                 "near-usize::MAX chunk length (delta={delta}) must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn max_sample_steps_and_turn_budget_distinguish_char_stream_vs_token_backends() {
+        let scripted = ScriptedLlamaBackend::from_script("hello");
+        assert!(!scripted.sample_steps_are_utf8_chars());
+        assert_eq!(max_sample_steps_for_backend(&scripted, 0), 0);
+        assert_eq!(max_sample_steps_for_backend(&scripted, 96), 96);
+        assert_eq!(max_sample_steps_for_backend(&scripted, 16_384), 16_384);
+
+        let mut tripi = TriPiBackend::new(TriPiConfig {
+            mode: TriPiMode::Server {
+                host: "127.0.0.1".into(),
+                port: 1,
+                model_name: String::new(),
+            },
+            server_endpoint: TriPiServerEndpoint::ChatCompletions,
+            system_prompt: None,
+            pin_prefix: false,
+            conversation_id: None,
+            drafter_path: None,
+            drafter_k: None,
+            mmproj_path: None,
+            image_path: None,
+            npu_cache_path: None,
+            profile: None,
+            max_tokens_per_step: 512,
+            repeat_penalty: None,
+            effective_context_window: None,
+            extra_cli_args: Vec::new(),
+        });
+        assert!(tripi.sample_steps_are_utf8_chars());
+        assert_eq!(max_sample_steps_for_backend(&tripi, 0), 0);
+        assert_eq!(
+            max_sample_steps_for_backend(&tripi, 96),
+            96 * MAX_UTF8_CHARS_PER_MODEL_TOKEN
+        );
+        assert_eq!(
+            max_sample_steps_for_backend(&tripi, usize::MAX),
+            MAX_HTTP_RESPONSE_BYTES as usize
+        );
+
+        // No override, no runtime turn cap -> per-step config cap.
+        assert_eq!(tripi.effective_request_max_tokens(), 512);
+        assert!(!tripi.has_cumulative_turn_budget());
+
+        // Runtime turn cap smaller than step cap clamps request max_tokens and tracks accum usage.
+        tripi.set_turn_token_budget(Some(96));
+        assert_eq!(tripi.raw_turn_token_budget(), Some(96));
+        assert!(tripi.has_cumulative_turn_budget());
+        assert_eq!(tripi.effective_request_max_tokens(), 96);
+        assert_eq!(tripi.remaining_generation_budget(), Some(96));
+        tripi.accum_completion_tokens = 30;
+        assert_eq!(tripi.effective_request_max_tokens(), 66);
+
+        // Large runtime turn cap (default 16_384) preserves full per-step cap across hops.
+        tripi.set_turn_token_budget(Some(16_384));
+        assert_eq!(tripi.effective_request_max_tokens(), 512);
+
+        // Fresh turn installed without reset_kv() starts from current accum baseline.
+        tripi.accum_completion_tokens = 96;
+        tripi.set_turn_token_budget(Some(96));
+        assert_eq!(tripi.effective_request_max_tokens(), 96);
+        tripi.accum_completion_tokens = 126; // +30 tokens in this turn
+        assert_eq!(tripi.effective_request_max_tokens(), 66);
+
+        // Per-request override (--serve) bounds cumulatively from 0 and is clamped by turn cap.
+        tripi.accum_completion_tokens = 30;
+        tripi.set_turn_token_budget(Some(60));
+        tripi.set_max_tokens_per_step(Some(80));
+        assert_eq!(tripi.effective_request_max_tokens(), 50); // min(80 - 30, 60 - 0)
+        tripi.accum_completion_tokens = 75; // +45 in this turn
+        assert_eq!(tripi.effective_request_max_tokens(), 5); // min(80 - 75, 60 - 45)
+        tripi.accum_completion_tokens = 80;
+        assert_eq!(tripi.effective_request_max_tokens(), 0);
+
+        // Restoring turn budget leaves explicit per-step override intact.
+        tripi.accum_completion_tokens = 60;
+        tripi.set_turn_token_budget(None);
+        assert_eq!(tripi.raw_turn_token_budget(), None);
+        assert_eq!(tripi.raw_max_tokens_per_step_override(), Some(80));
+        assert_eq!(tripi.effective_request_max_tokens(), 20); // 80 - 60
     }
 }
