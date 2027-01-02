@@ -17551,7 +17551,14 @@ impl MemoryPageManifest {
                 ));
             }
             match self.next_image_idx {
-                Some(idx) if (1..=MHSP_MAX_NEXT_IMAGE_IDX).contains(&idx) => {}
+                Some(idx) if (1..=MHSP_MAX_NEXT_IMAGE_IDX).contains(&idx) => {
+                    if (idx as usize) != self.ordered_revisions.len() {
+                        return Err(MindfallError::Validation(format!(
+                            "schema-2 composite manifest next_image_idx {idx} does not match ordered_revisions count {}",
+                            self.ordered_revisions.len()
+                        )));
+                    }
+                }
                 other => {
                     return Err(MindfallError::Validation(format!(
                         "schema-2 composite manifest with media_digest requires next_image_idx in 1..={MHSP_MAX_NEXT_IMAGE_IDX} (got {other:?})"

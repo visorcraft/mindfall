@@ -507,6 +507,20 @@ pub struct MindfallStore {
     has_bm25_index: AtomicBool,
 }
 
+/// Outcome of an atomic active-symbol superseding upsert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertSymbolOutcome {
+    /// Committed new active memory and superseded/retired every active predecessor atomically.
+    Committed {
+        memory_id: i64,
+        effective_ts_ns: i64,
+    },
+    /// An active predecessor had `valid_from_ts >= candidate_ts_ns`; retry outside the lock
+    /// with at least this timestamp so content/embeddings can be prepared without holding
+    /// `mutation_lock`.
+    RetryWithTimestamp(i64),
+}
+
 /// Outcome of an atomic write-time deduplication check + insert.
 #[derive(Debug, Clone)]
 pub enum DedupWriteOutcome {
@@ -2753,10 +2767,12 @@ impl MindfallStore {
             Ok(out)
         } else {
             // FmContains (when the symbol bitmap index is absent) or empty symbol_path can
-            // match substring/prefix collisions before exact equality filtering. Page on a pinned
-            // snapshot until `limit` exact matches are collected or the scan is exhausted so
-            // collisions can never suppress exact matches.
+            // match substring/prefix collisions before exact equality filtering. Always page in
+            // bounded batches on a pinned snapshot until `limit` exact matches are collected or
+            // the scan is exhausted so collisions can neither suppress exact matches nor
+            // materialize unbounded rows in a single DB query.
             const PAGE_SIZE: usize = 64;
+            const UNBOUNDED_PAGE_SIZE: usize = 256;
             let owned_snap = if snapshot.is_none() {
                 Some(self.begin_turn_snapshot())
             } else {
@@ -2766,18 +2782,18 @@ impl MindfallStore {
             let mut out = Vec::new();
             let mut offset = 0usize;
             loop {
-                let page_limit = match limit {
+                let batch_size = match limit {
                     Some(max_rows) => {
                         if out.len() >= max_rows {
                             break;
                         }
-                        Some(PAGE_SIZE.max(max_rows))
+                        PAGE_SIZE.max(max_rows)
                     }
-                    None => None,
+                    None => UNBOUNDED_PAGE_SIZE,
                 };
                 let query = Query {
                     conditions: conditions.clone(),
-                    limit: page_limit,
+                    limit: Some(batch_size),
                     offset,
                 };
                 let rows = self.query_for_current_principal_at(
@@ -2797,10 +2813,7 @@ impl MindfallStore {
                         }
                     }
                 }
-                if page_limit.is_none()
-                    || fetched < page_limit.unwrap_or(0)
-                    || limit.is_some_and(|max_rows| out.len() >= max_rows)
-                {
+                if fetched < batch_size || limit.is_some_and(|max_rows| out.len() >= max_rows) {
                     break;
                 }
                 offset = offset.saturating_add(fetched);
@@ -4300,29 +4313,24 @@ impl MindfallStore {
         Ok(())
     }
 
-    /// Atomically replace every active memory matching `(tenant_id, repo_id, memory_kind,
-    /// symbol_path)` under `mutation_lock` in a single MongrelDB transaction.
+    /// Outcome of [`Self::try_upsert_active_symbol_superseding`].
     ///
-    /// Uses `find_by_symbol_path` (exact `BitmapEq` when indexed or exhaustively paginated
-    /// `FmContains` on a pinned snapshot) so prefix collisions can never hide an active
-    /// predecessor. Computes a strictly monotonic `effective_ts_ns` above every active
-    /// predecessor's `valid_from_ts`, supersedes the newest predecessor (`state = "superseded"`),
-    /// retires any extra active duplicates (`state = "retired"`), emits a
-    /// `kv_invalidation_outbox` receipt for every superseded/retired predecessor, and inserts
-    /// the replacement active record in one atomic transaction.
-    pub fn upsert_active_symbol_superseding<F>(
+    /// Returns `RetryWithTimestamp(min_ts)` when an active predecessor has `valid_from_ts >= candidate_ts_ns`,
+    /// allowing the caller to rebuild any timestamp-dependent content/embedding strictly OUTSIDE
+    /// `mutation_lock` before retrying.
+    pub fn try_upsert_active_symbol_superseding<F>(
         &self,
         tenant_id: i64,
         repo_id: i64,
         memory_kind: &str,
         symbol_path: &str,
-        requested_ts_ns: i64,
+        candidate_ts_ns: i64,
         build_input: F,
-    ) -> Result<(i64, i64)>
+    ) -> Result<UpsertSymbolOutcome>
     where
-        F: FnOnce(i64, i64, i64) -> Result<MemoryInput>,
+        F: FnOnce(i64, i64) -> Result<MemoryInput>,
     {
-        self.ensure_writable("upsert_active_symbol_superseding")?;
+        self.ensure_writable("try_upsert_active_symbol_superseding")?;
         let _guard = self
             .mutation_lock
             .lock()
@@ -4345,7 +4353,7 @@ impl MindfallStore {
                 .then_with(|| b.id.cmp(&a.id))
         });
 
-        let mut effective_ts = requested_ts_ns;
+        let mut required_min_ts = candidate_ts_ns;
         for prev in &prior_active {
             let min_next_ts = prev.valid_from_ts.checked_add(1).ok_or_else(|| {
                 MindfallError::Validation(format!(
@@ -4353,15 +4361,19 @@ impl MindfallStore {
                     prev.id
                 ))
             })?;
-            effective_ts = effective_ts.max(min_next_ts);
+            required_min_ts = required_min_ts.max(min_next_ts);
         }
+        if required_min_ts > candidate_ts_ns {
+            return Ok(UpsertSymbolOutcome::RetryWithTimestamp(required_min_ts));
+        }
+        let effective_ts = candidate_ts_ns;
 
         let new_id = self.try_next_memory_id()?;
         let origin_lineage_id = prior_active
             .first()
             .map(|prev| prev.origin_lineage_id)
             .unwrap_or(new_id);
-        let new_input = build_input(new_id, origin_lineage_id, effective_ts)?;
+        let new_input = build_input(new_id, origin_lineage_id)?;
 
         if new_input.id != new_id || new_input.id <= 0 {
             return Err(MindfallError::Validation(format!(
@@ -4390,7 +4402,10 @@ impl MindfallStore {
 
         if prior_active.is_empty() {
             self.insert_memory_batch_locked_with_outbox(std::slice::from_ref(&active_new), None)?;
-            return Ok((new_id, effective_ts));
+            return Ok(UpsertSymbolOutcome::Committed {
+                memory_id: new_id,
+                effective_ts_ns: effective_ts,
+            });
         }
 
         let old_valid_to = effective_ts.checked_sub(1).ok_or_else(|| {
@@ -4492,7 +4507,10 @@ impl MindfallStore {
             self.invalidate_row_id_mapping(prev.id);
         }
         self.advance_next_id_in_memory(active_new.id);
-        Ok((new_id, effective_ts))
+        Ok(UpsertSymbolOutcome::Committed {
+            memory_id: new_id,
+            effective_ts_ns: effective_ts,
+        })
     }
 
     /// Resolve a batch of memory IDs to `(MemoryRecord, RowId)` using the in-memory `id_to_rowid`

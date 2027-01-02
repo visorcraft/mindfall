@@ -1474,7 +1474,12 @@ impl Qwen4StatePage {
         validate_mhsp_topology(&header, &rows, n_pos)?;
         let sizes =
             estimate_mhsp_page_sizes_with_version(&header, &rows, n_pos, recurrent_quant, is_v3)?;
-        debug_assert_eq!(envelope.header_bytes as u64, sizes.header_bytes);
+        if envelope.header_bytes as u64 != sizes.header_bytes {
+            return Err(MindfallError::Validation(format!(
+                "MHSP envelope header_bytes {} != computed header size {}",
+                envelope.header_bytes, sizes.header_bytes
+            )));
+        }
         let expected_body_bytes = sizes
             .wire_body_bytes
             .checked_add(sizes.tail_bytes)
@@ -1497,6 +1502,76 @@ impl Qwen4StatePage {
                 sizes.expanded_total_bytes
             )));
         }
+        // Allocation-free full payload scan: validates every FP32/BF16/Int8Group32 tensor,
+        // `tok_hist` vocab bounds, and `prefix_token_sha256` with 100% parity to `decode()`.
+        let kv_bytes = if rows.iter().any(|row| row.presence & MHSP_PRESENCE_KV != 0) {
+            header.kv_tensor_bytes(n_pos)?
+        } else {
+            0
+        };
+        let ring_el = header.indexer_ring_elements()?;
+        let conv_el = header.gdn_conv_elements()?;
+        let state_el = header.gdn_state_elements()?;
+
+        for (idx, row) in rows.iter().enumerate() {
+            if row.presence & MHSP_PRESENCE_KV != 0 {
+                let _ = r.take(kv_bytes, &format!("MHSP layer {idx} K"))?;
+                let _ = r.take(kv_bytes, &format!("MHSP layer {idx} V"))?;
+            }
+        }
+        for (idx, row) in rows.iter().enumerate() {
+            if row.presence & MHSP_PRESENCE_INDEXER != 0 {
+                r.validate_f32_slice(ring_el, &format!("MHSP layer {idx} indexer ring"))?;
+                let pooled_el = checked_byte_len(
+                    &[row.n_pool as u64, header.idx_hd as u64],
+                    "MHSP pooled indexer keys",
+                )?;
+                r.validate_f32_slice(pooled_el, &format!("MHSP layer {idx} pooled keys"))?;
+            }
+        }
+        for (idx, row) in rows.iter().enumerate() {
+            if row.presence & MHSP_PRESENCE_CONV != 0 {
+                r.validate_f32_slice(conv_el, &format!("MHSP layer {idx} GDN conv"))?;
+            }
+            if row.presence & MHSP_PRESENCE_GDN != 0 {
+                r.validate_recurrent_state(
+                    state_el,
+                    recurrent_quant,
+                    &format!("MHSP layer {idx} GDN state"),
+                )?;
+            }
+        }
+        r.validate_f32_slice(header.ple_conv_elements()?, "MHSP PLE conv state")?;
+        let max_tok_hist = r.remaining() / 4;
+        if n_pos as usize > max_tok_hist {
+            return Err(MindfallError::Validation(format!(
+                "MHSP tok_hist declares {n_pos} tokens but only {max_tok_hist} fit in the {} remaining payload bytes",
+                r.remaining()
+            )));
+        }
+        {
+            use sha2::{Digest as _, Sha256};
+            let mut hasher = Sha256::new();
+            for idx in 0..n_pos {
+                let tok = r.i32(&format!("MHSP tok_hist[{idx}]"))?;
+                if tok < 0 || (tok as u64) >= header.vocab as u64 {
+                    return Err(MindfallError::Validation(format!(
+                        "MHSP tok_hist[{idx}] = {tok} is outside [0, vocab={})",
+                        header.vocab
+                    )));
+                }
+                hasher.update((tok as u32).to_le_bytes());
+            }
+            let expected_prefix: [u8; crate::hybrid_state_page::HYBRID_FINGERPRINT_BYTES] =
+                hasher.finalize().into();
+            if !ct_eq_32(&expected_prefix, &envelope.prefix_token_sha256) {
+                return Err(MindfallError::Validation(
+                    "MHSP envelope prefix_token_sha256 disagrees with SHA-256(tok_hist)".into(),
+                ));
+            }
+        }
+        r.validate_f32_slice(header.nextn_elements()?, "MHSP last_h_nextn")?;
+        r.expect_end("MHSP payload")?;
         Ok((envelope, sizes, multimodal_ext))
     }
 
@@ -1569,7 +1644,12 @@ impl Qwen4StatePage {
         validate_mhsp_topology(&header, &rows, n_pos)?;
         let sizes =
             estimate_mhsp_page_sizes_with_version(&header, &rows, n_pos, recurrent_quant, is_v3)?;
-        debug_assert_eq!(envelope.header_bytes as u64, sizes.header_bytes);
+        if envelope.header_bytes as u64 != sizes.header_bytes {
+            return Err(MindfallError::Validation(format!(
+                "MHSP envelope header_bytes {} != computed header size {}",
+                envelope.header_bytes, sizes.header_bytes
+            )));
+        }
         let expected_body_bytes = sizes
             .wire_body_bytes
             .checked_add(sizes.tail_bytes)

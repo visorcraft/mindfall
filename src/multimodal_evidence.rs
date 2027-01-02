@@ -5,7 +5,7 @@ use crate::error::{MindfallError, Result};
 use crate::memory_page::sha256_bytes_hex;
 use crate::schema::{mem_col, MEMORIES_TABLE, VALID_OPEN_END};
 use crate::sovereign::redact_secrets;
-use crate::store::{MemoryInput, MemoryRecord, MindfallStore};
+use crate::store::{MemoryInput, MemoryRecord, MindfallStore, UpsertSymbolOutcome};
 use crate::tokenizer::encode_boosted_sparse_terms;
 
 /// Supported multimodal evidence kinds anchored in temporal memory (P6.6).
@@ -120,55 +120,79 @@ pub fn archive_multimodal_evidence(
     let modality_str = input.modality.as_str();
     let symbol_path = format!("media/{modality_str}/{}", input.media_ref);
 
-    // Atomically discover and supersede/retire every existing active multimodal_evidence record
-    // with the exact same (tenant_id, repo_id, modality, media_ref) under `store.mutation_lock`
-    // in a single MongrelDB transaction, emitting a `kv_invalidation_outbox` receipt for each
-    // replaced revision so no MHSP v3 page bound to a prior revision can ever be reused.
-    let (id, effective_captured_at_ns) = store.upsert_active_symbol_superseding(
-        input.tenant_id,
-        input.repo_id,
-        "multimodal_evidence",
-        &symbol_path,
-        input.captured_at_ns,
-        |new_id, origin_lineage_id, effective_ts| {
-            let header = format!(
-                "modality={modality_str} media_ref={} media_sha256={media_sha256} media_bytes={} captured_at_ns={} source_revision={} redactions={}",
-                input.media_ref,
-                input.media_bytes.len(),
-                effective_ts,
-                input.source_revision,
-                redaction.redactions_applied
-            );
-            let content = format!("{header}\n{}", redaction.redacted_text);
-            let control = ExecutionControl::new(None);
-            let vec = embedder
-                .embed(EmbeddingRequest {
-                    texts: &[content.as_str()],
-                    control: &control,
-                    trace_id: "mindfall-multimodal-archive",
-                })?
-                .vectors
-                .into_iter()
-                .next();
-            Ok(MemoryInput {
-                id: new_id,
-                tenant_id: input.tenant_id,
-                repo_id: input.repo_id,
-                state: "active".to_string(),
-                memory_kind: "multimodal_evidence".to_string(),
-                origin_lineage_id,
-                symbol_path: symbol_path.clone(),
-                sparse_terms: encode_boosted_sparse_terms(&content, 2.5),
-                content,
-                dense_vec: vec,
-                valid_from_ts: effective_ts,
-                valid_to_ts: VALID_OPEN_END,
-                ingested_at: effective_ts,
-                superseded_by: None,
-                trust_ring: Default::default(),
-            })
-        },
-    )?;
+    // Pre-read active predecessors strictly OUTSIDE `store.mutation_lock` to pick a monotonic
+    // timestamp, compute embeddings outside the lock, then atomically commit supersede/retire +
+    // `kv_invalidation_outbox` receipts inside `mutation_lock` (retrying outside the lock only if
+    // a concurrent writer advances `valid_from_ts` in between).
+    let mut candidate_ts = input.captured_at_ns;
+    for prev in store.find_by_symbol_path(input.tenant_id, input.repo_id, &symbol_path, None)? {
+        if prev.memory_kind == "multimodal_evidence" && prev.symbol_path == symbol_path {
+            let min_next_ts = prev.valid_from_ts.checked_add(1).ok_or_else(|| {
+                MindfallError::Validation(format!(
+                    "timestamp overflow superseding multimodal evidence memory {}",
+                    prev.id
+                ))
+            })?;
+            candidate_ts = candidate_ts.max(min_next_ts);
+        }
+    }
+
+    let (id, effective_captured_at_ns) = loop {
+        let header = format!(
+            "modality={modality_str} media_ref={} media_sha256={media_sha256} media_bytes={} captured_at_ns={candidate_ts} source_revision={} redactions={}",
+            input.media_ref,
+            input.media_bytes.len(),
+            input.source_revision,
+            redaction.redactions_applied
+        );
+        let content = format!("{header}\n{}", redaction.redacted_text);
+        let sparse_terms = encode_boosted_sparse_terms(&content, 2.5);
+        let control = ExecutionControl::new(None);
+        let vec = embedder
+            .embed(EmbeddingRequest {
+                texts: &[content.as_str()],
+                control: &control,
+                trace_id: "mindfall-multimodal-archive",
+            })?
+            .vectors
+            .into_iter()
+            .next();
+
+        match store.try_upsert_active_symbol_superseding(
+            input.tenant_id,
+            input.repo_id,
+            "multimodal_evidence",
+            &symbol_path,
+            candidate_ts,
+            |new_id, origin_lineage_id| {
+                Ok(MemoryInput {
+                    id: new_id,
+                    tenant_id: input.tenant_id,
+                    repo_id: input.repo_id,
+                    state: "active".to_string(),
+                    memory_kind: "multimodal_evidence".to_string(),
+                    origin_lineage_id,
+                    symbol_path: symbol_path.clone(),
+                    sparse_terms,
+                    content,
+                    dense_vec: vec,
+                    valid_from_ts: candidate_ts,
+                    valid_to_ts: VALID_OPEN_END,
+                    ingested_at: candidate_ts,
+                    superseded_by: None,
+                    trust_ring: Default::default(),
+                })
+            },
+        )? {
+            UpsertSymbolOutcome::Committed {
+                memory_id,
+                effective_ts_ns,
+            } => break (memory_id, effective_ts_ns),
+            UpsertSymbolOutcome::RetryWithTimestamp(required_ts) => {
+                candidate_ts = required_ts;
+            }
+        }
+    };
 
     Ok(MultimodalEvidenceRecord {
         memory_id: id,

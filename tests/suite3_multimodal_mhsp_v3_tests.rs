@@ -3068,3 +3068,532 @@ fn page_ref_non_collision_public_select_auth_canvas_only_isolation_async_compile
     let _ = std::net::TcpStream::connect(addr);
     srv_handle.join().unwrap();
 }
+
+#[test]
+fn clear_hybrid_state_tenant_binding_and_cross_tenant_stage_guard() {
+    let dir = tempdir().unwrap();
+    let contract = write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), TEST_SYS_PROMPT);
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+
+    let page = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        hex32("1212121212121212121212121212121212121212121212121212121212121212"),
+        HybridRecurrentQuant::Int8Group32,
+        1,
+    );
+    let handle = format!("hs_{}", &sha256_bytes_hex(&page)[..32]);
+
+    // Seed tenant A's resident page on server via a separate backend.
+    let mut backend_a = make_tripi_backend(addr, &contract, true);
+    backend_a.ensure_capabilities_discovered();
+    assert!(matches!(
+        backend_a
+            .load_hybrid_state(HybridFamily::Qwen4, &page, "mf_t1", None)
+            .unwrap(),
+        HybridLoadOutcome::Stored { n_pos: 73 }
+    ));
+
+    // Shared non-resident backend whose runtime_tenant_id is "mf_t1" loads identical bytes
+    // for tenant "mf_t2", then clears BEFORE calling stage_* -> MUST revoke strictly "mf_t2"!
+    let mut shared = make_tripi_backend(addr, &contract, false);
+    shared.ensure_capabilities_discovered();
+    shared.set_tenant_id("mf_t1".into());
+    assert!(matches!(
+        shared
+            .load_hybrid_state(HybridFamily::Qwen4, &page, "mf_t2", None)
+            .unwrap(),
+        HybridLoadOutcome::Stored { n_pos: 73 }
+    ));
+    // Staging under the wrong tenant ("mf_t1") MUST fail closed!
+    assert!(
+        shared
+            .stage_hybrid_restore(
+                "mf_t1",
+                vec![serde_json::json!({"role":"user","content":"q"})]
+            )
+            .is_err(),
+        "staging hybrid restore under different tenant must fail closed"
+    );
+    assert!(
+        shared
+            .stage_multimodal_hybrid_restore(
+                "mf_t1",
+                vec![serde_json::json!({"role":"user","content":"q"})],
+                "1212121212121212121212121212121212121212121212121212121212121212",
+            )
+            .is_err(),
+        "staging multimodal hybrid restore under different tenant must fail closed"
+    );
+
+    shared.clear_hybrid_state();
+    {
+        let st = srv_state.lock().unwrap();
+        assert!(
+            st.delete_requests
+                .iter()
+                .any(|(t, h, rev)| t == "mf_t2" && h == &handle && *rev),
+            "clear_hybrid_state must revoke the bound tenant mf_t2"
+        );
+        assert!(
+            st.delete_requests.iter().all(|(t, _, _)| t != "mf_t1"),
+            "clear_hybrid_state must NEVER fall back to runtime_tenant_id mf_t1: {:?}",
+            st.delete_requests
+        );
+        assert!(
+            st.resident.contains_key(&("mf_t1".into(), handle.clone())),
+            "tenant mf_t1 resident page on server must remain untouched"
+        );
+        assert!(
+            !st.resident.contains_key(&("mf_t2".into(), handle)),
+            "tenant mf_t2 page must be removed"
+        );
+    }
+
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}
+
+#[test]
+fn direct_load_wire_validation_rejects_nonfinite_i8min_bad_tok_hist_and_prefix_sha() {
+    let dir = tempdir().unwrap();
+    let contract = write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), TEST_SYS_PROMPT);
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+
+    let mut backend = make_tripi_backend(addr, &contract, false);
+    backend.ensure_capabilities_discovered();
+
+    let valid = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        hex32("3434343434343434343434343434343434343434343434343434343434343434"),
+        HybridRecurrentQuant::Int8Group32,
+        1,
+    );
+    let dec = Qwen4StatePage::decode(&valid).unwrap();
+    let sizes = estimate_mhsp_page_sizes_with_version(
+        &dec.header,
+        &dec.layers.iter().map(|l| l.row).collect::<Vec<_>>(),
+        73,
+        HybridRecurrentQuant::Int8Group32,
+        true,
+    )
+    .unwrap();
+    let tail_start = (sizes.wire_total_bytes - sizes.tail_bytes) as usize;
+    let ple_bytes = dec.header.ple_conv_elements().unwrap() * 4;
+    let tok_hist_start = tail_start + ple_bytes;
+    let nextn_start = tok_hist_start + 73 * 4;
+    let gdn_state_bytes = HybridRecurrentQuant::Int8Group32
+        .encoded_byte_len(dec.header.gdn_state_elements().unwrap(), "gdn")
+        .unwrap();
+    let gdn_state_start = tail_start - gdn_state_bytes;
+
+    // 1. Non-finite FP32 (NaN) in last_h_nextn -> rejected before HTTP upload!
+    let mut bad_nan = valid.clone();
+    bad_nan[nextn_start..nextn_start + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(backend
+        .load_hybrid_state(HybridFamily::Qwen4, &bad_nan, "mf_t1", None)
+        .is_err());
+
+    // 2. Non-canonical Int8Group32 value -128 (0x80) in GDN state -> rejected!
+    let mut bad_i8min = valid.clone();
+    bad_i8min[gdn_state_start + 2] = 0x80u8;
+    assert!(backend
+        .load_hybrid_state(HybridFamily::Qwen4, &bad_i8min, "mf_t1", None)
+        .is_err());
+
+    // 3. Negative FP16 scale in Int8Group32 GDN state -> rejected!
+    let mut bad_neg_scale = valid.clone();
+    bad_neg_scale[gdn_state_start..gdn_state_start + 2].copy_from_slice(&0xBC00u16.to_le_bytes());
+    assert!(backend
+        .load_hybrid_state(HybridFamily::Qwen4, &bad_neg_scale, "mf_t1", None)
+        .is_err());
+
+    // 4. Zero scale with non-zero quantized element -> rejected!
+    let mut bad_zero_scale = valid.clone();
+    bad_zero_scale[gdn_state_start..gdn_state_start + 2].copy_from_slice(&0x0000u16.to_le_bytes());
+    bad_zero_scale[gdn_state_start + 2] = 1u8;
+    assert!(backend
+        .load_hybrid_state(HybridFamily::Qwen4, &bad_zero_scale, "mf_t1", None)
+        .is_err());
+
+    // 5. Out-of-vocab tok_hist entry -> rejected!
+    let mut bad_tok = valid.clone();
+    let oov = (dec.header.vocab as i32) + 5;
+    bad_tok[tok_hist_start..tok_hist_start + 4].copy_from_slice(&oov.to_le_bytes());
+    assert!(backend
+        .load_hybrid_state(HybridFamily::Qwen4, &bad_tok, "mf_t1", None)
+        .is_err());
+
+    // 6. Valid tok_hist that disagrees with envelope.prefix_token_sha256 -> rejected!
+    let mut bad_pfx = valid.clone();
+    bad_pfx[tok_hist_start..tok_hist_start + 4].copy_from_slice(&42i32.to_le_bytes());
+    assert!(backend
+        .load_hybrid_state(HybridFamily::Qwen4, &bad_pfx, "mf_t1", None)
+        .is_err());
+
+    assert_eq!(
+        srv_state.lock().unwrap().load_uploads,
+        0,
+        "all 6 malformed direct uploads must be rejected client-side before any HTTP POST"
+    );
+
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}
+
+#[test]
+fn seeded_multi_duplicate_retirement_lock_free_embedder_64_cap_and_mmproj_prefix_key() {
+    struct StoreTouchingEmbedder {
+        store: Arc<MindfallStore>,
+        inner: HashEmbeddingProvider,
+    }
+    impl mongreldb_core::EmbeddingProvider for StoreTouchingEmbedder {
+        fn provider_id(&self) -> &str {
+            self.inner.provider_id()
+        }
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+        fn model_version(&self) -> &str {
+            self.inner.model_version()
+        }
+        fn dimension(&self) -> u32 {
+            self.inner.dimension()
+        }
+        fn normalization(&self) -> mongreldb_core::EmbeddingNormalization {
+            self.inner.normalization()
+        }
+        fn preprocessing_version(&self) -> &str {
+            self.inner.preprocessing_version()
+        }
+        fn embed(
+            &self,
+            req: mongreldb_core::EmbeddingRequest<'_>,
+        ) -> std::result::Result<mongreldb_core::EmbeddingResponse, mongreldb_core::EmbeddingError>
+        {
+            // Execute a real write on `store` (which acquires `mutation_lock`!) from inside
+            // `embed()` to prove `archive_multimodal_evidence` does NOT hold `mutation_lock`
+            // across `embedder.embed(...)` (would immediately deadlock if held!).
+            let probe_id = self.store.try_next_memory_id().unwrap();
+            let _ = self.store.insert_memory(&MemoryInput {
+                id: probe_id,
+                tenant_id: 99,
+                repo_id: 99,
+                state: "active".into(),
+                memory_kind: "note".into(),
+                origin_lineage_id: probe_id,
+                symbol_path: format!("embedder_lock_probe/{probe_id}"),
+                sparse_terms: vec![(1, 1.0)],
+                content: "lock-free embedder probe".into(),
+                dense_vec: None,
+                valid_from_ts: 1,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: 1,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            });
+            self.inner.embed(req)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path().join("db"), 32).unwrap());
+
+    // 1. Seed 3 pre-existing active duplicate multimodal_evidence rows with identical symbol_path.
+    let mut seeded_ids = Vec::new();
+    let mut seed_batch = Vec::new();
+    for (idx, ts) in [100i64, 200, 300].into_iter().enumerate() {
+        let id = store.try_next_memory_id().unwrap();
+        seeded_ids.push(id);
+        seed_batch.push(MemoryInput {
+            id,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "multimodal_evidence".into(),
+            origin_lineage_id: seeded_ids[0],
+            symbol_path: "media/image/dup_seed.png".into(),
+            sparse_terms: vec![(1, 1.0)],
+            content: format!(
+                "modality=image media_ref=dup_seed.png media_sha256={} media_bytes=4 captured_at_ns={ts} source_revision=seed-{idx} redactions=0\nseed {idx}",
+                "aa".repeat(32)
+            ),
+            dense_vec: None,
+            valid_from_ts: ts,
+            valid_to_ts: VALID_OPEN_END,
+            ingested_at: ts,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        });
+    }
+    store.insert_memory_batch(&seed_batch).unwrap();
+
+    let lock_free_embedder = StoreTouchingEmbedder {
+        store: Arc::clone(&store),
+        inner: HashEmbeddingProvider::new(32),
+    };
+    let replaced = archive_multimodal_evidence(
+        &store,
+        &lock_free_embedder,
+        &MultimodalEvidenceInput {
+            tenant_id: 1,
+            repo_id: 1,
+            modality: MediaModality::Image,
+            media_ref: "dup_seed.png".into(),
+            media_bytes: b"NEW-DUP-REPLACE".to_vec(),
+            transcript_or_ocr: "replacement caption".into(),
+            captured_at_ns: 150, // intentionally older than ts=300 to test monotonic bump!
+            source_revision: "rev-final".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(replaced.captured_at_ns, 301);
+
+    // Primary newest duplicate (ts=300) is superseded; both older duplicates (ts=100,200) are
+    // retired; ALL 3 seeded duplicates have pending kv_invalidation_outbox receipts!
+    assert_eq!(
+        store.get_memory(seeded_ids[2]).unwrap().unwrap().state,
+        "superseded"
+    );
+    assert_eq!(
+        store.get_memory(seeded_ids[0]).unwrap().unwrap().state,
+        "retired"
+    );
+    assert_eq!(
+        store.get_memory(seeded_ids[1]).unwrap().unwrap().state,
+        "retired"
+    );
+    let pending: HashSet<i64> = store
+        .pending_kv_invalidation_receipts(1)
+        .unwrap()
+        .into_iter()
+        .map(|(_, mid)| mid)
+        .collect();
+    for &sid in &seeded_ids {
+        assert!(
+            pending.contains(&sid),
+            "every superseded/retired duplicate {sid} must emit a kv_invalidation_outbox receipt"
+        );
+    }
+
+    // 2. Shared validate_multimodal_fields() & stage_and_publish() enforce
+    //    next_image_idx == ordered_revisions.len() (P1-4)!
+    let page_store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+    let lat_1 = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        hex32("5656565656565656565656565656565656565656565656565656565656565656"),
+        HybridRecurrentQuant::Int8Group32,
+        1,
+    );
+    let raw_1 = b"card-check".to_vec();
+    let env_1 = HybridEnvelope::decode(&lat_1).unwrap();
+    let pfx_1: String = env_1
+        .prefix_token_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let geom_1 =
+        mindfall::memory_page::hybrid_manifest_geometry(HybridFamily::Qwen4, &lat_1, 73).unwrap();
+    let bad_card_man = MemoryPageManifest {
+        memory_id: replaced.memory_id,
+        revision_id: replaced.memory_id,
+        parent_id: None,
+        lineage_id: replaced.memory_id,
+        principal_scope: (1, 1),
+        policy_generation: 1,
+        transaction_generation: 1,
+        valid_from_ts: 301,
+        valid_to_ts: VALID_OPEN_END,
+        content_hash: sha256_bytes_hex(&raw_1),
+        source_byte_ranges: vec![(0, raw_1.len())],
+        tokenizer_fingerprint: TEST_TOK_FP.into(),
+        token_ids: Vec::new(),
+        byte_token_map: Vec::new(),
+        embedder_fingerprint: "hash-32".into(),
+        representation_kind: "qwen4_hybrid_state".into(),
+        model_fingerprint: TEST_MODEL_FP.into(),
+        adapter_fingerprint: Some("00".repeat(32)),
+        layer_set: geom_1.layer_set,
+        shape: geom_1.shape,
+        dtype: geom_1.dtype,
+        quantization: geom_1.quantization,
+        position_contract: geom_1.position_contract,
+        payload_reference: "hs_mm_card_mismatch".into(),
+        checksum: compute_combined_checksum(&raw_1, Some(&lat_1)),
+        manifest_hmac_hex: None,
+        manifest_schema: Some(COMPOSITE_MANIFEST_SCHEMA),
+        ordered_revisions: vec![OrderedRevision {
+            memory_id: replaced.memory_id,
+            revision_id: replaced.memory_id,
+            lineage_id: replaced.memory_id,
+            content_hash: "cc".repeat(32),
+            valid_from_ts: 301,
+            valid_to_ts: VALID_OPEN_END,
+            repo_id: 1,
+        }],
+        prefix_token_sha256: Some(pfx_1),
+        n_pos: Some(73),
+        tmax: Some(4096),
+        enable_thinking: Some(false),
+        separator: Some("\n".into()),
+        family: Some("qwen4".into()),
+        question_sha256: None,
+        system_prompt_sha256: Some(sha256_bytes_hex(b"")),
+        chunk_spans: Vec::new(),
+        rank0_chunk_id: None,
+        chunk_layout_unknown: false,
+        constituent_memory_ids: Vec::new(),
+        captured_token_origin: None,
+        media_digest: Some("56".repeat(32)),
+        mrope_delta: Some(-58),
+        mrope_sec: Some([11, 11, 10]),
+        next_image_idx: Some(2), // mismatches ordered_revisions.len() == 1!
+        mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+    };
+    assert!(bad_card_man.validate_multimodal_fields().is_err());
+    assert!(page_store
+        .stage_and_publish(
+            &bad_card_man,
+            &PagePayload {
+                raw_bytes: raw_1,
+                latent_blob: Some(lat_1),
+            },
+        )
+        .is_err());
+
+    // 3. with_hybrid_mmproj_fingerprint recomputes prefix_key and reusable_hybrid_prefix_sha256!
+    let rec = store.get_memory(replaced.memory_id).unwrap().unwrap();
+    let req_a = AsyncPageCompileRequest::from_evidence_records(
+        1,
+        1,
+        1,
+        1,
+        std::slice::from_ref(&rec),
+        Some(TEST_MODEL_FP.into()),
+        Some(TEST_TOK_FP.into()),
+        None,
+    )
+    .unwrap()
+    .with_hybrid_mmproj_fingerprint(Some(TEST_MMPROJ_FP.into()))
+    .unwrap();
+    let req_b = AsyncPageCompileRequest::from_evidence_records(
+        1,
+        1,
+        1,
+        1,
+        std::slice::from_ref(&rec),
+        Some(TEST_MODEL_FP.into()),
+        Some(TEST_TOK_FP.into()),
+        None,
+    )
+    .unwrap()
+    .with_hybrid_mmproj_fingerprint(Some(TEST_MMPROJ_FP_OTHER.into()))
+    .unwrap();
+    let req_none = AsyncPageCompileRequest::from_evidence_records(
+        1,
+        1,
+        1,
+        1,
+        std::slice::from_ref(&rec),
+        Some(TEST_MODEL_FP.into()),
+        Some(TEST_TOK_FP.into()),
+        None,
+    )
+    .unwrap();
+    assert_ne!(req_a.prefix_key, req_b.prefix_key);
+    assert_ne!(req_a.prefix_key, req_none.prefix_key);
+    assert_ne!(
+        req_a.reusable_hybrid_prefix_sha256(),
+        req_b.reusable_hybrid_prefix_sha256()
+    );
+
+    // 4. 64-entry local cap + alias registration LRU + failed admission revoke retains tracking!
+    let contract = write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), TEST_SYS_PROMPT);
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+
+    let mut backend = make_tripi_backend(addr, &contract, true);
+    backend.ensure_capabilities_discovered();
+    let p_alias = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        hex32("7878787878787878787878787878787878787878787878787878787878787878"),
+        HybridRecurrentQuant::Int8Group32,
+        1,
+    );
+    let h_alias = format!("hs_{}", &sha256_bytes_hex(&p_alias)[..32]);
+    assert!(matches!(
+        backend
+            .load_hybrid_state(HybridFamily::Qwen4, &p_alias, "mf_t1", None)
+            .unwrap(),
+        HybridLoadOutcome::Stored { n_pos: 73 }
+    ));
+    // Record 70 distinct manifest aliases for the exact same resident handle -> map MUST stay <= 64!
+    for i in 0..70u8 {
+        let md = [i; 32];
+        backend.record_resident_hybrid_page(
+            HybridFamily::Qwen4,
+            &format!("alias_ref_{i}"),
+            &md,
+            "mf_t1",
+        );
+        assert!(
+            backend.resident_hybrid_lease_count() <= 64,
+            "resident_hybrid_leases must never exceed 64 entries (got {})",
+            backend.resident_hybrid_lease_count()
+        );
+    }
+    assert_eq!(backend.resident_hybrid_lease_count(), 64);
+
+    // Failed admission revoke on n_pos mismatch MUST NOT drop live resident tracking when DELETE fails!
+    {
+        let mut st = srv_state.lock().unwrap();
+        st.fail_delete_handles.insert(h_alias);
+        st.override_load_n_pos = Some(999);
+    }
+    assert!(backend
+        .load_hybrid_state(HybridFamily::Qwen4, &p_alias, "mf_t1", None)
+        .is_err());
+    assert_eq!(
+        backend.resident_hybrid_lease_count(),
+        64,
+        "failed DELETE during admission-error cleanup must preserve existing resident tracking"
+    );
+
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}

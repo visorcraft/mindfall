@@ -683,6 +683,102 @@ impl<'a> HybridReader<'a> {
     }
 
     /// Read `n` little-endian FP32 values, rejecting any non-finite value.
+    /// Validate `n` little-endian `f32` values in-place (finite-only) without allocating a `Vec`.
+    pub fn validate_f32_slice(&mut self, n: usize, what: &str) -> Result<()> {
+        let bytes = self.take(
+            n.checked_mul(4)
+                .ok_or_else(|| MindfallError::Validation(format!("{what} length overflow")))?,
+            what,
+        )?;
+        for chunk in bytes.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !v.is_finite() {
+                return Err(MindfallError::Validation(format!(
+                    "{what} contains a non-finite FP32 value"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `n` recurrent-state elements encoded under `quant` in-place without allocating.
+    /// Enforces identical finiteness, scale, `-128`, and zero-scale invariants to
+    /// [`Self::recurrent_state_vec`].
+    pub fn validate_recurrent_state(
+        &mut self,
+        n: usize,
+        quant: HybridRecurrentQuant,
+        what: &str,
+    ) -> Result<()> {
+        match quant {
+            HybridRecurrentQuant::Fp32 => self.validate_f32_slice(n, what),
+            HybridRecurrentQuant::Bf16 => {
+                let nbytes = quant.encoded_byte_len(n, what)?;
+                let bytes = self.take(nbytes, what)?;
+                for chunk in bytes.as_chunks::<2>().0 {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let v = crate::memory_page::bf16_to_f32(bits);
+                    if !v.is_finite() {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} contains a non-finite BF16 value"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            HybridRecurrentQuant::Int8Group32 => {
+                let nbytes = quant.encoded_byte_len(n, what)?;
+                let bytes = self.take(nbytes, what)?;
+                let mut cursor = 0usize;
+                let mut remaining = n;
+                while remaining > 0 {
+                    let group_len = remaining.min(HYBRID_RECURRENT_GROUP_SIZE);
+                    let s_bits = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+                    cursor += 2;
+                    if (s_bits & 0x8000) != 0 {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} Int8Group32 contains a negative FP16 scale (0x{s_bits:04x})"
+                        )));
+                    }
+                    if (s_bits & 0x7C00) == 0x7C00 {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} Int8Group32 contains a non-finite FP16 scale (0x{s_bits:04x})"
+                        )));
+                    }
+                    let scale = crate::memory_page::f16_to_f32(s_bits);
+                    if !scale.is_finite() {
+                        return Err(MindfallError::Validation(format!(
+                            "{what} Int8Group32 decoded a non-finite scale"
+                        )));
+                    }
+                    for &raw_q in &bytes[cursor..cursor + group_len] {
+                        let q = raw_q as i8;
+                        if q == i8::MIN {
+                            return Err(MindfallError::Validation(format!(
+                                "{what} Int8Group32 contains non-canonical quantized value -128"
+                            )));
+                        }
+                        if s_bits == 0 && q != 0 {
+                            return Err(MindfallError::Validation(format!(
+                                "{what} Int8Group32 has zero scale with non-zero quantized element {q}"
+                            )));
+                        }
+                        let v = (q as f32) * scale;
+                        if !v.is_finite() {
+                            return Err(MindfallError::Validation(format!(
+                                "{what} Int8Group32 decoded a non-finite FP32 value"
+                            )));
+                        }
+                    }
+                    cursor += group_len;
+                    remaining -= group_len;
+                }
+                debug_assert_eq!(cursor, nbytes);
+                Ok(())
+            }
+        }
+    }
+
     pub fn f32_vec(&mut self, n: usize, what: &str) -> Result<Vec<f32>> {
         let bytes = self.take(
             n.checked_mul(4)

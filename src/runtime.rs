@@ -3492,7 +3492,12 @@ impl LlamaBackend for TriPiBackend {
                 "no loaded hybrid page handle to restore".into(),
             ));
         }
-        self.pending_hybrid_tenant = Some(tenant_id.to_string());
+        if self.pending_hybrid_tenant.as_deref() != Some(tenant_id) {
+            return Err(MindfallError::Authorization(format!(
+                "cannot stage hybrid restore for tenant '{tenant_id}': loaded handle is bound to {:?}",
+                self.pending_hybrid_tenant
+            )));
+        }
         self.pending_hybrid_messages = Some(messages);
         self.pending_hybrid_suffix_mode = false;
         self.pending_hybrid_media_digest = None;
@@ -3513,6 +3518,12 @@ impl LlamaBackend for TriPiBackend {
                 "no loaded hybrid page handle to restore".into(),
             ));
         }
+        if self.pending_hybrid_tenant.as_deref() != Some(tenant_id) {
+            return Err(MindfallError::Authorization(format!(
+                "cannot stage multimodal hybrid restore for tenant '{tenant_id}': loaded handle is bound to {:?}",
+                self.pending_hybrid_tenant
+            )));
+        }
         let digest_bytes = hex_decode_32(media_digest).ok_or_else(|| {
             MindfallError::Validation(
                 "multimodal hybrid restore media_digest must be a 64-character hex SHA-256".into(),
@@ -3523,7 +3534,6 @@ impl LlamaBackend for TriPiBackend {
                 "multimodal hybrid restore media_digest must be non-zero".into(),
             ));
         }
-        self.pending_hybrid_tenant = Some(tenant_id.to_string());
         self.pending_hybrid_messages = Some(messages);
         self.pending_hybrid_suffix_mode = true;
         self.pending_hybrid_media_digest = Some(media_digest.to_ascii_lowercase());
@@ -9554,11 +9564,13 @@ impl TriPiBackend {
                 Err(err) => {
                     if (200..300).contains(&response.status) {
                         // Server returned 2xx (may have admitted the page) before response
-                        // verification failed: revoke unconditionally so no remote page leaks.
-                        let _ = self.revoke_resident_hybrid_handle(tenant_id, family, &handle);
-                        self.resident_hybrid_leases.retain(|k, v| {
-                            !(k.0 == tenant_id && k.1 == family && v.handle == handle)
-                        });
+                        // verification failed: revoke unconditionally and drop local tracking
+                        // ONLY when remote revocation succeeds (2xx/404).
+                        if self.revoke_resident_hybrid_handle(tenant_id, family, &handle) {
+                            self.resident_hybrid_leases.retain(|k, v| {
+                                !(k.0 == tenant_id && k.1 == family && v.handle == handle)
+                            });
+                        }
                     }
                     return Err(err);
                 }
@@ -9590,8 +9602,9 @@ impl TriPiBackend {
             ) {
                 Ok(out) => out,
                 Err(err) => {
-                    if (200..300).contains(&response.status) {
-                        let _ = self.revoke_resident_hybrid_handle(tenant_id, family, &handle);
+                    if (200..300).contains(&response.status)
+                        && self.revoke_resident_hybrid_handle(tenant_id, family, &handle)
+                    {
                         self.resident_hybrid_leases.retain(|k, v| {
                             !(k.0 == tenant_id && k.1 == family && v.handle == handle)
                         });
@@ -9604,10 +9617,11 @@ impl TriPiBackend {
         if let HybridLoadOutcome::Stored { n_pos } = outcome {
             if n_pos != envelope.n_pos {
                 // Always revoke regardless of `keep_hybrid_resident` because `pending_hybrid_*`
-                // will remain unset on this error exit.
-                let _ = self.revoke_resident_hybrid_handle(tenant_id, family, &handle);
-                self.resident_hybrid_leases
-                    .retain(|k, v| !(k.0 == tenant_id && k.1 == family && v.handle == handle));
+                // will remain unset on this error exit; drop local tracking only on verified revoke.
+                if self.revoke_resident_hybrid_handle(tenant_id, family, &handle) {
+                    self.resident_hybrid_leases
+                        .retain(|k, v| !(k.0 == tenant_id && k.1 == family && v.handle == handle));
+                }
                 return Err(MindfallError::Validation(format!(
                     "hybrid load n_pos {n_pos} disagrees with page envelope n_pos {}",
                     envelope.n_pos
@@ -9615,6 +9629,7 @@ impl TriPiBackend {
             }
             self.pending_hybrid_family = Some(family);
             self.pending_hybrid_page_handle = Some(handle);
+            self.pending_hybrid_tenant = Some(tenant_id.to_string());
             self.pending_hybrid_sha256 = Some(expected_sha);
             self.pending_hybrid_n_pos = Some(n_pos);
             self.pending_hybrid_stage_hash_ms = stage_hash_ms;
@@ -9727,6 +9742,7 @@ impl TriPiBackend {
             }
             self.pending_hybrid_family = Some(family);
             self.pending_hybrid_page_handle = Some(cached.handle);
+            self.pending_hybrid_tenant = Some(tenant_id.to_string());
             self.pending_hybrid_sha256 = Some(cached.wire_sha256);
             self.pending_hybrid_n_pos = Some(n_pos);
             self.pending_hybrid_stage_hash_ms = 0.0;
@@ -9745,6 +9761,9 @@ impl TriPiBackend {
         tenant_id: &str,
     ) {
         if !self.keep_hybrid_resident {
+            return;
+        }
+        if self.pending_hybrid_tenant.as_deref() != Some(tenant_id) {
             return;
         }
         let (Some(handle), Some(wire_sha256), Some(n_pos)) = (
@@ -9766,13 +9785,26 @@ impl TriPiBackend {
                 continue;
             }
             // Enforce the local 64-entry cap strictly without ever sending a cross-tenant remote
-            // DELETE: first drop an oldest local alias key of `tenant_id` (if any), otherwise
-            // drop the oldest local tracking entry locally without revoking its server lease.
+            // DELETE: prefer dropping an oldest local entry with a different handle (same tenant
+            // first, then any tenant locally without remote revoke), and only drop an alias of
+            // `handle` when every remaining entry shares `handle`.
             let local_victim = self
                 .resident_hybrid_leases
                 .iter()
-                .filter(|(k, _)| k.0 == tenant_id)
+                .filter(|(k, v)| k.0 == tenant_id && v.handle != handle)
                 .min_by_key(|(_, v)| v.seq)
+                .or_else(|| {
+                    self.resident_hybrid_leases
+                        .iter()
+                        .filter(|(_, v)| v.handle != handle)
+                        .min_by_key(|(_, v)| v.seq)
+                })
+                .or_else(|| {
+                    self.resident_hybrid_leases
+                        .iter()
+                        .filter(|(k, _)| k.0 == tenant_id)
+                        .min_by_key(|(_, v)| v.seq)
+                })
                 .or_else(|| {
                     self.resident_hybrid_leases
                         .iter()
@@ -9786,6 +9818,12 @@ impl TriPiBackend {
         }
         self.resident_hybrid_lease_seq = self.resident_hybrid_lease_seq.wrapping_add(1);
         let seq = self.resident_hybrid_lease_seq;
+        // Refresh LRU recency across all existing aliases sharing `(tenant_id, family, handle)`.
+        for (k, entry) in self.resident_hybrid_leases.iter_mut() {
+            if k.0 == tenant_id && k.1 == family && entry.handle == handle {
+                entry.seq = seq;
+            }
+        }
         self.resident_hybrid_leases.insert(
             key,
             ResidentHybridLeaseVal {
@@ -9800,15 +9838,12 @@ impl TriPiBackend {
 
     fn clear_hybrid_state_impl(&mut self) {
         if !self.keep_hybrid_resident {
-            if let (Some(family), Some(handle)) = (
+            if let (Some(family), Some(handle), Some(tenant)) = (
                 self.pending_hybrid_family,
                 self.pending_hybrid_page_handle.clone(),
+                self.pending_hybrid_tenant.clone(),
             ) {
-                let tenant = self
-                    .pending_hybrid_tenant
-                    .clone()
-                    .or_else(|| self.runtime_tenant_id.clone());
-                if let (Ok((host, port)), Some(tenant)) = (self.hybrid_server(), tenant) {
+                if let Ok((host, port)) = self.hybrid_server() {
                     let path = format!("/v1/hybridstate/{}/pages/{handle}", family.route_segment());
                     let cap = self.max_hybrid_page_bytes.clamp(1, MAX_HYBRID_PAGE_BYTES);
                     let _ = hybrid_http_request(&HybridHttpRequest {
@@ -9856,11 +9891,7 @@ impl TriPiBackend {
         self.last_renderer_digest = None;
         self.last_prompt_sha256 = None;
         self.enforce_family_gate()?;
-        let tenant = self
-            .pending_hybrid_tenant
-            .clone()
-            .or_else(|| self.runtime_tenant_id.clone())
-            .unwrap_or_default();
+        let tenant = self.pending_hybrid_tenant.clone().unwrap_or_default();
         if tenant.is_empty() {
             return Err(MindfallError::Authorization(
                 "hybrid-state restore requires a bound tenant id".into(),

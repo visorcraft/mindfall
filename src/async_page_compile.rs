@@ -310,7 +310,8 @@ impl AsyncPageCompileRequest {
     }
 
     /// Bind an optional 64-char non-zero hex SHA-256 multimodal projector (`mmproj`) fingerprint
-    /// propagated into schema-2 `MHSP v3` manifests on `from_hybrid_state`.
+    /// propagated into schema-2 `MHSP v3` manifests on `from_hybrid_state`, recomputing
+    /// `prefix_key` so different projectors never collide on async dedup or default `page_ref`.
     pub fn with_hybrid_mmproj_fingerprint(
         mut self,
         mmproj_fingerprint: Option<String>,
@@ -328,6 +329,11 @@ impl AsyncPageCompileRequest {
             self.hybrid_mmproj_fingerprint = Some(trimmed.to_ascii_lowercase());
         } else {
             self.hybrid_mmproj_fingerprint = None;
+        }
+        if self.hybrid_family.is_some() {
+            self.recompute_hybrid_prefix_key()?;
+        } else {
+            self.recompute_generic_prefix_key()?;
         }
         Ok(self)
     }
@@ -351,10 +357,11 @@ impl AsyncPageCompileRequest {
     }
 
     /// Canonical SHA-256 commitment for the question-independent reusable document prefix
-    /// (`family`, `system_prompt_sha256`, `separator`, packed evidence body, and ordered
-    /// revisions) used to bind HTTP hybrid compiler responses to the requested prefix.
+    /// (`family`, `system_prompt_sha256`, `separator`, packed evidence body, ordered
+    /// revisions, and optional `hybrid_mmproj_fingerprint`) used to bind HTTP hybrid compiler
+    /// responses to the requested prefix.
     pub fn reusable_hybrid_prefix_sha256(&self) -> String {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "v": 1u32,
             "hybrid_family": self.hybrid_family.as_deref().unwrap_or(""),
             "system_prompt_sha256": self.hybrid_system_prompt_sha256.as_deref().unwrap_or(""),
@@ -370,6 +377,14 @@ impl AsyncPageCompileRequest {
                 .map(|i| (i.memory_id, i.repo_id, i.revision_ts, i.valid_to_ts, &i.content_hash))
                 .collect::<Vec<_>>(),
         });
+        if let Some(ref mmproj_fp) = self.hybrid_mmproj_fingerprint {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_mmproj_fingerprint".to_string(),
+                    serde_json::json!(mmproj_fp),
+                );
+            }
+        }
         sha256_bytes_hex(&serde_json::to_vec(&payload).unwrap_or_default())
     }
 
@@ -410,6 +425,14 @@ impl AsyncPageCompileRequest {
                 );
             }
         }
+        if let Some(ref mmproj_fp) = self.hybrid_mmproj_fingerprint {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_mmproj_fingerprint".to_string(),
+                    serde_json::json!(mmproj_fp),
+                );
+            }
+        }
         self.prefix_key = sha256_bytes_hex(&serde_json::to_vec(&key_payload)?);
         Ok(())
     }
@@ -429,6 +452,14 @@ impl AsyncPageCompileRequest {
             "tokenizer_fingerprint": &self.tokenizer_fingerprint,
             "adapter_fingerprint": &self.adapter_fingerprint,
         });
+        if let Some(ref mmproj_fp) = self.hybrid_mmproj_fingerprint {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_mmproj_fingerprint".to_string(),
+                    serde_json::json!(mmproj_fp),
+                );
+            }
+        }
         if let Some(max_tok) = self.hybrid_max_prefix_tokens {
             if let Some(obj) = key_payload.as_object_mut() {
                 obj.insert(
@@ -1223,6 +1254,9 @@ impl PageCompiler for HttpPageCompiler {
         if let Some(ref exp_pfx) = request.hybrid_expected_prefix_sha256 {
             body_val["expected_prefix_sha256"] = serde_json::Value::String(exp_pfx.clone());
         }
+        if let Some(ref mmproj_fp) = request.hybrid_mmproj_fingerprint {
+            body_val["mmproj_fingerprint"] = serde_json::Value::String(mmproj_fp.clone());
+        }
         let body = body_val.to_string();
 
         let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
@@ -1324,6 +1358,7 @@ impl PageCompiler for HttpPageCompiler {
         let mut hdr_prefix_key: Option<String> = None;
         let mut hdr_reusable_prefix_sha: Option<String> = None;
         let mut hdr_evidence_sha: Option<String> = None;
+        let mut hdr_mmproj_fp: Option<String> = None;
         let set_unique_str_hdr = |slot: &mut Option<String>, name: &str, val: &str| -> Result<()> {
             if val.is_empty() {
                 return Err(MindfallError::Validation(format!(
@@ -1443,6 +1478,9 @@ impl PageCompiler for HttpPageCompiler {
                             vt,
                         )?;
                     }
+                    "x-tripi-hybrid-mmproj-fingerprint" | "x-mindfall-mmproj-fingerprint" => {
+                        set_unique_str_hdr(&mut hdr_mmproj_fp, "mmproj_fingerprint header", vt)?;
+                    }
                     _ => {}
                 }
             }
@@ -1544,9 +1582,12 @@ impl PageCompiler for HttpPageCompiler {
                                             json_reusable_sha: Option<&str>,
                                             hdr_reusable_sha: Option<&str>,
                                             json_evidence_sha: Option<&str>,
-                                            hdr_evidence_sha: Option<&str>|
+                                            hdr_evidence_sha: Option<&str>,
+                                            json_mmproj_fp: Option<&str>,
+                                            hdr_mmproj_fp: Option<&str>|
          -> Result<()> {
             let mut bound = false;
+            let mut mmproj_bound = false;
             for (src, val) in [
                 ("JSON prefix_key", json_prefix_key),
                 ("X-Mindfall-Prefix-Key", hdr_prefix_key),
@@ -1559,6 +1600,7 @@ impl PageCompiler for HttpPageCompiler {
                         )));
                     }
                     bound = true;
+                    mmproj_bound = true;
                 }
             }
             for (src, val) in [
@@ -1572,6 +1614,7 @@ impl PageCompiler for HttpPageCompiler {
                         )));
                     }
                     bound = true;
+                    mmproj_bound = true;
                 }
             }
             // Validate evidence_sha256 whenever supplied, but NEVER treat evidence_sha256 alone
@@ -1590,6 +1633,36 @@ impl PageCompiler for HttpPageCompiler {
                     }
                 }
             }
+            for (src, val) in [
+                ("JSON mmproj_fingerprint", json_mmproj_fp),
+                ("mmproj_fingerprint header", hdr_mmproj_fp),
+            ] {
+                if let Some(got_fp) = val {
+                    let trimmed = got_fp.trim();
+                    let valid = trimmed.len() == 64
+                        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                        && !trimmed.bytes().all(|b| b == b'0');
+                    if !valid {
+                        return Err(MindfallError::Validation(format!(
+                            "compiled hybrid response {src} '{got_fp}' is not a valid non-zero 64-character hex SHA-256"
+                        )));
+                    }
+                    let Some(ref exp_fp) = request.hybrid_mmproj_fingerprint else {
+                        return Err(MindfallError::Validation(format!(
+                            "compiled hybrid response carries unexpected {src} '{got_fp}' when request had no hybrid_mmproj_fingerprint"
+                        )));
+                    };
+                    if !crate::ledger::constant_time_eq(
+                        trimmed.to_ascii_lowercase().as_bytes(),
+                        exp_fp.to_ascii_lowercase().as_bytes(),
+                    ) {
+                        return Err(MindfallError::Validation(format!(
+                            "compiled hybrid response {src} '{got_fp}' != requested '{exp_fp}'"
+                        )));
+                    }
+                    mmproj_bound = true;
+                }
+            }
             if let Some(ref exp_pfx) = request.hybrid_expected_prefix_sha256 {
                 if !env_prefix_sha.eq_ignore_ascii_case(exp_pfx) {
                     return Err(MindfallError::Validation(format!(
@@ -1600,10 +1673,16 @@ impl PageCompiler for HttpPageCompiler {
             }
             if env_prefix_sha.eq_ignore_ascii_case(&reusable_prefix_sha256) {
                 bound = true;
+                mmproj_bound = true;
             }
             if !bound {
                 return Err(MindfallError::Validation(
                     "compiled hybrid HTTP response is not cryptographically bound to the requested reusable prefix (missing matching prefix_key, reusable_prefix_sha256, or expected prefix_token_sha256)".into(),
+                ));
+            }
+            if request.hybrid_mmproj_fingerprint.is_some() && !mmproj_bound {
+                return Err(MindfallError::Validation(
+                    "compiled hybrid HTTP response is not bound to the requested hybrid_mmproj_fingerprint (missing matching mmproj_fingerprint, prefix_key, or reusable_prefix_sha256)".into(),
                 ));
             }
             Ok(())
@@ -1706,6 +1785,8 @@ impl PageCompiler for HttpPageCompiler {
                     hdr_reusable_prefix_sha.as_deref(),
                     None,
                     hdr_evidence_sha.as_deref(),
+                    None,
+                    hdr_mmproj_fp.as_deref(),
                 )?;
             }
             return Ok(artifact);
@@ -1859,6 +1940,7 @@ impl PageCompiler for HttpPageCompiler {
         let json_blob_sha = opt_strict_json_str("sha256")?;
         let json_prefix_token_sha = opt_strict_json_str("prefix_token_sha256")?;
         let json_family = opt_strict_json_str("family")?;
+        let json_mmproj_fp = opt_strict_json_str("mmproj_fingerprint")?;
 
         // NEVER allow response JSON metadata to override caller-expected fingerprints.
         if is_hybrid_blob {
@@ -2083,6 +2165,8 @@ impl PageCompiler for HttpPageCompiler {
                 hdr_reusable_prefix_sha.as_deref(),
                 json_evidence_sha,
                 hdr_evidence_sha.as_deref(),
+                json_mmproj_fp,
+                hdr_mmproj_fp.as_deref(),
             )?;
         }
 
@@ -2234,6 +2318,20 @@ fn manifest_matches_compile_request(
             {
                 return false;
             }
+        }
+        let mmproj_ok = match (
+            manifest.mmproj_fingerprint.as_deref(),
+            req.hybrid_mmproj_fingerprint.as_deref(),
+        ) {
+            (Some(m), Some(r)) => crate::ledger::constant_time_eq(
+                m.to_ascii_lowercase().as_bytes(),
+                r.to_ascii_lowercase().as_bytes(),
+            ),
+            (None, None) => true,
+            _ => false,
+        };
+        if !mmproj_ok {
+            return false;
         }
         return true;
     }
@@ -4210,6 +4308,16 @@ fn manifests_share_immutable_identity(
     existing: &MemoryPageManifest,
     candidate: &MemoryPageManifest,
 ) -> bool {
+    let opt_hex_ct_eq = |a: Option<&str>, b: Option<&str>| -> bool {
+        match (a, b) {
+            (Some(x), Some(y)) => crate::ledger::constant_time_eq(
+                x.to_ascii_lowercase().as_bytes(),
+                y.to_ascii_lowercase().as_bytes(),
+            ),
+            (None, None) => true,
+            _ => false,
+        }
+    };
     existing.payload_reference == candidate.payload_reference
         && existing.manifest_schema == candidate.manifest_schema
         && existing.principal_scope == candidate.principal_scope
@@ -4234,11 +4342,17 @@ fn manifests_share_immutable_identity(
         && existing.n_pos == candidate.n_pos
         && existing.tmax == candidate.tmax
         && existing.captured_token_origin == candidate.captured_token_origin
-        && existing.media_digest == candidate.media_digest
+        && opt_hex_ct_eq(
+            existing.media_digest.as_deref(),
+            candidate.media_digest.as_deref(),
+        )
         && existing.mrope_delta == candidate.mrope_delta
         && existing.mrope_sec == candidate.mrope_sec
         && existing.next_image_idx == candidate.next_image_idx
-        && existing.mmproj_fingerprint == candidate.mmproj_fingerprint
+        && opt_hex_ct_eq(
+            existing.mmproj_fingerprint.as_deref(),
+            candidate.mmproj_fingerprint.as_deref(),
+        )
         && existing.prefix_token_sha256 == candidate.prefix_token_sha256
         && existing.ordered_revisions == candidate.ordered_revisions
         && existing.constituent_memory_ids == candidate.constituent_memory_ids

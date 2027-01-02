@@ -662,6 +662,22 @@ impl CascadeStatePage {
                 "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
             )));
         }
+        // Allocation-free full payload scan matching `decode()` finiteness and quant invariants.
+        let mut r = HybridReader::new(payload_bytes);
+        for idx in 0..header.n_mamba {
+            r.validate_f32_slice(conv_el, &format!("CHSP mamba layer {idx} conv"))?;
+            r.validate_recurrent_state(
+                ssm_el,
+                recurrent_quant,
+                &format!("CHSP mamba layer {idx} ssm"),
+            )?;
+        }
+        for idx in 0..header.n_attn {
+            let _ = r.take(tensor_bytes, &format!("CHSP attention layer {idx} K"))?;
+            let _ = r.take(tensor_bytes, &format!("CHSP attention layer {idx} V"))?;
+        }
+        r.validate_f32_slice(header.hidden as usize, "CHSP last_hidden")?;
+        r.expect_end("CHSP payload")?;
         Ok((envelope, expanded_total as u64))
     }
 

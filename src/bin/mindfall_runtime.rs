@@ -11261,5 +11261,215 @@ mod tests {
             .is_err(),
             "--capture-multimodal-hybrid-state cannot combine with --multimodal-hybrid-turn"
         );
+
+        // Verify inspect_hybrid_pages checks contract.mmproj_fingerprint and .raw integrity.
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryPageStore::open(dir.path()).unwrap();
+        let model_fp = "11".repeat(32);
+        let tok_fp = "22".repeat(32);
+        let mmproj_fp = "33".repeat(32);
+        let media_hex = "ab".repeat(32);
+        let hdr = mindfall::qwen4_state_page::Qwen4Header {
+            hidden: 16,
+            n_layers: 2,
+            n_qsa: 1,
+            n_gdn: 1,
+            n_kv_heads: 2,
+            head_dim: 64,
+            idx_hd: 4,
+            idx_kpool: 2,
+            ple_index: 0,
+            hc: 2,
+            gdn_nk: 2,
+            gdn_nv: 4,
+            gdn_dk: 8,
+            gdn_dv: 32,
+            gdn_dconv: 4,
+            ple_conv_k: 2,
+            ple_ngram: 1,
+            vocab: 248_320,
+            kv_type: mindfall::qwen4_state_page::Qwen4KvType::Q8_0,
+            has_mtp: 0,
+            enable_thinking: 0,
+            reserved: 0,
+        };
+        let n_pos = 8u32;
+        let kv_bytes = hdr.kv_tensor_bytes(n_pos).unwrap();
+        let ring_el = hdr.indexer_ring_elements().unwrap();
+        let conv_el = hdr.gdn_conv_elements().unwrap();
+        let state_el = hdr.gdn_state_elements().unwrap();
+        let n_pool = n_pos / hdr.idx_kpool;
+        let pooled_el = (n_pool as usize) * (hdr.idx_hd as usize);
+        let tok_hist: Vec<i32> = (0..n_pos as i32).map(|i| 10 + i).collect();
+        let prefix_sha = mindfall::qwen4_state_page::compute_mhsp_prefix_token_sha256(&tok_hist);
+        let ext = mindfall::qwen4_state_page::MhspMultimodalExt {
+            mrope_delta: -4,
+            mrope_sec: [11, 11, 10],
+            mm_flags: mindfall::qwen4_state_page::MHSP_MM_FLAG_HAS_MEDIA
+                | mindfall::qwen4_state_page::MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+            next_image_idx: 1,
+            media_digest: [0xabu8; 32],
+        };
+        let page = mindfall::qwen4_state_page::Qwen4StatePage {
+            envelope: mindfall::hybrid_state_page::HybridEnvelope::new_mhsp_v3_with_quant(
+                n_pos,
+                4096,
+                [0x11u8; 32],
+                [0x22u8; 32],
+                [0u8; 32],
+                prefix_sha,
+                HybridRecurrentQuant::Int8Group32,
+            ),
+            header: hdr.clone(),
+            multimodal_ext: Some(ext),
+            layers: vec![
+                mindfall::qwen4_state_page::Qwen4LayerState {
+                    row: mindfall::qwen4_state_page::Qwen4LayerRow {
+                        layer_id: 0,
+                        layer_type: mindfall::qwen4_state_page::MHSP_LAYER_TYPE_QSA,
+                        presence: mindfall::qwen4_state_page::MHSP_PRESENCE_KV
+                            | mindfall::qwen4_state_page::MHSP_PRESENCE_INDEXER,
+                        pool_stride: hdr.idx_kpool,
+                        n_pool,
+                        reserved: 0,
+                    },
+                    k_bytes: Some(vec![0u8; kv_bytes]),
+                    v_bytes: Some(vec![0u8; kv_bytes]),
+                    indexer: Some(mindfall::qwen4_state_page::Qwen4IndexerState {
+                        ring: vec![0.0f32; ring_el],
+                        pooled_keys: vec![0.0f32; pooled_el],
+                    }),
+                    gdn: None,
+                },
+                mindfall::qwen4_state_page::Qwen4LayerState {
+                    row: mindfall::qwen4_state_page::Qwen4LayerRow {
+                        layer_id: 1,
+                        layer_type: mindfall::qwen4_state_page::MHSP_LAYER_TYPE_GDN,
+                        presence: mindfall::qwen4_state_page::MHSP_PRESENCE_CONV
+                            | mindfall::qwen4_state_page::MHSP_PRESENCE_GDN,
+                        pool_stride: 1,
+                        n_pool: n_pos,
+                        reserved: 0,
+                    },
+                    k_bytes: None,
+                    v_bytes: None,
+                    indexer: None,
+                    gdn: Some(mindfall::qwen4_state_page::Qwen4GdnState {
+                        conv_state: Some(vec![0.0f32; conv_el]),
+                        state: Some(vec![0.25f32; state_el]),
+                    }),
+                },
+            ],
+            ple_conv: vec![0.0f32; hdr.ple_conv_elements().unwrap()],
+            tok_hist,
+            last_h_nextn: vec![0.0f32; hdr.nextn_elements().unwrap()],
+        };
+        let lat = page.encode_v3(HybridRecurrentQuant::Int8Group32).unwrap();
+        let raw = b"mm-inspect-raw".to_vec();
+        let page_ref = "hs_mm_qwen4_inspect_test";
+        let geom = mindfall::memory_page::hybrid_manifest_geometry(
+            mindfall::hybrid_state_page::HybridFamily::Qwen4,
+            &lat,
+            n_pos,
+        )
+        .unwrap();
+        let prefix_hex: String = prefix_sha.iter().map(|b| format!("{b:02x}")).collect();
+        let manifest = mindfall::memory_page::MemoryPageManifest {
+            memory_id: 1,
+            revision_id: 1,
+            parent_id: None,
+            lineage_id: 1,
+            principal_scope: (1, 1),
+            policy_generation: 1,
+            transaction_generation: 1,
+            valid_from_ts: 1,
+            valid_to_ts: i64::MAX,
+            content_hash: mindfall::memory_page::sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: tok_fp.clone(),
+            token_ids: Vec::new(),
+            byte_token_map: Vec::new(),
+            embedder_fingerprint: String::new(),
+            representation_kind: "qwen4_hybrid_state".into(),
+            model_fingerprint: model_fp.clone(),
+            adapter_fingerprint: Some("00".repeat(32)),
+            layer_set: geom.layer_set,
+            shape: geom.shape,
+            dtype: geom.dtype,
+            quantization: geom.quantization,
+            position_contract: geom.position_contract,
+            payload_reference: page_ref.into(),
+            checksum: mindfall::memory_page::compute_combined_checksum(&raw, Some(&lat)),
+            manifest_hmac_hex: None,
+            manifest_schema: Some(mindfall::memory_page::COMPOSITE_MANIFEST_SCHEMA),
+            ordered_revisions: vec![mindfall::memory_page::OrderedRevision {
+                memory_id: 1,
+                revision_id: 1,
+                lineage_id: 1,
+                content_hash: "cc".repeat(32),
+                valid_from_ts: 1,
+                valid_to_ts: i64::MAX,
+                repo_id: 1,
+            }],
+            prefix_token_sha256: Some(prefix_hex),
+            n_pos: Some(n_pos),
+            tmax: Some(4096),
+            enable_thinking: Some(false),
+            separator: Some("\n".into()),
+            family: Some("qwen4".into()),
+            question_sha256: None,
+            system_prompt_sha256: Some(mindfall::memory_page::sha256_bytes_hex(b"")),
+            chunk_spans: Vec::new(),
+            rank0_chunk_id: None,
+            chunk_layout_unknown: false,
+            constituent_memory_ids: Vec::new(),
+            captured_token_origin: None,
+            media_digest: Some(media_hex.clone()),
+            mrope_delta: Some(-4),
+            mrope_sec: Some([11, 11, 10]),
+            next_image_idx: Some(1),
+            mmproj_fingerprint: Some(mmproj_fp.clone()),
+        };
+        store
+            .stage_and_publish(
+                &manifest,
+                &PagePayload {
+                    raw_bytes: raw,
+                    latent_blob: Some(lat),
+                },
+            )
+            .unwrap();
+
+        let mut contract = FamilyContract::from_json_str(&test_contract_json()).unwrap();
+        contract.family = "qwen4".into();
+        contract.mmproj_fingerprint = Some(mmproj_fp);
+        let ok_inspected = inspect_hybrid_pages(&store, Some(&contract));
+        assert_eq!(ok_inspected.len(), 1);
+        assert_eq!(ok_inspected[0]["codec_verified"], serde_json::json!(true));
+        assert_eq!(
+            ok_inspected[0]["fingerprint_match"],
+            serde_json::json!(true)
+        );
+        assert_eq!(ok_inspected[0]["wire_version"], serde_json::json!(3));
+        assert_eq!(
+            ok_inspected[0]["media_digest"],
+            serde_json::json!(media_hex)
+        );
+
+        let mut wrong_mmproj_contract = contract.clone();
+        wrong_mmproj_contract.mmproj_fingerprint = Some("44".repeat(32));
+        let bad_mmproj = inspect_hybrid_pages(&store, Some(&wrong_mmproj_contract));
+        assert_eq!(bad_mmproj[0]["codec_verified"], serde_json::json!(true));
+        assert_eq!(
+            bad_mmproj[0]["fingerprint_match"],
+            serde_json::json!(false),
+            "mismatched contract.mmproj_fingerprint must report fingerprint_match=false"
+        );
+
+        // Tamper .raw -> inspect_hybrid_pages must fail codec_verified (never mask raw tamper).
+        std::fs::write(dir.path().join(format!("{page_ref}.raw")), b"tampered").unwrap();
+        let raw_bad = inspect_hybrid_pages(&store, Some(&contract));
+        assert_eq!(raw_bad[0]["codec_verified"], serde_json::json!(false));
+        assert_eq!(raw_bad[0]["fingerprint_match"], serde_json::json!(false));
     }
 }
