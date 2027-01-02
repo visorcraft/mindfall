@@ -386,8 +386,51 @@ impl AsyncPageCompileRequest {
         Ok(())
     }
 
+    fn recompute_generic_prefix_key(&mut self) -> Result<()> {
+        let mut key_payload = serde_json::json!({
+            "v": 1u32,
+            "tenant_id": self.tenant_id,
+            "repo_id": self.repo_id,
+            "policy_generation": self.policy_generation,
+            "evidence_sha256": &self.evidence_sha256,
+            "revisions": self.evidence_items
+                .iter()
+                .map(|i| (i.memory_id, i.repo_id, i.revision_ts, &i.content_hash))
+                .collect::<Vec<_>>(),
+            "model_fingerprint": &self.model_fingerprint,
+            "tokenizer_fingerprint": &self.tokenizer_fingerprint,
+            "adapter_fingerprint": &self.adapter_fingerprint,
+        });
+        if let Some(max_tok) = self.hybrid_max_prefix_tokens {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_max_prefix_tokens".to_string(),
+                    serde_json::json!(max_tok),
+                );
+            }
+        }
+        if let Some(max_bytes) = self.hybrid_max_page_bytes {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_max_page_bytes".to_string(),
+                    serde_json::json!(max_bytes),
+                );
+            }
+        }
+        self.prefix_key = sha256_bytes_hex(&serde_json::to_vec(&key_payload)?);
+        Ok(())
+    }
+
+    fn recompute_prefix_key(&mut self) -> Result<()> {
+        if self.hybrid_family.is_some() {
+            self.recompute_hybrid_prefix_key()
+        } else {
+            self.recompute_generic_prefix_key()
+        }
+    }
+
     /// Bind an optional effective prefix token ceiling (`n_pos <= max_prefix_tokens`) to a
-    /// hybrid compile request and fold it into `prefix_key` when set.
+    /// compile request and fold it into `prefix_key` when set.
     pub fn with_hybrid_max_prefix_tokens(mut self, max_prefix_tokens: Option<u32>) -> Result<Self> {
         if max_prefix_tokens == Some(0) {
             return Err(MindfallError::Validation(
@@ -395,14 +438,12 @@ impl AsyncPageCompileRequest {
             ));
         }
         self.hybrid_max_prefix_tokens = max_prefix_tokens;
-        if self.hybrid_family.is_some() {
-            self.recompute_hybrid_prefix_key()?;
-        }
+        self.recompute_prefix_key()?;
         Ok(self)
     }
 
     /// Bind an optional effective page byte ceiling (`wire <= max_page_bytes && expanded_fp32 <=
-    /// max_page_bytes`) to a hybrid compile request and fold it into `prefix_key` when set.
+    /// max_page_bytes`) to a compile request and fold it into `prefix_key` when set.
     pub fn with_hybrid_max_page_bytes(mut self, max_page_bytes: Option<u64>) -> Result<Self> {
         if let Some(cap) = max_page_bytes {
             if cap == 0 || cap > crate::hybrid_state_page::MAX_HYBRID_PAGE_BYTES as u64 {
@@ -413,9 +454,7 @@ impl AsyncPageCompileRequest {
             }
         }
         self.hybrid_max_page_bytes = max_page_bytes;
-        if self.hybrid_family.is_some() {
-            self.recompute_hybrid_prefix_key()?;
-        }
+        self.recompute_prefix_key()?;
         Ok(self)
     }
 

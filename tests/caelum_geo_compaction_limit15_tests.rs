@@ -3097,5 +3097,92 @@ fn expanded_fp32_byte_cap_enforced_on_capture_restore_and_async_publish() {
     assert_eq!(sched_fb.telemetry().completed, 0);
     assert!(sched_fb.telemetry().failed >= 1);
     assert!(ps_fallback.list_manifest_refs().unwrap().is_empty());
+
+    // 5. P1-01 (v5): Direct run_turn() with contract.max_hybrid_page_bytes == 0 MUST skip
+    //    generic async enqueue completely (never fall back to 256 MiB!).
+    let mut zero_cap_contract = make_contract(HybridFamily::Cascade);
+    zero_cap_contract.max_hybrid_page_bytes = 0;
+    let enq_before = sched_fb.telemetry().enqueued;
+    let mut rt_zero = MindfallRuntime::new(
+        Arc::clone(&store),
+        FallbackQueryBackend {
+            contract: zero_cap_contract,
+            step: 0,
+            out_toks: Vec::new(),
+            cursor: 0,
+            kv_pos: 0,
+        },
+        Some(Arc::clone(&embedder)),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 1_000,
+            async_compile_pages: true,
+            ..Default::default()
+        },
+    )
+    .with_kv_page_store(Some(Arc::clone(&ps_fallback)))
+    .with_async_page_compiler(Some(Arc::clone(&sched_fb)));
+    let _ = rt_zero.run_turn(QUERY_TEXT).unwrap();
+    assert!(sched_fb.wait_for_idle(Duration::from_secs(2)));
+    assert_eq!(
+        sched_fb.telemetry().enqueued,
+        enq_before,
+        "contract.max_hybrid_page_bytes == 0 must skip generic async enqueue completely"
+    );
+    assert_eq!(
+        seen_generic.lock().unwrap().len(),
+        1,
+        "zero-byte hybrid contract must not invoke PageCompiler"
+    );
+    assert!(ps_fallback.list_manifest_refs().unwrap().is_empty());
     sched_fb.shutdown();
+
+    // 6. P2-01 (v5): Generic AsyncPageCompileRequest (hybrid_family == None) folds hybrid caps
+    //    into prefix_key while preserving exact legacy prefix_key when both caps are None.
+    let gen_base = AsyncPageCompileRequest::from_evidence_records(
+        1,
+        1,
+        1,
+        1,
+        std::slice::from_ref(&rec),
+        Some(HYBRID_MODEL_FP_HEX.into()),
+        Some(HYBRID_TOK_FP_HEX.into()),
+        None,
+    )
+    .unwrap();
+    let gen_none = gen_base
+        .clone()
+        .with_hybrid_max_prefix_tokens(None)
+        .unwrap()
+        .with_hybrid_max_page_bytes(None)
+        .unwrap();
+    assert_eq!(
+        gen_base.prefix_key, gen_none.prefix_key,
+        "uncapped generic request must keep byte-identical legacy prefix_key"
+    );
+    let gen_tok1 = gen_base
+        .clone()
+        .with_hybrid_max_prefix_tokens(Some(1))
+        .unwrap();
+    let gen_tok32 = gen_base
+        .clone()
+        .with_hybrid_max_prefix_tokens(Some(32))
+        .unwrap();
+    assert_ne!(gen_base.prefix_key, gen_tok1.prefix_key);
+    assert_ne!(gen_base.prefix_key, gen_tok32.prefix_key);
+    assert_ne!(gen_tok1.prefix_key, gen_tok32.prefix_key);
+
+    let gen_bytes1 = gen_base
+        .clone()
+        .with_hybrid_max_page_bytes(Some(65_536))
+        .unwrap();
+    let gen_bytes2 = gen_base
+        .clone()
+        .with_hybrid_max_page_bytes(Some(131_072))
+        .unwrap();
+    assert_ne!(gen_base.prefix_key, gen_bytes1.prefix_key);
+    assert_ne!(gen_base.prefix_key, gen_bytes2.prefix_key);
+    assert_ne!(gen_bytes1.prefix_key, gen_bytes2.prefix_key);
+    assert_ne!(gen_tok1.prefix_key, gen_bytes1.prefix_key);
 }

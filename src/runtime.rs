@@ -7004,20 +7004,25 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                             || hybrid_geom.is_some();
                         let (generic_max_tok, generic_max_bytes, skip_generic_enqueue) =
                             if enforce_hybrid_caps {
-                                let eff_cap = effective_hybrid_page_byte_cap(
-                                    &self.config,
-                                    hybrid_contract_cap,
-                                );
-                                let eff_tok = effective_hybrid_prefix_token_budget_with_geometry(
-                                    &self.config,
-                                    hybrid_family,
-                                    hybrid_contract_cap,
-                                    hybrid_geom,
-                                );
-                                if eff_tok == 0 {
+                                if hybrid_contract_cap == Some(0) {
                                     (None, None, true)
                                 } else {
-                                    (u32::try_from(eff_tok).ok(), Some(eff_cap as u64), false)
+                                    let eff_cap = effective_hybrid_page_byte_cap(
+                                        &self.config,
+                                        hybrid_contract_cap,
+                                    );
+                                    let eff_tok =
+                                        effective_hybrid_prefix_token_budget_with_geometry(
+                                            &self.config,
+                                            hybrid_family,
+                                            hybrid_contract_cap,
+                                            hybrid_geom,
+                                        );
+                                    if eff_tok == 0 {
+                                        (None, None, true)
+                                    } else {
+                                        (u32::try_from(eff_tok).ok(), Some(eff_cap as u64), false)
+                                    }
                                 }
                             } else {
                                 (None, None, false)
