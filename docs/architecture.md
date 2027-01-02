@@ -2,7 +2,7 @@
 
 ## 1. System Overview
 
-Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB™** (`mongreldb-core 0.72.0`) bi-temporal memory engine with a strict language boundary:
+Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB™** (`mongreldb-core 0.72.2`) bi-temporal memory engine with a strict language boundary:
 
 - **Shipped runtime & database path (100% Rust + C/C++ via TriPi / `llama.cpp`):** Zero Python, zero PyO3. All schema management, bi-temporal supersession, hybrid retrieval, embedding inference (`CandleBertEmbeddingProvider`), repo sync (`ingest_repo`/`sync_repo`), and mid-stream token interception run natively in Rust.
 - **Offline GPU training & export (`train/`, `data_scripts/`):** Python (`PyTorch` / CUDA) operates strictly offline on flat JSONL/JSONL.GZ/f32/safetensors/GGUF/ONNX files and never imports or connects to MongrelDB.
@@ -20,7 +20,7 @@ Mindfall couples a local multimodal LLM directly to an in-process **MongrelDB™
         │ (1) Intercept span                       │ (3) Inject <mem_result>
         ▼                                          │     with [mem:<id>]
   ┌───────────────────────────────────────────┐    │
-  │ In-Process MongrelDB 0.72.0 (100% Rust)   │    │
+  │ In-Process MongrelDB 0.72.2 (100% Rust)   │    │
   │ + CandleBertEmbeddingProvider (768d CLS)  │────┘
   │                                           │
   │ • Write/Sync: chunk + hash → atomic       │
@@ -79,7 +79,7 @@ MongrelKV™ v1 uses one quantization type per page. MongrelKV v2 uses the 20-by
 
 - **Bolt E4B** owns KV at layers 0 through 23. Later layers share donor state. `fa_5_11_17_23` stores the four full-attention owners. `l23q8_restq4` keeps layer 23 at Q8 and the other three at Q4. Keys and values are distinct. Sliding attention uses absolute positions and a 512-token window. Keep question tokens separate from the restored prefix.
 - **Cascade 3-30B-A3B** combines six attention layers with 23 Mamba-2 layers. CHSP carries attention KV and recurrent state. `chsp_k8v4_l5k4v8` uses K8/V4 with K4/V8 on attention slot 5. Recurrent precision is a separate choice.
-- **Qwen4-35B-A3B** uses ten QSA layers (`3, 7, 11, 15, 19, 23, 27, 31, 35, 39`), 30 GDN recurrent layers and PLE. `mhsp_v2_k4v8_l35q8_rec8` uses K4/V8 except K8/V8 on layer 35 and `int8_g32` recurrent state. Restore both components at the same prefix boundary.
+- **Qwen4-35B-A3B** uses ten QSA layers (`3, 7, 11, 15, 19, 23, 27, 31, 35, 39`), 30 GDN recurrent layers and PLE. `mhsp_v2_k4v8_l35q8_rec8` uses K4/V8 except K8/V8 on layer 35 and `int8_g32` recurrent state. Restore both components at the same prefix boundary. MHSP v3 extends the 228-byte v1/v2 header with a 44-byte multimodal extension block (272 bytes total) carrying MRoPE position metadata, multimodal flags, next image index, and media digest while keeping v1/v2 pages backward-compatible.
 
 ### Engine support
 
