@@ -410,6 +410,7 @@ fn make_compact_mhsp_bytes(
     let page = Qwen4StatePage {
         envelope: env,
         header: header.clone(),
+        multimodal_ext: None,
         layers: vec![
             Qwen4LayerState {
                 row: Qwen4LayerRow {
@@ -784,6 +785,7 @@ impl LlamaBackend for DetBackend {
             n_pos: envelope.n_pos,
             prefix_token_sha256: psha,
             envelope,
+            multimodal_ext: None,
             bytes,
         })
     }
@@ -2650,6 +2652,7 @@ fn expanded_fp32_byte_cap_enforced_on_capture_restore_and_async_publish() {
                 n_pos: env.n_pos,
                 prefix_token_sha256: psha,
                 envelope: env,
+                multimodal_ext: None,
                 bytes: self.chsp_bytes.clone(),
             })
         }

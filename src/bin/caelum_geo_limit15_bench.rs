@@ -1189,6 +1189,7 @@ fn make_compact_mhsp_bytes(
     let page = Qwen4StatePage {
         envelope: env,
         header: header.clone(),
+        multimodal_ext: None,
         layers: vec![
             Qwen4LayerState {
                 row: qsa_row,
@@ -1555,6 +1556,7 @@ impl LlamaBackend for DeterministicEvidenceBackend {
             n_pos: envelope.n_pos,
             prefix_token_sha256: prefix_sha,
             envelope,
+            multimodal_ext: None,
             bytes,
         })
     }

@@ -14,11 +14,15 @@ use crate::cascade_state_page::CascadeStatePage;
 use crate::error::{MindfallError, Result};
 use crate::hybrid_state_page::{
     detect_hybrid_family, HybridEnvelope, HybridFamily, HybridRecurrentQuant,
+    HYBRID_STATE_PAGE_VERSION_V3,
 };
 use crate::kv_economics::{BoltKvGeometry, MongrelKvScope, PartialRopeDeltaTable};
 use crate::ledger::{constant_time_eq, hmac_sha256_hex};
 use crate::page_lifecycle::{validate_header_before_map, PageSecurityHeader};
-use crate::qwen4_state_page::Qwen4StatePage;
+use crate::qwen4_state_page::{
+    MhspMultimodalExt, Qwen4StatePage, MHSP_FIXED_HEADER_BYTES, MHSP_MAX_NEXT_IMAGE_IDX,
+    MHSP_MM_EXT_BYTES,
+};
 use crate::segmented_kv::{validate_segmented_layout, KvSegmentKind, KvSegmentSpan};
 use crate::working_set::{WorkingSetBudget, WorkingSetController};
 
@@ -2738,6 +2742,26 @@ pub struct MemoryPageManifest {
     /// Skipped when absent so frozen Bolt manifest canonical bytes / HMAC are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_token_origin: Option<u32>,
+    /// Canonical 64-hex SHA-256 media digest bound to an `MHSP v3` multimodal page.
+    /// Skipped when absent so frozen Bolt/text manifest canonical bytes and HMACs are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_digest: Option<String>,
+    /// Canvas M-RoPE continuation delta bound to an `MHSP v3` multimodal page.
+    /// Skipped when absent so frozen Bolt/text manifest canonical bytes and HMACs are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrope_delta: Option<i32>,
+    /// Canvas M-RoPE dimension sections `[t, h, w]` bound to an `MHSP v3` multimodal page.
+    /// Skipped when absent so frozen Bolt/text manifest canonical bytes and HMACs are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrope_sec: Option<[u16; 3]>,
+    /// Next visual item index (`0..=16`) encoded in an `MHSP v3` multimodal page.
+    /// Skipped when absent so frozen Bolt/text manifest canonical bytes and HMACs are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_image_idx: Option<u8>,
+    /// Full 64-hex SHA-256 fingerprint of the multimodal projector GGUF (`mmproj`).
+    /// Skipped when absent so frozen Bolt/text manifest canonical bytes and HMACs are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_fingerprint: Option<String>,
 }
 
 impl MemoryPageManifest {
@@ -4147,6 +4171,98 @@ const ENQUEUE_INLINE_STREAM_VERIFY_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Raw payload ceiling aligned with `load_verified_for_cartridge` (1 GiB).
 const MAX_INTEGRITY_RAW_BYTES: u64 = 1024 * 1024 * 1024;
 
+fn is_valid_nonzero_hex64(value: &str) -> bool {
+    value.len() == 64
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && !value.bytes().all(|b| b == b'0')
+}
+
+fn verify_manifest_matches_mhsp_multimodal_ext(
+    manifest: &MemoryPageManifest,
+    ext: Option<&MhspMultimodalExt>,
+) -> Result<()> {
+    match ext {
+        Some(mm) => {
+            if mm.has_media() {
+                let expected_hex = mm.media_digest_hex();
+                let Some(ref got_digest) = manifest.media_digest else {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} MHSP v3 carries HAS_MEDIA but manifest omits media_digest",
+                        manifest.payload_reference
+                    )));
+                };
+                let got_lower = got_digest.to_ascii_lowercase();
+                if !constant_time_eq(got_lower.as_bytes(), expected_hex.as_bytes()) {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest media_digest does not match MHSP v3 header",
+                        manifest.payload_reference
+                    )));
+                }
+                if manifest.next_image_idx != Some(mm.next_image_idx) {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest next_image_idx {:?} != MHSP v3 header {}",
+                        manifest.payload_reference, manifest.next_image_idx, mm.next_image_idx
+                    )));
+                }
+            } else {
+                if manifest.media_digest.is_some() {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest declares media_digest but MHSP v3 HAS_MEDIA is unset",
+                        manifest.payload_reference
+                    )));
+                }
+                if manifest.next_image_idx.is_some_and(|n| n != 0) {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest next_image_idx {:?} must be 0 when MHSP v3 HAS_MEDIA is unset",
+                        manifest.payload_reference, manifest.next_image_idx
+                    )));
+                }
+            }
+            if mm.has_canvas_mrope() {
+                if manifest.mrope_delta != Some(mm.mrope_delta) {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest mrope_delta {:?} != MHSP v3 header {}",
+                        manifest.payload_reference, manifest.mrope_delta, mm.mrope_delta
+                    )));
+                }
+                if manifest.mrope_sec != Some(mm.mrope_sec) {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest mrope_sec {:?} != MHSP v3 header {:?}",
+                        manifest.payload_reference, manifest.mrope_sec, mm.mrope_sec
+                    )));
+                }
+            } else {
+                if manifest.mrope_delta.is_some_and(|d| d != 0) {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest mrope_delta {:?} must be 0 when MHSP v3 HAS_CANVAS_MROPE is unset",
+                        manifest.payload_reference, manifest.mrope_delta
+                    )));
+                }
+                if manifest.mrope_sec.is_some_and(|s| s != [0, 0, 0]) {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest mrope_sec {:?} must be [0,0,0] when MHSP v3 HAS_CANVAS_MROPE is unset",
+                        manifest.payload_reference, manifest.mrope_sec
+                    )));
+                }
+            }
+        }
+        None => {
+            if manifest.media_digest.is_some()
+                || manifest.mrope_delta.is_some()
+                || manifest.mrope_sec.is_some()
+                || manifest.next_image_idx.is_some()
+                || manifest.mmproj_fingerprint.is_some()
+            {
+                return Err(MindfallError::Validation(format!(
+                    "page {} manifest carries multimodal fields but .lat blob is not MHSP v3",
+                    manifest.payload_reference
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_manifest_matches_hybrid_envelope(
     manifest: &MemoryPageManifest,
     envelope: &HybridEnvelope,
@@ -4891,6 +5007,10 @@ struct PageCatalogEntry {
     exact_bundle_hash: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hybrid_revisions_digest: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mmproj_fingerprint: Option<String>,
 }
 
 impl PageCatalogEntry {
@@ -4948,6 +5068,26 @@ impl PageCatalogEntry {
         } else {
             (None, None)
         };
+        let is_qwen4_composite =
+            is_composite_hybrid && constituents_valid && hybrid_family.as_deref() == Some("qwen4");
+        let media_digest = if is_qwen4_composite {
+            manifest
+                .media_digest
+                .as_deref()
+                .filter(|d| is_valid_nonzero_hex64(d))
+                .map(str::to_ascii_lowercase)
+        } else {
+            None
+        };
+        let mmproj_fingerprint = if is_qwen4_composite {
+            manifest
+                .mmproj_fingerprint
+                .as_deref()
+                .filter(|fp| is_valid_nonzero_hex64(fp))
+                .map(str::to_ascii_lowercase)
+        } else {
+            None
+        };
         Self {
             page_ref: manifest.payload_reference.clone(),
             tenant_id: manifest.principal_scope.0,
@@ -4964,6 +5104,8 @@ impl PageCatalogEntry {
             constituents_valid,
             exact_bundle_hash,
             hybrid_revisions_digest,
+            media_digest,
+            mmproj_fingerprint,
         }
     }
 
@@ -4995,6 +5137,26 @@ impl PageCatalogEntry {
                 .constituent_memory_ids
                 .iter()
                 .all(|cid| seen.insert(*cid))
+            {
+                return false;
+            }
+        }
+        if let Some(ref md) = self.media_digest {
+            if !self.is_composite
+                || !self.constituents_valid
+                || self.hybrid_family.as_deref() != Some("qwen4")
+                || !is_valid_nonzero_hex64(md)
+                || md.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                return false;
+            }
+        }
+        if let Some(ref fp) = self.mmproj_fingerprint {
+            if !self.is_composite
+                || !self.constituents_valid
+                || self.hybrid_family.as_deref() != Some("qwen4")
+                || !is_valid_nonzero_hex64(fp)
+                || fp.bytes().any(|b| b.is_ascii_uppercase())
             {
                 return false;
             }
@@ -5299,7 +5461,7 @@ impl MkkvCandidateCursor {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum PageCatalogRecord {
     Header { version: u32 },
-    Put { entry: PageCatalogEntry },
+    Put { entry: Box<PageCatalogEntry> },
     Remove { page_ref: String },
 }
 
@@ -5316,6 +5478,7 @@ struct ScopedPageCatalogState {
     mkkv_exact_by_scope_hash: HashMap<(i64, u64), BTreeSet<MkkvStaticRankKey>>,
     hybrid_by_family: HashMap<String, BTreeSet<String>>,
     hybrid_exact_by_scope_hash: HashMap<(String, i64, u64), BTreeSet<HybridStaticRankKey>>,
+    hybrid_by_tenant_media_digest: HashMap<(i64, String), BTreeSet<HybridStaticRankKey>>,
     composite_by_memory: HashMap<i64, BTreeSet<String>>,
 }
 
@@ -5352,11 +5515,20 @@ impl ScopedPageCatalogState {
                 .or_default()
                 .insert(pref.clone());
             if entry.is_composite && entry.constituents_valid {
+                let hkey = HybridStaticRankKey::from_entry(&entry);
                 if let Some(h) = entry.exact_bundle_hash {
                     self.hybrid_exact_by_scope_hash
                         .entry((fam.clone(), entry.tenant_id, h))
                         .or_default()
-                        .insert(HybridStaticRankKey::from_entry(&entry));
+                        .insert(hkey.clone());
+                }
+                if fam == "qwen4" {
+                    if let Some(ref md) = entry.media_digest {
+                        self.hybrid_by_tenant_media_digest
+                            .entry((entry.tenant_id, md.clone()))
+                            .or_default()
+                            .insert(hkey);
+                    }
                 }
             }
         }
@@ -5410,8 +5582,8 @@ impl ScopedPageCatalogState {
                 }
             }
             if old.is_composite && old.constituents_valid {
+                let hkey = HybridStaticRankKey::from_entry(&old);
                 if let Some(h) = old.exact_bundle_hash {
-                    let hkey = HybridStaticRankKey::from_entry(&old);
                     if let Some(bucket) =
                         self.hybrid_exact_by_scope_hash
                             .get_mut(&(fam.clone(), old.tenant_id, h))
@@ -5423,6 +5595,20 @@ impl ScopedPageCatalogState {
                                 old.tenant_id,
                                 h,
                             ));
+                        }
+                    }
+                }
+                if fam == "qwen4" {
+                    if let Some(ref md) = old.media_digest {
+                        if let Some(bucket) = self
+                            .hybrid_by_tenant_media_digest
+                            .get_mut(&(old.tenant_id, md.clone()))
+                        {
+                            bucket.remove(&hkey);
+                            if bucket.is_empty() {
+                                self.hybrid_by_tenant_media_digest
+                                    .remove(&(old.tenant_id, md.clone()));
+                            }
                         }
                     }
                 }
@@ -5675,7 +5861,7 @@ impl MemoryPageStore {
             serde_json::to_writer(
                 &mut out,
                 &PageCatalogRecord::Put {
-                    entry: entry.clone(),
+                    entry: Box::new(entry.clone()),
                 },
             )?;
             out.push(b'\n');
@@ -5748,7 +5934,7 @@ impl MemoryPageStore {
         for rec in records {
             match rec {
                 PageCatalogRecord::Header { .. } => {}
-                PageCatalogRecord::Put { entry } => cat.insert_entry(entry),
+                PageCatalogRecord::Put { entry } => cat.insert_entry(*entry),
                 PageCatalogRecord::Remove { page_ref } => cat.remove_entry(&page_ref),
             }
         }
@@ -6836,7 +7022,7 @@ impl MemoryPageStore {
         // leaves only a harmless orphan `Put` evicted on first `try_read_manifest -> None`.
         let entry = PageCatalogEntry::from_manifest(manifest);
         let pre_append = self.append_catalog_record_locked(&PageCatalogRecord::Put {
-            entry: entry.clone(),
+            entry: Box::new(entry.clone()),
         });
         if pre_append.is_err() {
             // Fail-safe invalidation before committing manifest so a stale catalog never masks it.
@@ -7107,7 +7293,13 @@ impl MemoryPageStore {
                     .checked_sub(crate::hybrid_state_page::HYBRID_ENVELOPE_BYTES)
                     .ok_or(OnDiskPageIntegrityError::CorruptOrIncomplete)?;
                 let max_inner_hdr_len = match magic_family {
-                    HybridFamily::Qwen4 => crate::qwen4_state_page::MHSP_FIXED_HEADER_BYTES,
+                    HybridFamily::Qwen4 => {
+                        if envelope.version == HYBRID_STATE_PAGE_VERSION_V3 {
+                            MHSP_FIXED_HEADER_BYTES + MHSP_MM_EXT_BYTES
+                        } else {
+                            MHSP_FIXED_HEADER_BYTES
+                        }
+                    }
                     HybridFamily::Cascade => {
                         crate::cascade_state_page::CHSP_FIXED_HEADER_BYTES + 2 * (u16::MAX as usize)
                     }
@@ -7129,11 +7321,34 @@ impl MemoryPageStore {
                 }
                 match magic_family {
                     HybridFamily::Qwen4 => {
-                        crate::qwen4_state_page::Qwen4Header::decode(&inner_hdr)
+                        if envelope.version == HYBRID_STATE_PAGE_VERSION_V3 {
+                            if inner_hdr.len() != MHSP_FIXED_HEADER_BYTES + MHSP_MM_EXT_BYTES {
+                                return Err(OnDiskPageIntegrityError::CorruptOrIncomplete);
+                            }
+                            let h = crate::qwen4_state_page::Qwen4Header::decode(
+                                &inner_hdr[..MHSP_FIXED_HEADER_BYTES],
+                            )
                             .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                            let ext = MhspMultimodalExt::decode(
+                                &inner_hdr[MHSP_FIXED_HEADER_BYTES..],
+                                envelope.n_pos,
+                                envelope.tmax,
+                                h.head_dim,
+                            )
+                            .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                            verify_manifest_matches_mhsp_multimodal_ext(&manifest, Some(&ext))
+                                .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                        } else {
+                            crate::qwen4_state_page::Qwen4Header::decode(&inner_hdr)
+                                .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                            verify_manifest_matches_mhsp_multimodal_ext(&manifest, None)
+                                .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                        }
                     }
                     HybridFamily::Cascade => {
                         crate::cascade_state_page::CascadeHeader::decode(&inner_hdr)
+                            .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
+                        verify_manifest_matches_mhsp_multimodal_ext(&manifest, None)
                             .map_err(|_| OnDiskPageIntegrityError::CorruptOrIncomplete)?;
                     }
                 }
@@ -17264,6 +17479,7 @@ pub struct HybridPageSummary {
     pub expanded_fp32_bytes: u64,
     pub prefix_token_sha256_hex: String,
     pub ordered_memory_ids: Vec<i64>,
+    pub multimodal_ext: Option<MhspMultimodalExt>,
 }
 
 /// Result of a family-aware candidate scan over the shared page store.
@@ -17308,6 +17524,46 @@ impl MemoryPageManifest {
         }
         for rev in &self.ordered_revisions {
             rev.validate_identity()?;
+        }
+        let has_any_mm = self.media_digest.is_some()
+            || self.mrope_delta.is_some()
+            || self.mrope_sec.is_some()
+            || self.next_image_idx.is_some()
+            || self.mmproj_fingerprint.is_some();
+        if has_any_mm && self.hybrid_family() != Some(HybridFamily::Qwen4) {
+            return Err(MindfallError::Validation(
+                "schema-2 multimodal manifest fields are only supported for qwen4_hybrid_state (MHSP v3)"
+                    .into(),
+            ));
+        }
+        if let Some(ref digest) = self.media_digest {
+            if !is_valid_nonzero_hex64(digest) {
+                return Err(MindfallError::Validation(
+                    "schema-2 composite manifest media_digest must be a non-zero 64-character hex SHA-256"
+                        .into(),
+                ));
+            }
+            if self.next_image_idx == Some(0) {
+                return Err(MindfallError::Validation(
+                    "schema-2 composite manifest with media_digest requires next_image_idx in 1..=16"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(ref mmproj_fp) = self.mmproj_fingerprint {
+            if !is_valid_nonzero_hex64(mmproj_fp) {
+                return Err(MindfallError::Validation(
+                    "schema-2 composite manifest mmproj_fingerprint must be a non-zero 64-character hex SHA-256"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(idx) = self.next_image_idx {
+            if idx > MHSP_MAX_NEXT_IMAGE_IDX {
+                return Err(MindfallError::Validation(format!(
+                    "schema-2 composite manifest next_image_idx {idx} exceeds maximum {MHSP_MAX_NEXT_IMAGE_IDX}"
+                )));
+            }
         }
         Ok(())
     }
@@ -17421,13 +17677,16 @@ pub fn hybrid_page_expanded_fp32_bytes(family: HybridFamily, latent: &[u8]) -> R
         HybridFamily::Qwen4 => {
             let page = Qwen4StatePage::decode(latent)?;
             let rows: Vec<_> = page.layers.iter().map(|l| l.row).collect();
-            Ok(crate::qwen4_state_page::estimate_mhsp_page_sizes(
-                &page.header,
-                &rows,
-                page.envelope.n_pos,
-                page.recurrent_quant()?,
-            )?
-            .expanded_total_bytes)
+            Ok(
+                crate::qwen4_state_page::estimate_mhsp_page_sizes_with_version(
+                    &page.header,
+                    &rows,
+                    page.envelope.n_pos,
+                    page.recurrent_quant()?,
+                    page.multimodal_ext.is_some(),
+                )?
+                .expanded_total_bytes,
+            )
         }
     }
 }
@@ -17459,24 +17718,26 @@ pub fn verify_manifest_and_hybrid_blob(
     }
     let envelope = HybridEnvelope::decode(latent)?;
     let recurrent_quant = envelope.recurrent_quant()?;
-    let expanded_fp32_bytes = match magic_family {
+    let (expanded_fp32_bytes, multimodal_ext) = match magic_family {
         HybridFamily::Cascade => {
             let page = CascadeStatePage::decode(latent)?;
-            page.header.expanded_fp32_bytes(page.envelope.n_pos)?
+            (page.header.expanded_fp32_bytes(page.envelope.n_pos)?, None)
         }
         HybridFamily::Qwen4 => {
             let page = Qwen4StatePage::decode(latent)?;
             let rows: Vec<_> = page.layers.iter().map(|l| l.row).collect();
-            crate::qwen4_state_page::estimate_mhsp_page_sizes(
+            let est = crate::qwen4_state_page::estimate_mhsp_page_sizes_with_version(
                 &page.header,
                 &rows,
                 page.envelope.n_pos,
                 recurrent_quant,
-            )?
-            .expanded_total_bytes
+                page.multimodal_ext.is_some(),
+            )?;
+            (est.expanded_total_bytes, page.multimodal_ext)
         }
     };
     verify_manifest_matches_hybrid_envelope(manifest, &envelope, declared, magic_family)?;
+    verify_manifest_matches_mhsp_multimodal_ext(manifest, multimodal_ext.as_ref())?;
     Ok(HybridPageSummary {
         family: magic_family,
         wire_version: envelope.version,
@@ -17494,6 +17755,7 @@ pub fn verify_manifest_and_hybrid_blob(
             .iter()
             .map(|r| r.memory_id)
             .collect(),
+        multimodal_ext,
     })
 }
 
@@ -17868,6 +18130,53 @@ impl MemoryPageStore {
                     continue;
                 }
                 scan.candidates.push(key.page_ref.clone());
+            }
+        }
+        Ok(scan)
+    }
+
+    /// O(1) multimodal hybrid candidate lookup keyed by `(tenant_id, media_digest)`
+    /// and pre-sorted by `(policy_generation DESC, page_ref ASC)`, skipping stale entries.
+    pub fn scan_hybrid_multimodal_candidates(
+        &self,
+        family: HybridFamily,
+        tenant_id: i64,
+        media_digest: &str,
+        stale_refs: &HashSet<String>,
+    ) -> Result<HybridCandidateScan> {
+        if family != HybridFamily::Qwen4 {
+            return Ok(HybridCandidateScan::default());
+        }
+        if !is_valid_nonzero_hex64(media_digest) {
+            return Err(MindfallError::Validation(
+                "multimodal candidate lookup requires a non-zero 64-character hex media_digest"
+                    .into(),
+            ));
+        }
+        self.ensure_catalog_fresh()?;
+        let cat = self
+            .catalog
+            .lock()
+            .map_err(|_| MindfallError::Runtime("page catalog mutex poisoned".into()))?;
+        let mut scan = HybridCandidateScan::default();
+        let fam_key = family.as_str();
+        scan.foreign_family_skipped = cat
+            .hybrid_by_family
+            .iter()
+            .filter(|(k, _)| k.as_str() != fam_key)
+            .map(|(_, v)| v.len())
+            .sum();
+        let key = (tenant_id, media_digest.to_ascii_lowercase());
+        if let Some(bucket) = cat.hybrid_by_tenant_media_digest.get(&key) {
+            for hkey in bucket {
+                self.metrics
+                    .catalog_candidates_examined
+                    .fetch_add(1, Ordering::Relaxed);
+                if stale_refs.contains(&hkey.page_ref) {
+                    scan.stale_skipped += 1;
+                    continue;
+                }
+                scan.candidates.push(hkey.page_ref.clone());
             }
         }
         Ok(scan)
@@ -20174,6 +20483,8 @@ mod hybrid_composite_tests {
                 constituents_valid: true,
                 exact_bundle_hash: Some(hash_mkkv_exact_bundle(1, &[777])),
                 hybrid_revisions_digest: None,
+                media_digest: None,
+                mmproj_fingerprint: None,
             });
         }
         // Hold exclusive OS lock on `_mindfall_pages.lock` as a separate handle/process would.
@@ -20947,6 +21258,11 @@ mod hybrid_composite_tests {
             chunk_layout_unknown: false,
             constituent_memory_ids: Vec::new(),
             captured_token_origin: None,
+            media_digest: None,
+            mrope_delta: None,
+            mrope_sec: None,
+            next_image_idx: None,
+            mmproj_fingerprint: None,
         };
         ps_same
             .stage_and_publish(

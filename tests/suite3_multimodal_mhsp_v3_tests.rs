@@ -1,0 +1,1664 @@
+//! Suite 3 Persistent Multimodal Memory (Arm E) integration & unit tests:
+//! - `MHSP v3` (272 B) codec round-trip (`fp32`, `int8_g32`, `bf16`) and fail-closed validation
+//! - `MemoryPageManifest` backward-compatible HMAC stability and v3 header cross-checks
+//! - Direct native `v2`/`v3` upload bytes (zero client FP32 expansion bloat)
+//! - Idempotent `X-TriPi-Hybrid-Renew: true` lease renewal (zero `lease_count` leak)
+//! - Byte-aware `HTTP 507` LRU revoke-and-retry without silent fallback to cold execution
+//! - Arm E `multimodal_evidence` -> `MHSP v3` v2 catalog selection, suffix-only restore,
+//!   1-byte changed-image invalidation (`kv_invalidation_outbox`), and cold-restart reload.
+
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use mindfall::hybrid_state_page::{
+    HybridEnvelope, HybridFamily, HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES,
+    HYBRID_FINGERPRINT_BYTES, HYBRID_STATE_PAGE_VERSION_V3, MAX_HYBRID_PAGE_BYTES,
+};
+use mindfall::memory_page::{
+    sha256_bytes_hex, verify_manifest_and_hybrid_blob, MemoryPageManifest, MemoryPageStore,
+    OrderedRevision, PagePayload, COMPOSITE_MANIFEST_SCHEMA,
+};
+use mindfall::model_family::FamilyContract;
+use mindfall::multimodal_evidence::{
+    archive_multimodal_evidence, query_multimodal_evidence, MediaModality, MultimodalEvidenceInput,
+};
+use mindfall::qwen4_state_page::{
+    compute_mhsp_prefix_token_sha256, estimate_mhsp_page_sizes_with_version, MhspMultimodalExt,
+    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
+    Qwen4StatePage, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_MM_EXT_BYTES,
+    MHSP_MM_FLAG_HAS_CANVAS_MROPE, MHSP_MM_FLAG_HAS_MEDIA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
+    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV, MHSP_V1_V2_HEADER_BYTES, MHSP_V3_HEADER_BYTES,
+};
+use mindfall::runtime::{
+    BackendInjectionConfirmation, HashEmbeddingProvider, HybridCaptureOutcome,
+    HybridMultimodalImageInput, MindfallRuntime, MultimodalHybridTurnOutcome, PageHmacKey,
+    RuntimeConfig, TriPiBackend, TriPiConfig, TriPiMode, TriPiServerEndpoint,
+};
+use mindfall::store::MindfallStore;
+use tempfile::tempdir;
+
+const TEST_MODEL_FP: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const TEST_TOK_FP: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const TEST_MMPROJ_FP: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+const TEST_MMPROJ_FP_OTHER: &str =
+    "4444444444444444444444444444444444444444444444444444444444444444";
+const TEST_SYS_PROMPT: &str = "You are a concise multimodal assistant.";
+
+fn hex32(hex: &str) -> [u8; HYBRID_FINGERPRINT_BYTES] {
+    let mut out = [0u8; HYBRID_FINGERPRINT_BYTES];
+    for (i, pair) in hex.as_bytes().chunks(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16).unwrap() as u8;
+        let lo = (pair[1] as char).to_digit(16).unwrap() as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_mhsp_v3_bytes(
+    n_pos: u32,
+    tmax: u32,
+    mrope_delta: i32,
+    mrope_sec: [u16; 3],
+    next_image_idx: u8,
+    media_digest: [u8; HYBRID_FINGERPRINT_BYTES],
+    quant: HybridRecurrentQuant,
+    seed: u8,
+) -> Vec<u8> {
+    let header = Qwen4Header {
+        hidden: 16,
+        n_layers: 2,
+        n_qsa: 1,
+        n_gdn: 1,
+        n_kv_heads: 2,
+        head_dim: 64,
+        idx_hd: 4,
+        idx_kpool: 2,
+        ple_index: 0,
+        hc: 2,
+        gdn_nk: 2,
+        gdn_nv: 4,
+        gdn_dk: 8,
+        gdn_dv: 32, // 1024 FP32 elements -> clear compression under Int8Group32
+        gdn_dconv: 4,
+        ple_conv_k: 2,
+        ple_ngram: 1,
+        vocab: 248_320,
+        kv_type: Qwen4KvType::Q8_0,
+        has_mtp: 0,
+        enable_thinking: 0,
+        reserved: 0,
+    };
+    let kv_bytes = header.kv_tensor_bytes(n_pos).unwrap();
+    let ring_el = header.indexer_ring_elements().unwrap();
+    let conv_el = header.gdn_conv_elements().unwrap();
+    let state_el = header.gdn_state_elements().unwrap();
+    let n_pool = n_pos / header.idx_kpool;
+    let pooled_el = (n_pool as usize) * (header.idx_hd as usize);
+    let tok_hist: Vec<i32> = (0..n_pos as i32)
+        .map(|i| 10 + ((i + i32::from(seed)) % 1000))
+        .collect();
+    let prefix_sha = compute_mhsp_prefix_token_sha256(&tok_hist);
+
+    let ext = MhspMultimodalExt {
+        mrope_delta,
+        mrope_sec,
+        mm_flags: MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+        next_image_idx,
+        media_digest,
+    };
+    let page = Qwen4StatePage {
+        envelope: HybridEnvelope::new_mhsp_v3_with_quant(
+            n_pos,
+            tmax,
+            hex32(TEST_MODEL_FP),
+            hex32(TEST_TOK_FP),
+            [0u8; HYBRID_FINGERPRINT_BYTES],
+            prefix_sha,
+            quant,
+        ),
+        header: header.clone(),
+        multimodal_ext: Some(ext),
+        layers: vec![
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 0,
+                    layer_type: MHSP_LAYER_TYPE_QSA,
+                    presence: MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                    pool_stride: header.idx_kpool,
+                    n_pool,
+                    reserved: 0,
+                },
+                k_bytes: Some(vec![seed.wrapping_add(1); kv_bytes]),
+                v_bytes: Some(vec![seed.wrapping_add(2); kv_bytes]),
+                indexer: Some(Qwen4IndexerState {
+                    ring: vec![0.25; ring_el],
+                    pooled_keys: vec![0.5; pooled_el],
+                }),
+                gdn: None,
+            },
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 1,
+                    layer_type: MHSP_LAYER_TYPE_GDN,
+                    presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    pool_stride: 1,
+                    n_pool: n_pos,
+                    reserved: 0,
+                },
+                k_bytes: None,
+                v_bytes: None,
+                indexer: None,
+                gdn: Some(Qwen4GdnState {
+                    conv_state: Some(vec![0.125; conv_el]),
+                    state: Some(
+                        (0..state_el)
+                            .map(|i| (((i + usize::from(seed)) as f32) * 0.037).sin() * 1.5)
+                            .collect(),
+                    ),
+                }),
+            },
+        ],
+        ple_conv: vec![0.0; header.ple_conv_elements().unwrap()],
+        tok_hist,
+        last_h_nextn: vec![0.5; header.nextn_elements().unwrap()],
+    };
+    page.encode_v3(quant).expect("encode MHSP v3")
+}
+
+fn write_test_contract(dir: &Path, mmproj_fp: Option<&str>, sys_prompt: &str) -> FamilyContract {
+    let path = dir.join("minicpmv47_contract.json");
+    let mut json = serde_json::json!({
+        "family": "qwen4",
+        "arch": "qwen35",
+        "tripi_version": "3.3.0-dev",
+        "gguf_sha256": TEST_MODEL_FP,
+        "tokenizer_sha256": TEST_TOK_FP,
+        "renderer": "qwen35-minicpm",
+        "use_jinja": false,
+        "enable_thinking": false,
+        "reasoning_effort": "off",
+        "separator": "\u{241f}MINDFALL-SPLIT\u{241f}",
+        "model_fingerprint": TEST_MODEL_FP,
+        "tokenizer_fingerprint": TEST_TOK_FP,
+        "tripi_model_fp": "minicpmv47-fp",
+        "max_hybrid_page_bytes": MAX_HYBRID_PAGE_BYTES as u64,
+        "hybrid_fixed_expanded_bytes": 20_205_904u64,
+        "hybrid_expanded_bytes_per_token": 6_532u64,
+        "renderer_digest": "digest-minicpm-v47",
+        "user_content_verbatim": true,
+        "add_special": false,
+        "add_generation_prompt": true,
+        "system_prompt": sys_prompt,
+        "stop": ["</mem_query>", "<|im_end|>"],
+        "assistant_prefix_utf8": "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "assistant_prefix_sha256": "prefix-sha",
+        "continuation_sha256": "continuation-sha",
+        "prompt_matrix": [
+            {"name": "user_thinking_off", "sha256": "a", "utf8_path": "/tmp/a.txt"},
+            {"name": "assistant_prefill", "sha256": "b", "utf8_path": "/tmp/b.txt"}
+        ]
+    });
+    if let Some(fp) = mmproj_fp {
+        json["mmproj_fingerprint"] = serde_json::Value::String(fp.to_string());
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    FamilyContract::load(&path).unwrap()
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).unwrap_or(0);
+        if n == 0 {
+            break buf.len();
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = if header_end + 4 <= buf.len() {
+        buf[header_end + 4..].to_vec()
+    } else {
+        Vec::new()
+    };
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    let first = head.lines().next().unwrap_or("").to_string();
+    (first, head, body)
+}
+
+fn hdr_val(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_string())
+    })
+}
+
+fn make_tripi_backend(
+    addr: std::net::SocketAddr,
+    contract: &FamilyContract,
+    keep_resident: bool,
+) -> TriPiBackend {
+    TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            model_name: "minicpm-v-4.7-1b".to_string(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: contract.system_prompt.clone(),
+        pin_prefix: false,
+        conversation_id: Some("suite3-mm-test".into()),
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 64,
+        repeat_penalty: None,
+        effective_context_window: Some(4096),
+        extra_cli_args: Vec::new(),
+    })
+    .with_family_contract(Some(contract.clone()))
+    .with_keep_hybrid_resident(keep_resident)
+}
+
+#[test]
+fn mhsp_v3_codec_sizes_round_trip_and_fail_closed_invariants() {
+    let digest_384 = hex32("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let digest_512 = hex32("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    // 384x384 (n_pos=73, delta=-58, 1 image) and 512x512 (n_pos=210, delta=-191, 2 images).
+    for (n_pos, delta, next_img, digest) in [
+        (73u32, -58i32, 1u8, digest_384),
+        (210u32, -191i32, 2u8, digest_512),
+    ] {
+        let fp32 = make_mhsp_v3_bytes(
+            n_pos,
+            4096,
+            delta,
+            [11, 11, 10],
+            next_img,
+            digest,
+            HybridRecurrentQuant::Fp32,
+            1,
+        );
+        let int8 = make_mhsp_v3_bytes(
+            n_pos,
+            4096,
+            delta,
+            [11, 11, 10],
+            next_img,
+            digest,
+            HybridRecurrentQuant::Int8Group32,
+            1,
+        );
+        let bf16 = make_mhsp_v3_bytes(
+            n_pos,
+            4096,
+            delta,
+            [11, 11, 10],
+            next_img,
+            digest,
+            HybridRecurrentQuant::Bf16,
+            1,
+        );
+        assert!(int8.len() < bf16.len() && bf16.len() < fp32.len());
+
+        for (raw, expected_q) in [
+            (&fp32, HybridRecurrentQuant::Fp32),
+            (&int8, HybridRecurrentQuant::Int8Group32),
+            (&bf16, HybridRecurrentQuant::Bf16),
+        ] {
+            let env = HybridEnvelope::decode(raw).unwrap();
+            assert_eq!(env.version, HYBRID_STATE_PAGE_VERSION_V3);
+            assert_eq!(env.header_bytes as usize, MHSP_V3_HEADER_BYTES);
+            assert_eq!(env.recurrent_quant().unwrap(), expected_q);
+            let dec = Qwen4StatePage::decode(raw).unwrap();
+            let ext = dec.multimodal_ext.expect("v3 must carry multimodal_ext");
+            assert_eq!(ext.mrope_delta, delta);
+            assert_eq!(ext.mrope_sec, [11, 11, 10]);
+            assert_eq!(ext.next_image_idx, next_img);
+            assert_eq!(ext.media_digest, digest);
+            assert!(ext.has_media());
+            assert!(ext.has_canvas_mrope());
+
+            let rows: Vec<_> = dec.layers.iter().map(|l| l.row).collect();
+            let est =
+                estimate_mhsp_page_sizes_with_version(&dec.header, &rows, n_pos, expected_q, true)
+                    .unwrap();
+            assert_eq!(est.header_bytes as usize, MHSP_V3_HEADER_BYTES);
+            assert_eq!(est.wire_total_bytes as usize, raw.len());
+            let est_v2 =
+                estimate_mhsp_page_sizes_with_version(&dec.header, &rows, n_pos, expected_q, false)
+                    .unwrap();
+            assert_eq!(est_v2.header_bytes as usize, MHSP_V1_V2_HEADER_BYTES);
+            assert_eq!(
+                est.wire_total_bytes - est_v2.wire_total_bytes,
+                MHSP_MM_EXT_BYTES as u64
+            );
+        }
+    }
+
+    // Fail-closed negative checks on v3 wire bytes:
+    let mut base = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        digest_384,
+        HybridRecurrentQuant::Int8Group32,
+        7,
+    );
+    assert!(Qwen4StatePage::decode(&base[..HYBRID_ENVELOPE_BYTES]).is_err());
+    assert!(Qwen4StatePage::decode(&base[..MHSP_V1_V2_HEADER_BYTES]).is_err());
+    assert!(Qwen4StatePage::decode(&base[..MHSP_V3_HEADER_BYTES - 1]).is_err());
+
+    // CHSP magic stamped onto v3 fails closed.
+    let mut chsp = base.clone();
+    chsp[0..4].copy_from_slice(b"CHSP");
+    assert!(HybridEnvelope::decode(&chsp).is_err());
+
+    // Reserved mm_flags bit fails closed.
+    let mut bad_mm = base.clone();
+    bad_mm[238] |= 0x04;
+    assert!(Qwen4StatePage::decode(&bad_mm).is_err());
+
+    // next_image_idx = 0 with HAS_MEDIA fails closed.
+    let mut zero_idx = base.clone();
+    zero_idx[239] = 0;
+    assert!(Qwen4StatePage::decode(&zero_idx).is_err());
+
+    // mrope_delta out of bounds (-74 < -73) fails closed.
+    base[228..232].copy_from_slice(&(-74i32).to_le_bytes());
+    assert!(Qwen4StatePage::decode(&base).is_err());
+}
+
+#[test]
+fn manifest_hmac_backward_compat_v3_crosscheck_and_v2_catalog_index() {
+    // 1. Frozen Bolt manifest JSON without multimodal fields must stay bit-for-bit identical.
+    let frozen_json = r#"{"memory_id":7,"revision_id":7,"parent_id":null,"lineage_id":3,"principal_scope":[1,2],"policy_generation":4,"transaction_generation":5,"valid_from_ts":100,"valid_to_ts":0,"content_hash":"abc","source_byte_ranges":[[0,10]],"tokenizer_fingerprint":"tok","token_ids":[1,2],"byte_token_map":[],"embedder_fingerprint":"emb","representation_kind":"mongrel_kv","model_fingerprint":"bolt","adapter_fingerprint":null,"layer_set":[0,1],"shape":[2,3,4],"dtype":"bf16","quantization":"none","position_contract":"rope","payload_reference":"p_frozen","checksum":"sum"}"#;
+    let bolt_man: MemoryPageManifest = serde_json::from_str(frozen_json).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&bolt_man).unwrap(),
+        frozen_json.as_bytes()
+    );
+    assert!(bolt_man.media_digest.is_none());
+    assert!(bolt_man.mrope_delta.is_none());
+    assert!(bolt_man.mrope_sec.is_none());
+    assert!(bolt_man.next_image_idx.is_none());
+    assert!(bolt_man.mmproj_fingerprint.is_none());
+
+    // 2. MHSP v3 manifest cross-check & tamper rejection + O(1) v2 catalog lookup.
+    let dir = tempdir().unwrap();
+    let store = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+    let media_hex = "abababababababababababababababababababababababababababababababab";
+    let lat = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        hex32(media_hex),
+        HybridRecurrentQuant::Int8Group32,
+        2,
+    );
+    let env = HybridEnvelope::decode(&lat).unwrap();
+    let prefix_hex: String = env
+        .prefix_token_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let raw = b"multimodal evidence body".to_vec();
+    let geom =
+        mindfall::memory_page::hybrid_manifest_geometry(HybridFamily::Qwen4, &lat, 73).unwrap();
+    let mut man = MemoryPageManifest {
+        memory_id: 10,
+        revision_id: 10,
+        lineage_id: 10,
+        principal_scope: (1, 1),
+        policy_generation: 2,
+        transaction_generation: 1,
+        valid_from_ts: 100,
+        valid_to_ts: mindfall::schema::VALID_OPEN_END,
+        content_hash: sha256_bytes_hex(&raw),
+        source_byte_ranges: vec![(0, raw.len())],
+        tokenizer_fingerprint: TEST_TOK_FP.into(),
+        embedder_fingerprint: "hash".into(),
+        representation_kind: "qwen4_hybrid_state".into(),
+        model_fingerprint: TEST_MODEL_FP.into(),
+        adapter_fingerprint: Some("0".repeat(64)),
+        layer_set: geom.layer_set,
+        shape: geom.shape,
+        dtype: geom.dtype,
+        quantization: geom.quantization,
+        position_contract: geom.position_contract,
+        payload_reference: "hs_mm_v3_test".into(),
+        checksum: mindfall::memory_page::compute_combined_checksum(&raw, Some(&lat)),
+        manifest_schema: Some(COMPOSITE_MANIFEST_SCHEMA),
+        ordered_revisions: vec![OrderedRevision {
+            memory_id: 10,
+            revision_id: 10,
+            lineage_id: 10,
+            content_hash: sha256_bytes_hex(&raw),
+            valid_from_ts: 100,
+            valid_to_ts: mindfall::schema::VALID_OPEN_END,
+            repo_id: 1,
+        }],
+        prefix_token_sha256: Some(prefix_hex),
+        n_pos: Some(73),
+        tmax: Some(4096),
+        enable_thinking: Some(false),
+        separator: Some("\n".into()),
+        family: Some("qwen4".into()),
+        system_prompt_sha256: Some(sha256_bytes_hex(TEST_SYS_PROMPT.as_bytes())),
+        media_digest: Some(media_hex.into()),
+        mrope_delta: Some(-58),
+        mrope_sec: Some([11, 11, 10]),
+        next_image_idx: Some(1),
+        mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+        ..Default::default()
+    };
+    let hmac_key = b"suite3-v3-manifest-hmac-key-01234";
+    man.sign_hmac(hmac_key).unwrap();
+    man.verify_hmac(hmac_key).unwrap();
+
+    let summary = verify_manifest_and_hybrid_blob(&man, &lat).unwrap();
+    assert_eq!(summary.wire_version, HYBRID_STATE_PAGE_VERSION_V3);
+    assert_eq!(summary.recurrent_quant, HybridRecurrentQuant::Int8Group32);
+    assert_eq!(summary.multimodal_ext.unwrap().mrope_delta, -58);
+
+    // Tampering any v3 multimodal field breaks both HMAC and blob cross-check!
+    let mut bad_digest = man.clone();
+    bad_digest.media_digest =
+        Some("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".into());
+    assert!(bad_digest.verify_hmac(hmac_key).is_err());
+    assert!(verify_manifest_and_hybrid_blob(&bad_digest, &lat).is_err());
+
+    let mut bad_delta = man.clone();
+    bad_delta.mrope_delta = Some(-57);
+    assert!(bad_delta.verify_hmac(hmac_key).is_err());
+    assert!(verify_manifest_and_hybrid_blob(&bad_delta, &lat).is_err());
+
+    let mut bad_sec = man.clone();
+    bad_sec.mrope_sec = Some([10, 10, 10]);
+    assert!(verify_manifest_and_hybrid_blob(&bad_sec, &lat).is_err());
+
+    let mut bad_idx = man.clone();
+    bad_idx.next_image_idx = Some(2);
+    assert!(verify_manifest_and_hybrid_blob(&bad_idx, &lat).is_err());
+
+    // Publish and verify O(1) v2 catalog lookup by (tenant_id, media_digest) across cold reopen.
+    store
+        .stage_and_publish(
+            &man,
+            &PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(lat),
+            },
+        )
+        .unwrap();
+    let reopened = MemoryPageStore::open(dir.path().join("pages")).unwrap();
+    let empty_stale = std::collections::HashSet::new();
+    let hit = reopened
+        .scan_hybrid_multimodal_candidates(HybridFamily::Qwen4, 1, media_hex, &empty_stale)
+        .unwrap();
+    assert_eq!(hit.candidates, vec!["hs_mm_v3_test".to_string()]);
+    // Cross-tenant lookup must miss (fail closed).
+    let cross_tenant = reopened
+        .scan_hybrid_multimodal_candidates(HybridFamily::Qwen4, 2, media_hex, &empty_stale)
+        .unwrap();
+    assert!(cross_tenant.candidates.is_empty());
+    // Inspect surfaces full MHSP v3 metadata.
+    let inspected = reopened.inspect_hybrid_page("hs_mm_v3_test").unwrap();
+    assert_eq!(inspected.wire_version, HYBRID_STATE_PAGE_VERSION_V3);
+    assert_eq!(
+        inspected.multimodal_ext.unwrap().media_digest_hex(),
+        media_hex
+    );
+}
+
+#[derive(Default)]
+struct MockTriPiMmState {
+    /// Strict byte cap on resident server cache (enforces real HTTP 507 backpressure!).
+    cache_cap_bytes: usize,
+    /// Resident entries: handle -> (bytes, sha256, n_pos, lease_count, media_digest_hex)
+    resident: HashMap<String, (Vec<u8>, String, u32, u32, String)>,
+    capture_calls: usize,
+    load_uploads: usize,
+    renew_probes: usize,
+    max_observed_lease_count: u32,
+    http_507_responses: usize,
+    revoke_deletes: Vec<String>,
+    uploaded_versions: Vec<u16>,
+    uploaded_quants: Vec<HybridRecurrentQuant>,
+    uploaded_byte_lens: Vec<usize>,
+    chat_payloads: Vec<serde_json::Value>,
+}
+
+impl MockTriPiMmState {
+    fn used_bytes(&self) -> usize {
+        self.resident.values().map(|(b, _, _, _, _)| b.len()).sum()
+    }
+}
+
+fn spawn_mock_tripi_mm_server(
+    state: Arc<Mutex<MockTriPiMmState>>,
+    stop: Arc<AtomicBool>,
+) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let (first, head, body) = read_http_request(&mut stream);
+            if first.starts_with("GET /health") {
+                let resp = serde_json::json!({
+                    "status": "ok",
+                    "model": "minicpm-v-4.7-1b",
+                    "arch": "qwen35",
+                    "supports_assistant_prefill": true,
+                    "supports_qwen4_hybrid_state": true,
+                    "supports_cascade_hybrid_state": false,
+                    "supports_mongrel_kv_v2": false,
+                    "supports_mongrel_kv_page_cache": false
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            } else if first.starts_with("POST /v1/hybridstate/qwen4/capture") {
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    req.get("capture_mode").and_then(|v| v.as_str()),
+                    Some("multimodal_prefix"),
+                    "capture request must set capture_mode=multimodal_prefix"
+                );
+                let q_str = req
+                    .get("recurrent_quant")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("int8_g32");
+                let quant = HybridRecurrentQuant::from_cli_str(q_str).unwrap();
+                let msgs = req["messages"].as_array().unwrap();
+                let user_parts = msgs.iter().find(|m| m["role"] == "user").unwrap()["content"]
+                    .as_array()
+                    .unwrap();
+                let n_imgs = user_parts.len() as u8;
+                // Deterministic canonical 32-byte media digest derived from exact image URLs.
+                let canonical_input = serde_json::to_vec(user_parts).unwrap();
+                let media_hex = sha256_bytes_hex(&canonical_input);
+                let media_digest = hex32(&media_hex);
+                let mut st = state.lock().unwrap();
+                st.capture_calls += 1;
+                let seed = st.capture_calls as u8;
+                drop(st);
+
+                let n_pos = 73u32;
+                let delta = -58i32;
+                let page_bytes = make_mhsp_v3_bytes(
+                    n_pos,
+                    4096,
+                    delta,
+                    [11, 11, 10],
+                    n_imgs,
+                    media_digest,
+                    quant,
+                    seed,
+                );
+                let page_sha = sha256_bytes_hex(&page_bytes);
+                let env = HybridEnvelope::decode(&page_bytes).unwrap();
+                let prefix_hex: String = env
+                    .prefix_token_sha256
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/octet-stream\r\n\
+                     X-TriPi-Hybrid-Family: qwen4\r\n\
+                     X-TriPi-Hybrid-Model: minicpm-v-4.7-1b\r\n\
+                     X-TriPi-Hybrid-Sha256: {page_sha}\r\n\
+                     X-TriPi-Hybrid-N-Pos: {n_pos}\r\n\
+                     X-TriPi-Hybrid-Prefix-Sha256: {prefix_hex}\r\n\
+                     X-TriPi-Hybrid-Mrope-Delta: {delta}\r\n\
+                     X-TriPi-Hybrid-Media-Digest: {media_hex}\r\n\
+                     X-TriPi-Hybrid-Next-Image-Idx: {n_imgs}\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    page_bytes.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&page_bytes);
+            } else if first.starts_with("POST /v1/hybridstate/qwen4/load") {
+                let handle = hdr_val(&head, "x-tripi-hybrid-handle").unwrap();
+                let lease = hdr_val(&head, "x-tripi-hybrid-lease").unwrap_or_default();
+                let renew = hdr_val(&head, "x-tripi-hybrid-renew").unwrap_or_default();
+                let mut st = state.lock().unwrap();
+                if body.is_empty() {
+                    assert_eq!(lease, "true");
+                    assert_eq!(
+                        renew, "true",
+                        "warm resident probe MUST send X-TriPi-Hybrid-Renew: true"
+                    );
+                    st.renew_probes += 1;
+                    if let Some((_, sha, n_pos, lease_cnt, _)) = st.resident.get(&handle).cloned() {
+                        // Idempotent renew: does NOT increment lease_count!
+                        st.max_observed_lease_count = st.max_observed_lease_count.max(lease_cnt);
+                        let resp = serde_json::json!({
+                            "stored": true,
+                            "reused": true,
+                            "page_handle": handle,
+                            "sha256": sha,
+                            "n_pos": n_pos,
+                            "lease_count": lease_cnt
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                        let _ = stream.write_all(raw.as_bytes());
+                    } else {
+                        let resp = "{\"error\":\"not resident\"}";
+                        let raw = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                        let _ = stream.write_all(raw.as_bytes());
+                    }
+                } else {
+                    let dec = Qwen4StatePage::decode(&body).expect("server accepts native MHSP");
+                    let quant = dec.recurrent_quant().unwrap();
+                    let sha = sha256_bytes_hex(&body);
+                    let media_hex = dec
+                        .multimodal_ext
+                        .map(|e| e.media_digest_hex())
+                        .unwrap_or_default();
+
+                    if !st.resident.contains_key(&handle)
+                        && st.cache_cap_bytes > 0
+                        && st.used_bytes() + body.len() > st.cache_cap_bytes
+                    {
+                        st.http_507_responses += 1;
+                        let resp = "{\"error\":\"hybrid cache full\"}";
+                        let raw = format!(
+                            "HTTP/1.1 507 Insufficient Storage\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                        let _ = stream.write_all(raw.as_bytes());
+                    } else {
+                        st.load_uploads += 1;
+                        st.uploaded_versions.push(dec.envelope.version);
+                        st.uploaded_quants.push(quant);
+                        st.uploaded_byte_lens.push(body.len());
+                        let new_lease_cnt = if lease == "true" { 1 } else { 0 };
+                        st.max_observed_lease_count =
+                            st.max_observed_lease_count.max(new_lease_cnt);
+                        st.resident.insert(
+                            handle.clone(),
+                            (
+                                body,
+                                sha.clone(),
+                                dec.envelope.n_pos,
+                                new_lease_cnt,
+                                media_hex,
+                            ),
+                        );
+                        let resp = serde_json::json!({
+                            "stored": true,
+                            "reused": false,
+                            "page_handle": handle,
+                            "sha256": sha,
+                            "n_pos": dec.envelope.n_pos,
+                            "lease_count": new_lease_cnt
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                        let _ = stream.write_all(raw.as_bytes());
+                    }
+                }
+            } else if first.starts_with("DELETE /v1/hybridstate/qwen4/pages/") {
+                let target = first
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .strip_prefix("/v1/hybridstate/qwen4/pages/")
+                    .unwrap_or("")
+                    .to_string();
+                let revoke = hdr_val(&head, "x-tripi-hybrid-revoke").unwrap_or_default();
+                let mut st = state.lock().unwrap();
+                if revoke == "true" {
+                    st.revoke_deletes.push(target.clone());
+                }
+                let existed = st.resident.remove(&target).is_some();
+                let resp = serde_json::json!({
+                    "deleted": existed,
+                    "page_handle": target,
+                    "remaining_leases": 0
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+            } else if first.starts_with("POST /v1/chat/completions") {
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let handle = req["hybrid_state_page_handle"].as_str().unwrap_or("");
+                let suffix_mode = req["hybrid_state_suffix_mode"].as_bool().unwrap_or(false);
+                let pin_digest = req["hybrid_state_media_digest"].as_str().unwrap_or("");
+                let mut st = state.lock().unwrap();
+                st.chat_payloads.push(req.clone());
+                let matched_digest = st
+                    .resident
+                    .get(handle)
+                    .map(|(_, _, _, _, d)| d.clone())
+                    .unwrap_or_default();
+                drop(st);
+
+                if !suffix_mode
+                    || pin_digest.is_empty()
+                    || !pin_digest.eq_ignore_ascii_case(&matched_digest)
+                {
+                    let resp = "{\"error\":\"media_digest or suffix_mode mismatch\"}";
+                    let raw = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes());
+                } else {
+                    let q_text = req["messages"][0]["content"].as_str().unwrap_or("");
+                    let resp = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": format!("Restored suffix answer for: {q_text} [digest:{}]", &pin_digest[..8])
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 18, "completion_tokens": 9},
+                        "tripi_stats": {
+                            "renderer_digest": "digest-minicpm-v47",
+                            "prompt_sha256": "p-mm-suffix",
+                            "ttft_ms": 108.4,
+                            "decode_tps": 74.5,
+                            "pp_tps": 588.0,
+                            "hybrid_state_restored": true,
+                            "hybrid_state_inject_ms": 5.4
+                        },
+                        "hybrid_state_restored": true
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes());
+                }
+            }
+        }
+    });
+    (addr, handle)
+}
+
+#[test]
+fn direct_v3_upload_idempotent_renew_and_http_507_lru_eviction_retry() {
+    let dir = tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let page_dir = dir.path().join("pages");
+    let store = Arc::new(MindfallStore::create(&db_dir, 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let page_store = Arc::new(MemoryPageStore::open(&page_dir).unwrap());
+    let contract = write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), TEST_SYS_PROMPT);
+
+    // Measure exact native v3 int8_g32 size and set mock server cache cap to hold AT MOST 2 pages!
+    let sample_v3_int8 = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        hex32("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        HybridRecurrentQuant::Int8Group32,
+        1,
+    );
+    let sample_v3_fp32 = make_mhsp_v3_bytes(
+        73,
+        4096,
+        -58,
+        [11, 11, 10],
+        1,
+        hex32("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        HybridRecurrentQuant::Fp32,
+        1,
+    );
+    assert!(sample_v3_int8.len() < sample_v3_fp32.len());
+    let two_page_cap = sample_v3_int8.len() * 2 + 128;
+
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: two_page_cap,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+
+    let cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 10_000,
+        hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+        mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+        page_hmac_key: Some(PageHmacKey::new(
+            b"suite3-507-test-hmac-key-0123456".to_vec(),
+        )),
+        ..Default::default()
+    };
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        make_tripi_backend(addr, &contract, true),
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        cfg,
+    )
+    .with_kv_page_store(Some(Arc::clone(&page_store)));
+
+    // Archive 4 distinct images and capture 4 MHSP v3 int8_g32 pages.
+    let mut mem_ids = Vec::new();
+    let specs = [
+        (
+            "alpha_invoice.png",
+            b"PNG-ALPHA-INVOICE-1001".to_vec(),
+            "alpha invoice total 1001",
+        ),
+        (
+            "beta_chart.png",
+            b"PNG-BETA-CHART-2002".to_vec(),
+            "beta chart latency 2002",
+        ),
+        (
+            "gamma_diagram.png",
+            b"PNG-GAMMA-DIAGRAM-3003".to_vec(),
+            "gamma diagram pipeline 3003",
+        ),
+        (
+            "delta_terminal.png",
+            b"PNG-DELTA-TERMINAL-4004".to_vec(),
+            "delta terminal error 4004",
+        ),
+    ];
+    for (idx, (name, bytes, ocr)) in specs.iter().enumerate() {
+        let rec = archive_multimodal_evidence(
+            &store,
+            embedder.as_ref(),
+            &MultimodalEvidenceInput {
+                tenant_id: 1,
+                repo_id: 1,
+                modality: MediaModality::Image,
+                media_ref: (*name).into(),
+                media_bytes: bytes.clone(),
+                transcript_or_ocr: (*ocr).into(),
+                captured_at_ns: 1_000 + (idx as i64) * 10,
+                source_revision: format!("rev-{idx}"),
+            },
+        )
+        .unwrap();
+        let cap = rt
+            .capture_multimodal_hybrid_page(
+                &[HybridMultimodalImageInput {
+                    memory_id: rec.memory_id,
+                    mime_type: "image/png".into(),
+                    media_bytes: bytes.clone(),
+                }],
+                None,
+                None,
+                4096,
+                Some(64),
+                Some(64),
+                None,
+                &page_store,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            cap,
+            HybridCaptureOutcome::Published { n_pos: 73, .. }
+        ));
+        mem_ids.push(rec.memory_id);
+    }
+
+    // Turn 1 (img 0) and Turn 2 (img 1): fill the 2-page resident cache natively.
+    let out0 = match rt
+        .run_multimodal_turn_with_hybrid_state_for_memories(
+            "What is the alpha invoice total?",
+            &[mem_ids[0]],
+            None,
+            None,
+        )
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored for img 0, got {other:?}"),
+    };
+    assert_eq!(
+        out0.backend_injection_confirmation,
+        BackendInjectionConfirmation::Confirmed
+    );
+    assert!(!out0.kv_telemetry.as_ref().unwrap().used_resident_handle);
+
+    let out1 = match rt
+        .run_multimodal_turn_with_hybrid_state_for_memories(
+            "What is the beta chart latency?",
+            &[mem_ids[1]],
+            None,
+            None,
+        )
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored for img 1, got {other:?}"),
+    };
+    assert!(!out1.kv_telemetry.as_ref().unwrap().used_resident_handle);
+
+    // Repeat 3 warm probes on img 0 -> MUST send X-TriPi-Hybrid-Renew: true, NOT leak lease_count,
+    // AND refresh img 0's LRU position so img 1 becomes the LRU victim!
+    for q_idx in 0..3 {
+        let warm = match rt
+            .run_multimodal_turn_with_hybrid_state_for_memories(
+                &format!("Follow-up {q_idx} on alpha invoice"),
+                &[mem_ids[0]],
+                None,
+                None,
+            )
+            .unwrap()
+        {
+            MultimodalHybridTurnOutcome::Restored(o) => o,
+            other => panic!("expected warm Restored for img 0, got {other:?}"),
+        };
+        assert!(warm.kv_telemetry.as_ref().unwrap().used_resident_handle);
+    }
+
+    // Turn 6 (img 2): cache is full (2/2)! Must hit HTTP 507, revoke LRU img 1 via
+    // X-TriPi-Hybrid-Revoke: true, retry POST /load, and succeed WITHOUT falling back!
+    let out2 = match rt
+        .run_multimodal_turn_with_hybrid_state_for_memories(
+            "Describe gamma diagram pipeline",
+            &[mem_ids[2]],
+            None,
+            None,
+        )
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored after 507 LRU eviction for img 2, got {other:?}"),
+    };
+    assert_eq!(
+        out2.backend_injection_confirmation,
+        BackendInjectionConfirmation::Confirmed
+    );
+
+    // Img 0 MUST still be resident (because its LRU seq was bumped by warm probes, while img 1 was evicted!).
+    let warm0_after_evict = match rt
+        .run_multimodal_turn_with_hybrid_state_for_memories(
+            "Final check on alpha invoice",
+            &[mem_ids[0]],
+            None,
+            None,
+        )
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => {
+            panic!("expected img 0 to remain resident after img 1 LRU eviction, got {other:?}")
+        }
+    };
+    assert!(
+        warm0_after_evict
+            .kv_telemetry
+            .as_ref()
+            .unwrap()
+            .used_resident_handle,
+        "img 0 must still be warm resident because warm probes refreshed its LRU order"
+    );
+
+    // Turn 8 (img 3): triggers a second HTTP 507 -> evicts LRU img 2 and succeeds cleanly!
+    let out3 = match rt
+        .run_multimodal_turn_with_hybrid_state_for_memories(
+            "Read delta terminal error code",
+            &[mem_ids[3]],
+            None,
+            None,
+        )
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored after second 507 LRU eviction for img 3, got {other:?}"),
+    };
+    assert_eq!(
+        out3.backend_injection_confirmation,
+        BackendInjectionConfirmation::Confirmed
+    );
+
+    assert_eq!(rt.backend().resident_hybrid_evictions(), 2);
+    assert_eq!(rt.backend().resident_hybrid_lease_count(), 2);
+    assert_eq!(
+        rt.backend().resident_hybrid_tracked_bytes(),
+        sample_v3_int8.len() * 2
+    );
+
+    let st = srv_state.lock().unwrap();
+    assert_eq!(st.capture_calls, 4);
+    assert_eq!(st.load_uploads, 4);
+    assert_eq!(st.renew_probes, 4);
+    assert_eq!(
+        st.max_observed_lease_count, 1,
+        "repeated X-TriPi-Hybrid-Renew probes must NEVER leak lease_count > 1"
+    );
+    assert_eq!(st.http_507_responses, 2);
+    assert_eq!(st.revoke_deletes.len(), 2);
+    // Every single upload MUST be native MHSP v3 Int8Group32 (zero client FP32 expansion!).
+    assert!(st
+        .uploaded_versions
+        .iter()
+        .all(|&v| v == HYBRID_STATE_PAGE_VERSION_V3));
+    assert!(st
+        .uploaded_quants
+        .iter()
+        .all(|&q| q == HybridRecurrentQuant::Int8Group32));
+    assert!(st
+        .uploaded_byte_lens
+        .iter()
+        .all(|&len| len == sample_v3_int8.len() && len < sample_v3_fp32.len()));
+    // Every chat payload MUST use suffix-only mode with text-only user message and pinned media_digest!
+    assert_eq!(st.chat_payloads.len(), 8);
+    for chat in &st.chat_payloads {
+        assert_eq!(chat["hybrid_state_suffix_mode"].as_bool(), Some(true));
+        assert_eq!(
+            chat["hybrid_state_media_digest"].as_str().map(str::len),
+            Some(64)
+        );
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"].as_str(), Some("user"));
+        assert!(
+            msgs[0]["content"].is_string(),
+            "suffix-only chat request must carry text-only question (zero image payload)"
+        );
+    }
+    drop(st);
+    drop(rt);
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}
+
+#[test]
+fn arm_e_retrieval_changed_image_invalidation_and_cold_restart_reload() {
+    let dir = tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let page_dir = dir.path().join("pages");
+    let hmac_bytes = b"suite3-arm-e-hmac-secret-98765432".to_vec();
+
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+    let contract = write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), TEST_SYS_PROMPT);
+
+    let (invoice_ref, chart_page_ref, chart_media_digest) = {
+        let store = Arc::new(MindfallStore::create(&db_dir, 32).unwrap());
+        let embedder = Arc::new(HashEmbeddingProvider::new(32));
+        let page_store = Arc::new(MemoryPageStore::open(&page_dir).unwrap());
+
+        let inv_bytes = b"\x89PNG\r\n\x1a\nINVOICE-ZEPHYR-9041".to_vec();
+        let inv_rec = archive_multimodal_evidence(
+            &store,
+            embedder.as_ref(),
+            &MultimodalEvidenceInput {
+                tenant_id: 1,
+                repo_id: 1,
+                modality: MediaModality::Image,
+                media_ref: "invoice_zephyr.png".into(),
+                media_bytes: inv_bytes.clone(),
+                transcript_or_ocr: "zephyr invoice number 9041 subtotal 4820 USD".into(),
+                captured_at_ns: 1_000,
+                source_revision: "rev-1".into(),
+            },
+        )
+        .unwrap();
+
+        let chart_bytes_v1 = b"\x89PNG\r\n\x1a\nCHART-QUASAR-V1-PIXEL-0".to_vec();
+        let chart_rec_v1 = archive_multimodal_evidence(
+            &store,
+            embedder.as_ref(),
+            &MultimodalEvidenceInput {
+                tenant_id: 1,
+                repo_id: 1,
+                modality: MediaModality::Image,
+                media_ref: "chart_quasar.png".into(),
+                media_bytes: chart_bytes_v1.clone(),
+                transcript_or_ocr: "quasar throughput benchmark plot latency breakdown".into(),
+                captured_at_ns: 2_000,
+                source_revision: "rev-1".into(),
+            },
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 10_000,
+            hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+            mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+            page_hmac_key: Some(PageHmacKey::new(hmac_bytes.clone())),
+            ..Default::default()
+        };
+        let mut rt = MindfallRuntime::new(
+            Arc::clone(&store),
+            make_tripi_backend(addr, &contract, false),
+            Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+            cfg,
+        )
+        .with_kv_page_store(Some(Arc::clone(&page_store)));
+
+        // Integrity check: capturing with mismatched image bytes fails closed!
+        let bad_bytes = b"\x89PNG\r\n\x1a\nWRONG-IMAGE-BYTES".to_vec();
+        assert!(rt
+            .capture_multimodal_hybrid_page(
+                &[HybridMultimodalImageInput {
+                    memory_id: inv_rec.memory_id,
+                    mime_type: "image/png".into(),
+                    media_bytes: bad_bytes,
+                }],
+                None,
+                None,
+                4096,
+                None,
+                None,
+                None,
+                &page_store,
+                None,
+            )
+            .is_err());
+
+        let inv_cap = rt
+            .capture_multimodal_hybrid_page(
+                &[HybridMultimodalImageInput {
+                    memory_id: inv_rec.memory_id,
+                    mime_type: "image/png".into(),
+                    media_bytes: inv_bytes,
+                }],
+                None,
+                None,
+                4096,
+                None,
+                None,
+                None,
+                &page_store,
+                None,
+            )
+            .unwrap();
+        let inv_page_ref = match inv_cap {
+            HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+            other => panic!("expected Published, got {other:?}"),
+        };
+
+        let chart_cap = rt
+            .capture_multimodal_hybrid_page(
+                &[HybridMultimodalImageInput {
+                    memory_id: chart_rec_v1.memory_id,
+                    mime_type: "image/png".into(),
+                    media_bytes: chart_bytes_v1,
+                }],
+                None,
+                None,
+                4096,
+                None,
+                None,
+                None,
+                &page_store,
+                None,
+            )
+            .unwrap();
+        let chart_page_ref = match chart_cap {
+            HybridCaptureOutcome::Published { page_ref, .. } => page_ref,
+            other => panic!("expected Published, got {other:?}"),
+        };
+        let chart_man = page_store.read_manifest(&chart_page_ref).unwrap();
+        let chart_digest = chart_man.media_digest.clone().unwrap();
+
+        // 1. Arm E retrieval selects chart_quasar.png from MongrelDB and restores its MHSP v3 page!
+        let chart_turn = rt
+            .run_multimodal_turn_with_hybrid_state(
+                "What does the quasar throughput benchmark plot show?",
+                None,
+                None,
+            )
+            .unwrap();
+        match chart_turn {
+            MultimodalHybridTurnOutcome::Restored(out) => {
+                assert_eq!(
+                    out.injected_page_ref.as_deref(),
+                    Some(chart_page_ref.as_str())
+                );
+                assert_eq!(out.selected_evidence_ids, vec![chart_rec_v1.memory_id]);
+                assert_eq!(
+                    out.backend_injection_confirmation,
+                    BackendInjectionConfirmation::Confirmed
+                );
+            }
+            other => panic!("expected Restored for chart_quasar, got {other:?}"),
+        }
+
+        // 2. Projector mismatch (different mmproj_fingerprint) MUST deterministically miss!
+        let mmproj_miss = rt
+            .run_multimodal_turn_with_hybrid_state(
+                "What does the quasar throughput benchmark plot show?",
+                None,
+                Some(TEST_MMPROJ_FP_OTHER),
+            )
+            .unwrap();
+        assert!(
+            matches!(mmproj_miss, MultimodalHybridTurnOutcome::CacheMiss { .. }),
+            "different mmproj_fingerprint must deterministically miss"
+        );
+
+        // 3. Text-only select_hybrid_page MUST NEVER match an MHSP v3 multimodal page!
+        let snap = store.begin_turn_snapshot();
+        if let Some(packed) = mindfall::runtime::pack_ordered_hybrid_prefix(
+            &store,
+            rt.config(),
+            Some(&(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>)),
+            "quasar throughput benchmark plot",
+            Some(TEST_SYS_PROMPT),
+            "\u{241f}MINDFALL-SPLIT\u{241f}",
+            snap.snapshot(),
+            3_000,
+        )
+        .unwrap()
+        {
+            assert!(
+                rt.select_hybrid_page(HybridFamily::Qwen4, &packed, &page_store)
+                    .unwrap()
+                    .is_none(),
+                "text-only hybrid selection must NEVER select a multimodal MHSP v3 page"
+            );
+        }
+
+        // 4. Changed image control (1-byte pixel edit with IDENTICAL OCR text!):
+        //    archive_multimodal_evidence supersedes chart_rec_v1 and records a kv_invalidation_outbox
+        //    receipt -> deterministic CacheMiss on BOTH retrieval AND explicit media_digest lookup!
+        let chart_bytes_v2 = b"\x89PNG\r\n\x1a\nCHART-QUASAR-V1-PIXEL-1".to_vec();
+        let chart_rec_v2 = archive_multimodal_evidence(
+            &store,
+            embedder.as_ref(),
+            &MultimodalEvidenceInput {
+                tenant_id: 1,
+                repo_id: 1,
+                modality: MediaModality::Image,
+                media_ref: "chart_quasar.png".into(),
+                media_bytes: chart_bytes_v2,
+                transcript_or_ocr: "quasar throughput benchmark plot latency breakdown".into(),
+                captured_at_ns: 3_000,
+                source_revision: "rev-2".into(),
+            },
+        )
+        .unwrap();
+        assert_ne!(chart_rec_v2.memory_id, chart_rec_v1.memory_id);
+        assert_ne!(chart_rec_v2.media_sha256, chart_rec_v1.media_sha256);
+
+        // Historical as_of query still sees v1 at ts=2500, while active query only sees v2.
+        let active_charts =
+            query_multimodal_evidence(&store, 1, 1, Some(MediaModality::Image), None).unwrap();
+        assert!(active_charts
+            .iter()
+            .any(|r| r.memory_id == chart_rec_v2.memory_id));
+        assert!(!active_charts
+            .iter()
+            .any(|r| r.memory_id == chart_rec_v1.memory_id));
+        let hist_charts =
+            query_multimodal_evidence(&store, 1, 1, Some(MediaModality::Image), Some(2_500))
+                .unwrap();
+        assert!(hist_charts
+            .iter()
+            .any(|r| r.memory_id == chart_rec_v1.memory_id));
+
+        // Outbox MUST contain a pending invalidation receipt for chart_rec_v1.
+        let pending = store.pending_kv_invalidation_receipts(1).unwrap();
+        assert!(
+            pending
+                .iter()
+                .any(|&(_, mid)| mid == chart_rec_v1.memory_id),
+            "superseding changed image must emit kv_invalidation_outbox receipt"
+        );
+
+        // Arm E retrieval turn -> deterministic CacheMiss (NEVER reuses stale v1 page!).
+        let miss_after_edit = rt
+            .run_multimodal_turn_with_hybrid_state(
+                "What does the quasar throughput benchmark plot show?",
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                miss_after_edit,
+                MultimodalHybridTurnOutcome::CacheMiss { .. }
+            ),
+            "changed image must produce deterministic CacheMiss, got {miss_after_edit:?}"
+        );
+
+        // Even pinning the old v1 media_digest directly -> deterministic CacheMiss!
+        let miss_old_digest = rt
+            .run_multimodal_turn_with_hybrid_state(
+                "What does the quasar throughput benchmark plot show?",
+                Some(&chart_digest),
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                miss_old_digest,
+                MultimodalHybridTurnOutcome::CacheMiss { .. }
+            ),
+            "stale media_digest after image change must NEVER be reused"
+        );
+
+        // Explicit --kv-page pointing at invalidated v1 page fails closed!
+        let mut rt_explicit = rt.with_kv_page_ref(Some(chart_page_ref.clone()));
+        assert!(
+            rt_explicit
+                .run_multimodal_turn_with_hybrid_state(
+                    "What does the quasar throughput benchmark plot show?",
+                    Some(&chart_digest),
+                    None,
+                )
+                .is_err(),
+            "explicit --kv-page against invalidated MHSP v3 page must fail closed"
+        );
+
+        (inv_page_ref, chart_page_ref, chart_digest)
+    };
+
+    // 5. Cold-restart reload: completely fresh MindfallStore, MemoryPageStore, and TriPiBackend
+    //    (empty resident map + cold server cache) MUST restore unchanged invoice_zephyr.png from
+    //    disk cleanly while keeping invalidated chart_quasar.png permanently stale!
+    {
+        let mut st = srv_state.lock().unwrap();
+        st.resident.clear(); // simulate server cold restart!
+    }
+    let cold_store = Arc::new(MindfallStore::open(&db_dir).unwrap());
+    let cold_embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let cold_pages = Arc::new(MemoryPageStore::open(&page_dir).unwrap());
+    let cold_cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 10_000,
+        hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+        mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+        page_hmac_key: Some(PageHmacKey::new(hmac_bytes)),
+        ..Default::default()
+    };
+    let mut cold_rt = MindfallRuntime::new(
+        Arc::clone(&cold_store),
+        make_tripi_backend(addr, &contract, true),
+        Some(Arc::clone(&cold_embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        cold_cfg,
+    )
+    .with_kv_page_store(Some(Arc::clone(&cold_pages)));
+
+    // Cold-restart turn on unchanged invoice_zephyr.png -> succeeds cleanly from disk!
+    let cold_hit = cold_rt
+        .run_multimodal_turn_with_hybrid_state(
+            "What is the zephyr invoice 9041 subtotal?",
+            None,
+            None,
+        )
+        .unwrap();
+    match cold_hit {
+        MultimodalHybridTurnOutcome::Restored(out) => {
+            assert_eq!(out.injected_page_ref.as_deref(), Some(invoice_ref.as_str()));
+            assert_eq!(
+                out.backend_injection_confirmation,
+                BackendInjectionConfirmation::Confirmed
+            );
+            assert!(!out.kv_telemetry.as_ref().unwrap().used_resident_handle);
+        }
+        other => panic!("expected cold-restart Restored for invoice_zephyr, got {other:?}"),
+    }
+
+    // Invalidated chart_quasar.png remains deterministically missed even after cold restart!
+    let cold_stale_miss = cold_rt
+        .run_multimodal_turn_with_hybrid_state(
+            "What does the quasar throughput benchmark plot show?",
+            Some(&chart_media_digest),
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            cold_stale_miss,
+            MultimodalHybridTurnOutcome::CacheMiss { .. }
+        ),
+        "persisted stale invalidation for {chart_page_ref} must survive cold restart"
+    );
+
+    // Different system prompt on cold restart -> deterministic CacheMiss!
+    let other_sys_contract =
+        write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), "Different system prompt.");
+    let mut other_sys_rt = MindfallRuntime::new(
+        Arc::clone(&cold_store),
+        make_tripi_backend(addr, &other_sys_contract, false),
+        Some(Arc::clone(&cold_embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        RuntimeConfig {
+            tenant_id: 1,
+            default_repo_id: 1,
+            now_ns: 10_000,
+            mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+            ..Default::default()
+        },
+    )
+    .with_kv_page_store(Some(Arc::clone(&cold_pages)));
+    let sys_miss = other_sys_rt
+        .run_multimodal_turn_with_hybrid_state(
+            "What is the zephyr invoice 9041 subtotal?",
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        matches!(sys_miss, MultimodalHybridTurnOutcome::CacheMiss { .. }),
+        "different system_prompt_sha256 must deterministically miss"
+    );
+
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}
+
+#[test]
+fn arm_e_multi_image_bundle_order_sensitivity_and_explicit_kv_page_fail_closed() {
+    let dir = tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let page_dir = dir.path().join("pages");
+    let store = Arc::new(MindfallStore::create(&db_dir, 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    let page_store = Arc::new(MemoryPageStore::open(&page_dir).unwrap());
+    let contract = write_test_contract(dir.path(), Some(TEST_MMPROJ_FP), TEST_SYS_PROMPT);
+
+    let srv_state = Arc::new(Mutex::new(MockTriPiMmState {
+        cache_cap_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let (addr, srv_handle) =
+        spawn_mock_tripi_mm_server(Arc::clone(&srv_state), Arc::clone(&srv_stop));
+
+    let img_a_bytes = b"\x89PNG\r\n\x1a\nMULTI-IMG-A".to_vec();
+    let img_b_bytes = b"\x89PNG\r\n\x1a\nMULTI-IMG-B".to_vec();
+    let rec_a = archive_multimodal_evidence(
+        &store,
+        embedder.as_ref(),
+        &MultimodalEvidenceInput {
+            tenant_id: 1,
+            repo_id: 1,
+            modality: MediaModality::Image,
+            media_ref: "pair_a.png".into(),
+            media_bytes: img_a_bytes.clone(),
+            transcript_or_ocr: "before architecture diagram".into(),
+            captured_at_ns: 1_000,
+            source_revision: "rev-1".into(),
+        },
+    )
+    .unwrap();
+    let rec_b = archive_multimodal_evidence(
+        &store,
+        embedder.as_ref(),
+        &MultimodalEvidenceInput {
+            tenant_id: 1,
+            repo_id: 1,
+            modality: MediaModality::Image,
+            media_ref: "pair_b.png".into(),
+            media_bytes: img_b_bytes.clone(),
+            transcript_or_ocr: "after architecture diagram".into(),
+            captured_at_ns: 1_100,
+            source_revision: "rev-1".into(),
+        },
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig {
+        tenant_id: 1,
+        default_repo_id: 1,
+        now_ns: 10_000,
+        hybrid_disk_recurrent_quant: HybridRecurrentQuant::Int8Group32,
+        mmproj_fingerprint: Some(TEST_MMPROJ_FP.into()),
+        ..Default::default()
+    };
+    let mut rt = MindfallRuntime::new(
+        Arc::clone(&store),
+        make_tripi_backend(addr, &contract, true),
+        Some(Arc::clone(&embedder) as Arc<dyn mongreldb_core::embedding::EmbeddingProvider>),
+        cfg,
+    )
+    .with_kv_page_store(Some(Arc::clone(&page_store)));
+
+    // Capture ordered 2-image bundle [imgA, imgB] -> next_image_idx == 2!
+    let cap = rt
+        .capture_multimodal_hybrid_page(
+            &[
+                HybridMultimodalImageInput {
+                    memory_id: rec_a.memory_id,
+                    mime_type: "image/png".into(),
+                    media_bytes: img_a_bytes,
+                },
+                HybridMultimodalImageInput {
+                    memory_id: rec_b.memory_id,
+                    mime_type: "image/png".into(),
+                    media_bytes: img_b_bytes,
+                },
+            ],
+            None,
+            None,
+            4096,
+            None,
+            None,
+            None,
+            &page_store,
+            None,
+        )
+        .unwrap();
+    let bundle_ref = match cap {
+        HybridCaptureOutcome::Published {
+            page_ref,
+            ordered_revisions: 2,
+            ..
+        } => page_ref,
+        other => panic!("expected Published bundle with 2 revisions, got {other:?}"),
+    };
+    let man = page_store.read_manifest(&bundle_ref).unwrap();
+    assert_eq!(man.next_image_idx, Some(2));
+    assert_eq!(man.mrope_delta, Some(-58));
+    assert_eq!(man.mrope_sec, Some([11, 11, 10]));
+
+    // Matching order [A, B] -> Restored cleanly!
+    let hit_ab = rt
+        .run_multimodal_turn_with_hybrid_state_for_memories(
+            "Compare pair_a and pair_b",
+            &[rec_a.memory_id, rec_b.memory_id],
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(hit_ab, MultimodalHybridTurnOutcome::Restored(_)));
+
+    // Reordered [B, A] -> deterministic CacheMiss (order matters for Canvas M-RoPE & GDN!).
+    let miss_ba = rt
+        .run_multimodal_turn_with_hybrid_state_for_memories(
+            "Compare pair_b and pair_a",
+            &[rec_b.memory_id, rec_a.memory_id],
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        miss_ba,
+        MultimodalHybridTurnOutcome::CacheMiss { .. }
+    ));
+
+    // Explicit --kv-page with mismatched order [B, A] MUST fail closed (Err), never CacheMiss!
+    let mut rt_explicit = rt.with_kv_page_ref(Some(bundle_ref));
+    assert!(rt_explicit
+        .run_multimodal_turn_with_hybrid_state_for_memories(
+            "Compare pair_b and pair_a",
+            &[rec_b.memory_id, rec_a.memory_id],
+            None,
+            None,
+        )
+        .is_err());
+
+    srv_stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    srv_handle.join().unwrap();
+}

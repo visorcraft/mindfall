@@ -176,6 +176,7 @@ fn make_valid_mhsp_v2_bytes(n_pos: u32, tmax: u32) -> Vec<u8> {
     let page = Qwen4StatePage {
         envelope: env,
         header,
+        multimodal_ext: None,
         layers: vec![qsa_layer, gdn_layer],
         ple_conv: vec![0.0f32; ple_el],
         tok_hist,
@@ -283,6 +284,11 @@ fn publish_mkkv_page(
         chunk_layout_unknown: false,
         constituent_memory_ids: Vec::new(),
         captured_token_origin: None,
+        media_digest: None,
+        mrope_delta: None,
+        mrope_sec: None,
+        next_image_idx: None,
+        mmproj_fingerprint: None,
     };
     page_store
         .stage_and_publish(
@@ -648,6 +654,11 @@ fn finding4_explicit_kv_page_is_o1_with_zero_dir_scans_and_fail_closed_confineme
         chunk_layout_unknown: false,
         constituent_memory_ids: Vec::new(),
         captured_token_origin: None,
+        media_digest: None,
+        mrope_delta: None,
+        mrope_sec: None,
+        next_image_idx: None,
+        mmproj_fingerprint: None,
     };
     page_store
         .stage_and_publish(
@@ -1997,6 +2008,11 @@ fn milestone_b_v2_hybrid_corrupt_skip_readonly_hydration_and_standalone_prewarm_
             chunk_layout_unknown: false,
             constituent_memory_ids: Vec::new(),
             captured_token_origin: None,
+            media_digest: None,
+            mrope_delta: None,
+            mrope_sec: None,
+            next_image_idx: None,
+            mmproj_fingerprint: None,
         };
         page_store
             .stage_and_publish(

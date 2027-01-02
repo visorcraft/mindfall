@@ -206,6 +206,7 @@ fn make_valid_mhsp_v2_bytes(n_pos: u32, tmax: u32) -> Vec<u8> {
     let page = Qwen4StatePage {
         envelope: env,
         header,
+        multimodal_ext: None,
         layers: vec![qsa_layer, gdn_layer],
         ple_conv: vec![0.0f32; ple_el],
         tok_hist,
@@ -359,6 +360,11 @@ fn publish_mkkv_page(
         chunk_layout_unknown: false,
         constituent_memory_ids: constituent_ids,
         captured_token_origin: Some(0),
+        media_digest: None,
+        mrope_delta: None,
+        mrope_sec: None,
+        next_image_idx: None,
+        mmproj_fingerprint: None,
     };
     let payload = PagePayload {
         raw_bytes,
@@ -819,9 +825,12 @@ fn finding1_qwen4_mhsp_v2_e2e_async_compile_publish_and_confirmed_next_turn_rest
                 let _ = stream.write_all(&mhsp_for_srv);
             } else if first.starts_with("POST /v1/hybridstate/qwen4/load") {
                 load_hits_c.fetch_add(1, Ordering::AcqRel);
-                // Verify v2 MHSP was expanded back to v1 FP32 on load!
+                // Verify native v2 MHSP Int8Group32 bytes are uploaded directly without client FP32 expansion!
                 let env = HybridEnvelope::decode(&body).unwrap();
-                assert_eq!(env.recurrent_quant().unwrap(), HybridRecurrentQuant::Fp32);
+                assert_eq!(
+                    env.recurrent_quant().unwrap(),
+                    HybridRecurrentQuant::Int8Group32
+                );
                 let handle = head
                     .lines()
                     .find_map(|l| {
@@ -3097,6 +3106,11 @@ fn milestone_a_p1_05_oversized_manifest_rejected_before_writing_any_files() {
         chunk_layout_unknown: false,
         constituent_memory_ids: Vec::new(),
         captured_token_origin: Some(0),
+        media_digest: None,
+        mrope_delta: None,
+        mrope_sec: None,
+        next_image_idx: None,
+        mmproj_fingerprint: None,
     };
     let res = page_store.stage_and_publish(
         &manifest,
@@ -4814,6 +4828,8 @@ fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
 
     let srv = thread::spawn(move || {
         let mut probe_count = 0usize;
+        let mut uploaded_sha_by_handle: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for _ in 0..20 {
             let (mut stream, _) = match listener.accept() {
                 Ok(s) => s,
@@ -4857,15 +4873,24 @@ fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
                 let lease = hdr_val("x-tripi-hybrid-lease").unwrap_or_default();
                 assert_eq!(lease, "true");
                 if body.is_empty() {
+                    let renew = hdr_val("x-tripi-hybrid-renew").unwrap_or_default();
+                    assert_eq!(
+                        renew, "true",
+                        "warm resident lease probe must send X-TriPi-Hybrid-Renew: true"
+                    );
                     lease_probes_c.fetch_add(1, Ordering::AcqRel);
                     probe_count += 1;
                     if probe_count != 2 {
                         // Turn 2 & Turn 4 warm resident lease hit!
+                        let resident_sha = uploaded_sha_by_handle
+                            .get(&handle)
+                            .cloned()
+                            .unwrap_or_else(|| mhsp_sha_srv.clone());
                         let resp = serde_json::json!({
                             "stored": true,
                             "reused": true,
                             "page_handle": handle,
-                            "sha256": mhsp_sha_srv,
+                            "sha256": resident_sha,
                             "n_pos": 8
                         })
                         .to_string();
@@ -4886,6 +4911,7 @@ fn qwen35_hybrid_keep_resident_lease_probe_eviction_and_text_rag() {
                 } else {
                     full_uploads_c.fetch_add(1, Ordering::AcqRel);
                     let sha = sha256_bytes_hex(&body);
+                    uploaded_sha_by_handle.insert(handle.clone(), sha.clone());
                     let resp = serde_json::json!({
                         "stored": true,
                         "reused": false,

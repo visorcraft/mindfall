@@ -507,6 +507,7 @@ fn make_valid_mhsp_v2_bytes(n_pos: u32, tmax: u32) -> Vec<u8> {
     let page = Qwen4StatePage {
         envelope: env,
         header,
+        multimodal_ext: None,
         layers: vec![qsa_layer, gdn_layer],
         ple_conv: vec![0.0f32; ple_el],
         tok_hist,
@@ -667,6 +668,11 @@ fn write_mkkv_page_fast(
         chunk_layout_unknown: false,
         constituent_memory_ids: constituents.to_vec(),
         captured_token_origin: None,
+        media_digest: None,
+        mrope_delta: None,
+        mrope_sec: None,
+        next_image_idx: None,
+        mmproj_fingerprint: None,
     };
     let json = serde_json::to_vec(&manifest).unwrap();
     fs::write(root.join(format!("{page_ref}.raw")), raw_bytes).unwrap();
@@ -1205,6 +1211,11 @@ fn run_bottleneck1_hybrid_exact(work_root: &Path) -> Vec<HybridHotKeyScalePoint>
                 chunk_layout_unknown: false,
                 constituent_memory_ids: Vec::new(),
                 captured_token_origin: None,
+                media_digest: None,
+                mrope_delta: None,
+                mrope_sec: None,
+                next_image_idx: None,
+                mmproj_fingerprint: None,
             };
             fs::write(
                 page_store.root().join(format!("{page_ref}.raw")),

@@ -28,7 +28,8 @@ use crate::contracts::EmbedderFingerprint;
 use crate::error::{MindfallError, Result};
 use crate::hybrid_state_page::{
     HybridEnvelope, HybridFamily, HybridPageBudgetGeometry, HybridRecurrentQuant,
-    HYBRID_FINGERPRINT_BYTES, MAX_HYBRID_PAGE_BYTES,
+    HYBRID_ENVELOPE_BYTES, HYBRID_FINGERPRINT_BYTES, HYBRID_STATE_PAGE_VERSION_V3,
+    MAX_HYBRID_PAGE_BYTES,
 };
 use crate::ledger::TurnLedger;
 use crate::literal_handoff::{
@@ -41,6 +42,10 @@ use crate::pipeline_scheduler::{OverlapTelemetry, PipelineScheduler, PrefetchTas
 use crate::protocol::{
     extract_next_control_span, format_error_result, has_partial_control_tag, MemoryControlOp,
     ProtocolContext, ProtocolExecutor, ProtocolOutcome, QueryMode,
+};
+use crate::qwen4_state_page::{
+    MhspMultimodalExt, Qwen4Header, Qwen4StatePage, MHSP_FIXED_HEADER_BYTES,
+    MHSP_MAX_NEXT_IMAGE_IDX, MHSP_MM_EXT_BYTES,
 };
 use crate::reranker::Reranker;
 use crate::store::{MindfallSearch, MindfallStore};
@@ -251,6 +256,17 @@ pub trait LlamaBackend: Send {
             "backend does not support hybrid-state capture".into(),
         ))
     }
+    /// Capture one multimodal `MHSP v3` prefix state (`capture_mode = "multimodal_prefix"`).
+    /// Default backends fail closed.
+    fn capture_multimodal_hybrid_state(
+        &mut self,
+        _request: &HybridMultimodalCaptureRequest<'_>,
+        _max_page_bytes: usize,
+    ) -> Result<CapturedHybridPage> {
+        Err(MindfallError::Validation(
+            "backend does not support multimodal hybrid-state capture".into(),
+        ))
+    }
     /// Register one hybrid page in the tenant-scoped TriPi hybrid cache.
     /// Default backends fail closed.
     fn load_hybrid_state(
@@ -317,6 +333,18 @@ pub trait LlamaBackend: Send {
     ) -> Result<()> {
         Err(MindfallError::Validation(
             "backend does not support hybrid-state restore".into(),
+        ))
+    }
+    /// Stage a suffix-only multimodal `MHSP v3` restore (`hybrid_state_suffix_mode: true`
+    /// with constant-time `hybrid_state_media_digest` pin). Default backends fail closed.
+    fn stage_multimodal_hybrid_restore(
+        &mut self,
+        _tenant_id: &str,
+        _messages: Vec<serde_json::Value>,
+        _media_digest: &str,
+    ) -> Result<()> {
+        Err(MindfallError::Validation(
+            "backend does not support multimodal hybrid-state suffix restore".into(),
         ))
     }
     /// Begin one generation step against the restored hybrid prefix (no text ingest).
@@ -877,6 +905,11 @@ pub struct TriPiBackend {
     pending_hybrid_messages: Option<Vec<serde_json::Value>>,
     /// Tenant bound to the staged hybrid restore request.
     pending_hybrid_tenant: Option<String>,
+    /// When `true`, `/v1/chat/completions` sends `hybrid_state_suffix_mode: true` with
+    /// `hybrid_state_media_digest` for multimodal `MHSP v3` suffix-only continuation.
+    pending_hybrid_suffix_mode: bool,
+    /// Verified 64-hex `media_digest` pinned onto suffix-only multimodal restore requests.
+    pending_hybrid_media_digest: Option<String>,
     /// Set when the server rejected the hybrid restore request (HTTP 400) before generation.
     pending_hybrid_fallback_occurred: bool,
     /// Explicit server confirmation from hybrid-state restore response (`Some(true)`/`Some(false)`/`None`).
@@ -892,6 +925,7 @@ pub struct TriPiBackend {
     resident_hybrid_leases:
         std::collections::HashMap<ResidentHybridLeaseKey, ResidentHybridLeaseVal>,
     resident_hybrid_lease_seq: u64,
+    resident_hybrid_evictions: u64,
     pending_hybrid_stage_hash_ms: f64,
     pending_hybrid_register_ms: f64,
     pending_hybrid_used_resident: bool,
@@ -1021,6 +1055,8 @@ impl TriPiBackend {
             pending_hybrid_n_pos: None,
             pending_hybrid_messages: None,
             pending_hybrid_tenant: None,
+            pending_hybrid_suffix_mode: false,
+            pending_hybrid_media_digest: None,
             pending_hybrid_fallback_occurred: false,
             confirmed_hybrid_state_restored: None,
             max_hybrid_page_bytes: MAX_HYBRID_PAGE_BYTES,
@@ -1028,6 +1064,7 @@ impl TriPiBackend {
             keep_hybrid_resident: false,
             resident_hybrid_leases: std::collections::HashMap::new(),
             resident_hybrid_lease_seq: 0,
+            resident_hybrid_evictions: 0,
             pending_hybrid_stage_hash_ms: 0.0,
             pending_hybrid_register_ms: 0.0,
             pending_hybrid_used_resident: false,
@@ -3388,6 +3425,14 @@ impl LlamaBackend for TriPiBackend {
         self.capture_hybrid_state_impl(request, max_page_bytes)
     }
 
+    fn capture_multimodal_hybrid_state(
+        &mut self,
+        request: &HybridMultimodalCaptureRequest<'_>,
+        max_page_bytes: usize,
+    ) -> Result<CapturedHybridPage> {
+        self.capture_multimodal_hybrid_state_impl(request, max_page_bytes)
+    }
+
     fn load_hybrid_state(
         &mut self,
         family: HybridFamily,
@@ -3449,6 +3494,39 @@ impl LlamaBackend for TriPiBackend {
         }
         self.pending_hybrid_tenant = Some(tenant_id.to_string());
         self.pending_hybrid_messages = Some(messages);
+        self.pending_hybrid_suffix_mode = false;
+        self.pending_hybrid_media_digest = None;
+        self.pending_hybrid_fallback_occurred = false;
+        self.confirmed_hybrid_state_restored = None;
+        Ok(())
+    }
+
+    fn stage_multimodal_hybrid_restore(
+        &mut self,
+        tenant_id: &str,
+        messages: Vec<serde_json::Value>,
+        media_digest: &str,
+    ) -> Result<()> {
+        validate_hybrid_tenant(tenant_id)?;
+        if self.pending_hybrid_page_handle.is_none() {
+            return Err(MindfallError::Validation(
+                "no loaded hybrid page handle to restore".into(),
+            ));
+        }
+        let digest_bytes = hex_decode_32(media_digest).ok_or_else(|| {
+            MindfallError::Validation(
+                "multimodal hybrid restore media_digest must be a 64-character hex SHA-256".into(),
+            )
+        })?;
+        if digest_bytes.iter().all(|&b| b == 0) {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid restore media_digest must be non-zero".into(),
+            ));
+        }
+        self.pending_hybrid_tenant = Some(tenant_id.to_string());
+        self.pending_hybrid_messages = Some(messages);
+        self.pending_hybrid_suffix_mode = true;
+        self.pending_hybrid_media_digest = Some(media_digest.to_ascii_lowercase());
         self.pending_hybrid_fallback_occurred = false;
         self.confirmed_hybrid_state_restored = None;
         Ok(())
@@ -4045,6 +4123,9 @@ pub struct RuntimeConfig {
     pub hybrid_disk_recurrent_quant: HybridRecurrentQuant,
     /// Optional evidence/question separator used by the ordered hybrid prefix packer.
     pub hybrid_separator: Option<String>,
+    /// Optional 64-hex SHA-256 fingerprint of the multimodal projector GGUF (`mmproj`)
+    /// enforced when selecting and publishing `MHSP v3` multimodal pages.
+    pub mmproj_fingerprint: Option<String>,
     /// Opt-in cold Text RAG mode over the exact same ordered hybrid-packed prompt messages
     /// without injecting any hybrid state page (default `false`).
     pub hybrid_text_rag: bool,
@@ -4114,6 +4195,7 @@ impl Default for RuntimeConfig {
             hybrid_page_budget_geometry: None,
             hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
             hybrid_separator: None,
+            mmproj_fingerprint: None,
             hybrid_text_rag: false,
             page_hmac_key: None,
             kv_attn_sculpt: None,
@@ -8384,6 +8466,49 @@ pub struct HybridCaptureRequest<'a> {
     pub generation_budget: Option<u64>,
 }
 
+/// One ordered image attachment bound to an archived `multimodal_evidence` memory record
+/// for `MHSP v3` multimodal prefix capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridMultimodalImageInput {
+    /// Active `multimodal_evidence` `memories.id` in `MindfallStore`.
+    pub memory_id: i64,
+    /// Image MIME type (e.g. `"image/png"`, `"image/jpeg"`, `"image/webp"`).
+    pub mime_type: String,
+    /// Exact raw encoded image bytes whose SHA-256 must match the archived `media_sha256`.
+    pub media_bytes: Vec<u8>,
+}
+
+/// One multimodal prefix capture request (`POST /v1/hybridstate/qwen4/capture` with
+/// `capture_mode = "multimodal_prefix"`).
+#[derive(Debug, Clone)]
+pub struct HybridMultimodalCaptureRequest<'a> {
+    pub family: HybridFamily,
+    pub model: Option<&'a str>,
+    /// Tenant in `mf_t<tenant>` form.
+    pub tenant_id: &'a str,
+    pub system_prompt: Option<&'a str>,
+    /// Ordered `data:<mime>;base64,...` image URLs encoded into the reusable prefix.
+    pub image_data_urls: Vec<String>,
+    pub recurrent_quant: HybridRecurrentQuant,
+    pub tmax: u32,
+    pub generation_budget: Option<u64>,
+}
+
+/// Outcome of one Arm E multimodal hybrid-state turn.
+#[derive(Debug, Clone)]
+pub enum MultimodalHybridTurnOutcome {
+    /// Restored a verified `MHSP v3` page and ran suffix-only generation against TriPi.
+    Restored(Box<RuntimeTurnOutput>),
+    /// Deterministic cache miss (no matching valid `MHSP v3` page, or constituent image
+    /// was changed/superseded/invalidated). Never reuses stale state.
+    CacheMiss {
+        desired_evidence_ids: Vec<i64>,
+        retrieval_ms: f64,
+        page_resolution_ms: f64,
+        reason: String,
+    },
+}
+
 /// One verified hybrid page returned by the family capture route.
 #[derive(Debug, Clone)]
 pub struct CapturedHybridPage {
@@ -8393,6 +8518,7 @@ pub struct CapturedHybridPage {
     pub n_pos: u32,
     pub prefix_token_sha256: String,
     pub envelope: HybridEnvelope,
+    pub multimodal_ext: Option<MhspMultimodalExt>,
     pub bytes: Vec<u8>,
 }
 
@@ -8739,6 +8865,68 @@ pub fn parse_hybrid_capture_response(
             "hybrid-state capture prefix hash header disagrees with the page envelope".into(),
         ));
     }
+    let multimodal_ext = if envelope.version == HYBRID_STATE_PAGE_VERSION_V3 {
+        let header_end = HYBRID_ENVELOPE_BYTES + MHSP_FIXED_HEADER_BYTES;
+        let ext_end = header_end + MHSP_MM_EXT_BYTES;
+        let family_hdr_bytes = body.get(HYBRID_ENVELOPE_BYTES..header_end).ok_or_else(|| {
+            MindfallError::Validation("hybrid-state capture MHSP v3 family header truncated".into())
+        })?;
+        let mm_ext_bytes = body.get(header_end..ext_end).ok_or_else(|| {
+            MindfallError::Validation(
+                "hybrid-state capture MHSP v3 multimodal extension truncated".into(),
+            )
+        })?;
+        let q4_hdr = Qwen4Header::decode(family_hdr_bytes)?;
+        let ext = MhspMultimodalExt::decode(
+            mm_ext_bytes,
+            envelope.n_pos,
+            envelope.tmax,
+            q4_hdr.head_dim,
+        )?;
+        if let Some(delta_hdr) = hybrid_header(headers, "x-tripi-hybrid-mrope-delta") {
+            let parsed_delta = delta_hdr.parse::<i32>().map_err(|_| {
+                MindfallError::Validation(
+                    "hybrid-state capture X-TriPi-Hybrid-Mrope-Delta is not an i32".into(),
+                )
+            })?;
+            if parsed_delta != ext.mrope_delta {
+                return Err(MindfallError::Validation(format!(
+                    "hybrid-state capture X-TriPi-Hybrid-Mrope-Delta {parsed_delta} disagrees with MHSP v3 header {}",
+                    ext.mrope_delta
+                )));
+            }
+        }
+        if let Some(digest_hdr) = hybrid_header(headers, "x-tripi-hybrid-media-digest") {
+            let parsed_digest = hex_decode_32(digest_hdr).ok_or_else(|| {
+                MindfallError::Validation(
+                    "hybrid-state capture X-TriPi-Hybrid-Media-Digest is not a 64-character hex digest"
+                        .into(),
+                )
+            })?;
+            if parsed_digest != ext.media_digest {
+                return Err(MindfallError::Validation(
+                    "hybrid-state capture X-TriPi-Hybrid-Media-Digest disagrees with MHSP v3 header"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(idx_hdr) = hybrid_header(headers, "x-tripi-hybrid-next-image-idx") {
+            let parsed_idx = idx_hdr.parse::<u8>().map_err(|_| {
+                MindfallError::Validation(
+                    "hybrid-state capture X-TriPi-Hybrid-Next-Image-Idx is not a u8".into(),
+                )
+            })?;
+            if parsed_idx != ext.next_image_idx {
+                return Err(MindfallError::Validation(format!(
+                    "hybrid-state capture X-TriPi-Hybrid-Next-Image-Idx {parsed_idx} disagrees with MHSP v3 header {}",
+                    ext.next_image_idx
+                )));
+            }
+        }
+        Some(ext)
+    } else {
+        None
+    };
     Ok(CapturedHybridPage {
         family,
         model,
@@ -8746,6 +8934,7 @@ pub fn parse_hybrid_capture_response(
         n_pos,
         prefix_token_sha256: prefix_hex.to_ascii_lowercase(),
         envelope,
+        multimodal_ext,
         bytes: body.to_vec(),
     })
 }
@@ -8844,6 +9033,28 @@ impl TriPiBackend {
         self.pending_hybrid_page_handle.as_deref()
     }
 
+    /// Number of resident hybrid leases currently tracked in this backend's local LRU map.
+    pub fn resident_hybrid_lease_count(&self) -> usize {
+        self.resident_hybrid_leases.len()
+    }
+
+    /// Total wire bytes of unique resident hybrid handles currently tracked locally.
+    pub fn resident_hybrid_tracked_bytes(&self) -> usize {
+        let mut seen: HashSet<(&str, HybridFamily, &str)> = HashSet::new();
+        let mut total = 0usize;
+        for (k, v) in &self.resident_hybrid_leases {
+            if seen.insert((k.0.as_str(), k.1, v.handle.as_str())) {
+                total = total.saturating_add(v.wire_bytes);
+            }
+        }
+        total
+    }
+
+    /// Total number of resident hybrid handles evicted via `X-TriPi-Hybrid-Revoke: true`.
+    pub fn resident_hybrid_evictions(&self) -> u64 {
+        self.resident_hybrid_evictions
+    }
+
     fn clear_pending_hybrid_fields(&mut self) {
         self.pending_hybrid_family = None;
         self.pending_hybrid_page_handle = None;
@@ -8851,6 +9062,8 @@ impl TriPiBackend {
         self.pending_hybrid_n_pos = None;
         self.pending_hybrid_messages = None;
         self.pending_hybrid_tenant = None;
+        self.pending_hybrid_suffix_mode = false;
+        self.pending_hybrid_media_digest = None;
         self.pending_hybrid_fallback_occurred = false;
         self.confirmed_hybrid_state_restored = None;
         self.pending_hybrid_stage_hash_ms = 0.0;
@@ -9005,6 +9218,235 @@ impl TriPiBackend {
         Ok(page)
     }
 
+    fn capture_multimodal_hybrid_state_impl(
+        &mut self,
+        request: &HybridMultimodalCaptureRequest<'_>,
+        max_page_bytes: usize,
+    ) -> Result<CapturedHybridPage> {
+        self.clear_pending_hybrid_fields();
+        if request.family != HybridFamily::Qwen4 {
+            return Err(MindfallError::Validation(
+                "multimodal MHSP v3 capture is only supported for family 'qwen4'".into(),
+            ));
+        }
+        let family = self.hybrid_family()?;
+        if family != request.family {
+            return Err(MindfallError::Validation(format!(
+                "hybrid capture family mismatch: backend serves '{}' but the request asked for '{}'",
+                family.as_str(),
+                request.family.as_str()
+            )));
+        }
+        if request.image_data_urls.is_empty()
+            || request.image_data_urls.len() > MHSP_MAX_NEXT_IMAGE_IDX as usize
+        {
+            return Err(MindfallError::Validation(format!(
+                "multimodal hybrid capture requires 1..={MHSP_MAX_NEXT_IMAGE_IDX} images (got {})",
+                request.image_data_urls.len()
+            )));
+        }
+        if request.image_data_urls.iter().any(|u| u.trim().is_empty()) {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid capture image_data_urls must be non-empty".into(),
+            ));
+        }
+        let (model_fp, tokenizer_fp, contract_cap) = self.hybrid_contract_fingerprints()?;
+        if contract_cap == 0 {
+            return Err(MindfallError::Validation(
+                "serving contract max_hybrid_page_bytes is 0: refusing to start hybrid capture"
+                    .into(),
+            ));
+        }
+        validate_hybrid_tenant(request.tenant_id)?;
+        let cap = effective_hybrid_cap(max_page_bytes, contract_cap)?;
+        let (host, port) = self.hybrid_server()?;
+
+        let mut messages = Vec::with_capacity(2);
+        if let Some(system) = request.system_prompt {
+            messages.push(serde_json::json!({"role": "system", "content": system}));
+        }
+        let content_parts: Vec<serde_json::Value> = request
+            .image_data_urls
+            .iter()
+            .map(|url| {
+                serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": url }
+                })
+            })
+            .collect();
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": content_parts,
+        }));
+        let mut body = serde_json::json!({
+            "capture_mode": "multimodal_prefix",
+            "tenant_id": request.tenant_id,
+            "messages": messages,
+            "recurrent_quant": request.recurrent_quant.as_str(),
+            "enable_thinking": false,
+            "speculation": false,
+            "tmax": request.tmax,
+        });
+        if let Some(model) = request.model.filter(|m| !m.is_empty()) {
+            body["model"] = serde_json::Value::String(model.to_string());
+        }
+        if let Some(gb) = request.generation_budget {
+            body["generation_budget"] = serde_json::json!(gb);
+        }
+        let payload = body.to_string();
+        let path = format!("/v1/hybridstate/{}/capture", family.route_segment());
+        let response = hybrid_http_request(&HybridHttpRequest {
+            method: "POST",
+            host: host.as_str(),
+            port,
+            path: path.as_str(),
+            content_type: Some("application/json"),
+            extra_headers: &[],
+            body: payload.as_bytes(),
+            cap,
+        })?;
+        let page = parse_hybrid_capture_response(
+            family,
+            response.status,
+            &response.status_text,
+            &response.headers,
+            &response.body,
+            cap,
+        )?;
+        if page.envelope.version != HYBRID_STATE_PAGE_VERSION_V3 {
+            return Err(MindfallError::Validation(format!(
+                "multimodal hybrid capture must return MHSP v3 (got version {})",
+                page.envelope.version
+            )));
+        }
+        let ext = page.multimodal_ext.ok_or_else(|| {
+            MindfallError::Validation(
+                "multimodal hybrid capture returned MHSP v3 without multimodal extension".into(),
+            )
+        })?;
+        if !ext.has_media() {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid capture MHSP v3 must set HAS_MEDIA".into(),
+            ));
+        }
+        let expected_img_idx = request.image_data_urls.len() as u8;
+        if ext.next_image_idx != expected_img_idx {
+            return Err(MindfallError::Validation(format!(
+                "multimodal hybrid capture next_image_idx {} != requested image count {expected_img_idx}",
+                ext.next_image_idx
+            )));
+        }
+        if hybrid_header(&response.headers, "x-tripi-hybrid-media-digest").is_none() {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid capture response is missing required header 'x-tripi-hybrid-media-digest'"
+                    .into(),
+            ));
+        }
+        if hybrid_header(&response.headers, "x-tripi-hybrid-next-image-idx").is_none() {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid capture response is missing required header 'x-tripi-hybrid-next-image-idx'"
+                    .into(),
+            ));
+        }
+        if ext.has_canvas_mrope()
+            && hybrid_header(&response.headers, "x-tripi-hybrid-mrope-delta").is_none()
+        {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid capture response with HAS_CANVAS_MROPE is missing required header 'x-tripi-hybrid-mrope-delta'"
+                    .into(),
+            ));
+        }
+        // Full codec validation ensures no truncated or non-finite tensor slips through capture.
+        let _decoded = Qwen4StatePage::decode(&page.bytes)?;
+        let expected_adapter = self.enforced_hybrid_adapter_fp();
+        page.envelope.verify_fingerprints(
+            Some(&model_fp),
+            Some(&tokenizer_fp),
+            Some(&expected_adapter),
+        )?;
+        if let Some(resolved) = self
+            .resolved_model_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if !page.model.eq_ignore_ascii_case(resolved) {
+                return Err(MindfallError::Validation(format!(
+                    "hybrid-state capture X-TriPi-Hybrid-Model '{}' does not match the resolved model '{resolved}'",
+                    page.model
+                )));
+            }
+        }
+        Ok(page)
+    }
+
+    fn revoke_resident_hybrid_handle(
+        &self,
+        tenant_id: &str,
+        family: HybridFamily,
+        handle: &str,
+    ) -> bool {
+        let Ok((host, port)) = self.hybrid_server() else {
+            return false;
+        };
+        let path = format!("/v1/hybridstate/{}/pages/{handle}", family.route_segment());
+        let cap = self.max_hybrid_page_bytes.clamp(1, MAX_HYBRID_PAGE_BYTES);
+        match hybrid_http_request(&HybridHttpRequest {
+            method: "DELETE",
+            host: host.as_str(),
+            port,
+            path: path.as_str(),
+            content_type: None,
+            extra_headers: &[
+                ("X-Tenant-Id", tenant_id),
+                ("X-TriPi-Hybrid-Revoke", "true"),
+            ],
+            body: &[],
+            cap,
+        }) {
+            Ok(resp) => (200..300).contains(&resp.status) || resp.status == 404,
+            Err(_) => false,
+        }
+    }
+
+    /// Evict and revoke LRU resident lease(s) until at least `min_bytes` of tracked wire bytes
+    /// are freed (prioritizing `preferred_tenant` first to relieve per-tenant caps before global
+    /// caps), returning total tracked wire bytes freed (or `0` when no evictable leases exist).
+    fn evict_lru_resident_hybrid_bytes(
+        &mut self,
+        preferred_tenant: &str,
+        exclude_handle: &str,
+        min_bytes: usize,
+    ) -> usize {
+        let target_bytes = min_bytes.max(1);
+        let mut freed_bytes = 0usize;
+        while freed_bytes < target_bytes {
+            let candidate = self
+                .resident_hybrid_leases
+                .iter()
+                .filter(|(k, v)| k.0 == preferred_tenant && v.handle != exclude_handle)
+                .min_by_key(|(_, v)| v.seq)
+                .or_else(|| {
+                    self.resident_hybrid_leases
+                        .iter()
+                        .filter(|(_, v)| v.handle != exclude_handle)
+                        .min_by_key(|(_, v)| v.seq)
+                })
+                .map(|(k, v)| (k.0.clone(), k.1, v.handle.clone(), v.wire_bytes));
+            let Some((ev_tenant, ev_family, ev_handle, ev_bytes)) = candidate else {
+                break;
+            };
+            // Drop every local manifest key sharing this exact server-side handle so
+            // freed bytes are accounted once per unique server entry.
+            self.resident_hybrid_leases
+                .retain(|k, v| !(k.0 == ev_tenant && k.1 == ev_family && v.handle == ev_handle));
+            let _ = self.revoke_resident_hybrid_handle(&ev_tenant, ev_family, &ev_handle);
+            self.resident_hybrid_evictions = self.resident_hybrid_evictions.saturating_add(1);
+            freed_bytes = freed_bytes.saturating_add(ev_bytes.max(1));
+        }
+        freed_bytes
+    }
+
     fn load_hybrid_state_impl(
         &mut self,
         family: HybridFamily,
@@ -9046,18 +9488,27 @@ impl TriPiBackend {
             Some(&tokenizer_fp),
             Some(&expected_adapter),
         )?;
-        // Disk-only v2 pages restore quantized recurrent state back to FP32 v1 wire bytes ONCE
-        // on load (v1 pages are borrowed zero-copy); live inference never runs low-bit recurrence.
-        let wire_bytes = crate::memory_page::expand_hybrid_page_to_v1_fp32(page_bytes)?;
-        if wire_bytes.len() > cap {
-            return Err(MindfallError::Validation(format!(
-                "expanded hybrid page {} bytes exceeds the configured {cap} byte cap",
-                wire_bytes.len()
-            )));
+        if envelope.version == HYBRID_STATE_PAGE_VERSION_V3 {
+            let hdr_end = HYBRID_ENVELOPE_BYTES + MHSP_FIXED_HEADER_BYTES;
+            let ext_end = hdr_end + MHSP_MM_EXT_BYTES;
+            let q4_hdr =
+                Qwen4Header::decode(page_bytes.get(HYBRID_ENVELOPE_BYTES..hdr_end).ok_or_else(
+                    || MindfallError::Validation("MHSP v3 family header truncated".into()),
+                )?)?;
+            let _ext = MhspMultimodalExt::decode(
+                page_bytes.get(hdr_end..ext_end).ok_or_else(|| {
+                    MindfallError::Validation("MHSP v3 multimodal extension truncated".into())
+                })?,
+                envelope.n_pos,
+                envelope.tmax,
+                q4_hdr.head_dim,
+            )?;
         }
-        let handle = hybrid_page_handle(&wire_bytes);
+        // Send native v1/v2/v3 wire bytes directly (zero client-side v2->v1 FP32 expansion bloat!)
+        // and derive both `handle` and `expected_sha` from a single SHA-256 pass.
+        let expected_sha = hex_encode(&sha256_bytes(page_bytes));
+        let handle = format!("hs_{}", &expected_sha[..32]);
         validate_hybrid_handle(&handle)?;
-        let expected_sha = hex_encode(&sha256_bytes(&wire_bytes));
         let stage_hash_ms = t_stage.elapsed().as_secs_f64() * 1000.0;
         let (host, port) = self.hybrid_server()?;
         let mut headers: Vec<(&str, &str)> = vec![
@@ -9072,26 +9523,56 @@ impl TriPiBackend {
         }
         let path = format!("/v1/hybridstate/{}/load", family.route_segment());
         let t_reg = std::time::Instant::now();
-        let response = hybrid_http_request(&HybridHttpRequest {
-            method: "POST",
-            host: host.as_str(),
-            port,
-            path: path.as_str(),
-            content_type: Some("application/octet-stream"),
-            extra_headers: &headers,
-            body: wire_bytes.as_ref(),
-            cap,
-        })?;
+        let mut outcome = {
+            let response = hybrid_http_request(&HybridHttpRequest {
+                method: "POST",
+                host: host.as_str(),
+                port,
+                path: path.as_str(),
+                content_type: Some("application/octet-stream"),
+                extra_headers: &headers,
+                body: page_bytes,
+                cap,
+            })?;
+            parse_hybrid_load_response(
+                &handle,
+                &expected_sha,
+                response.status,
+                &response.status_text,
+                &response.body,
+            )?
+        };
+        // On HTTP 507 (CacheFull), proactively revoke LRU resident lease(s) until enough wire-byte
+        // headroom is freed and retry cleanly instead of silently falling back to cold execution.
+        while matches!(outcome, HybridLoadOutcome::CacheFull) {
+            let freed = self.evict_lru_resident_hybrid_bytes(tenant_id, &handle, page_bytes.len());
+            if freed == 0 {
+                break;
+            }
+            let response = hybrid_http_request(&HybridHttpRequest {
+                method: "POST",
+                host: host.as_str(),
+                port,
+                path: path.as_str(),
+                content_type: Some("application/octet-stream"),
+                extra_headers: &headers,
+                body: page_bytes,
+                cap,
+            })?;
+            outcome = parse_hybrid_load_response(
+                &handle,
+                &expected_sha,
+                response.status,
+                &response.status_text,
+                &response.body,
+            )?;
+        }
         let register_ms = t_reg.elapsed().as_secs_f64() * 1000.0;
-        let outcome = parse_hybrid_load_response(
-            &handle,
-            &expected_sha,
-            response.status,
-            &response.status_text,
-            &response.body,
-        )?;
         if let HybridLoadOutcome::Stored { n_pos } = outcome {
             if n_pos != envelope.n_pos {
+                if self.keep_hybrid_resident {
+                    let _ = self.revoke_resident_hybrid_handle(tenant_id, family, &handle);
+                }
                 return Err(MindfallError::Validation(format!(
                     "hybrid load n_pos {n_pos} disagrees with page envelope n_pos {}",
                     envelope.n_pos
@@ -9104,7 +9585,7 @@ impl TriPiBackend {
             self.pending_hybrid_stage_hash_ms = stage_hash_ms;
             self.pending_hybrid_register_ms = register_ms;
             self.pending_hybrid_used_resident = false;
-            self.pending_hybrid_wire_bytes = wire_bytes.len();
+            self.pending_hybrid_wire_bytes = page_bytes.len();
         }
         Ok(outcome)
     }
@@ -9161,6 +9642,7 @@ impl TriPiBackend {
             ("X-TriPi-Hybrid-Handle", cached.handle.as_str()),
             ("X-Tenant-Id", tenant_id),
             ("X-TriPi-Hybrid-Lease", "true"),
+            ("X-TriPi-Hybrid-Renew", "true"),
         ];
         if let Some(model) = model.filter(|m| !m.is_empty()) {
             headers.push(("X-TriPi-Model", model));
@@ -9179,7 +9661,9 @@ impl TriPiBackend {
         })?;
         let register_ms = t_reg.elapsed().as_secs_f64() * 1000.0;
         if response.status == 404 {
-            self.resident_hybrid_leases.remove(&key);
+            let ev_handle = cached.handle.clone();
+            self.resident_hybrid_leases
+                .retain(|k, v| !(k.0 == tenant_id && k.1 == family && v.handle == ev_handle));
             return Ok(None);
         }
         let outcome = parse_hybrid_load_response(
@@ -9196,6 +9680,12 @@ impl TriPiBackend {
                     "hybrid lease probe n_pos {n_pos} disagrees with cached n_pos {}",
                     cached.n_pos
                 )));
+            }
+            // Refresh LRU order on every warm resident hit so hot pages are never evicted first.
+            self.resident_hybrid_lease_seq = self.resident_hybrid_lease_seq.wrapping_add(1);
+            let seq = self.resident_hybrid_lease_seq;
+            if let Some(entry) = self.resident_hybrid_leases.get_mut(&key) {
+                entry.seq = seq;
             }
             self.pending_hybrid_family = Some(family);
             self.pending_hybrid_page_handle = Some(cached.handle);
@@ -9233,36 +9723,7 @@ impl TriPiBackend {
         if self.resident_hybrid_leases.len() >= MAX_RESIDENT_HYBRID_LEASES
             && !self.resident_hybrid_leases.contains_key(&key)
         {
-            if let Some(oldest_key) = self
-                .resident_hybrid_leases
-                .iter()
-                .min_by_key(|(_, v)| v.seq)
-                .map(|(k, _)| k.clone())
-            {
-                if let Some(evicted) = self.resident_hybrid_leases.remove(&oldest_key) {
-                    if let Ok((host, port)) = self.hybrid_server() {
-                        let path = format!(
-                            "/v1/hybridstate/{}/pages/{}",
-                            oldest_key.1.route_segment(),
-                            evicted.handle
-                        );
-                        let cap = self.max_hybrid_page_bytes.clamp(1, MAX_HYBRID_PAGE_BYTES);
-                        let _ = hybrid_http_request(&HybridHttpRequest {
-                            method: "DELETE",
-                            host: host.as_str(),
-                            port,
-                            path: path.as_str(),
-                            content_type: None,
-                            extra_headers: &[
-                                ("X-Tenant-Id", oldest_key.0.as_str()),
-                                ("X-TriPi-Hybrid-Revoke", "true"),
-                            ],
-                            body: &[],
-                            cap,
-                        });
-                    }
-                }
-            }
+            let _ = self.evict_lru_resident_hybrid_bytes(tenant_id, &handle, 1);
         }
         self.resident_hybrid_lease_seq = self.resident_hybrid_lease_seq.wrapping_add(1);
         let seq = self.resident_hybrid_lease_seq;
@@ -9358,6 +9819,16 @@ impl TriPiBackend {
         });
         if let Some(m) = model.as_deref().filter(|s| !s.is_empty()) {
             payload["model"] = serde_json::Value::String(m.to_string());
+        }
+        if self.pending_hybrid_suffix_mode {
+            let digest = self.pending_hybrid_media_digest.as_deref().ok_or_else(|| {
+                MindfallError::Validation(
+                    "multimodal hybrid suffix restore requires a pinned hybrid_state_media_digest"
+                        .into(),
+                )
+            })?;
+            payload["hybrid_state_suffix_mode"] = serde_json::Value::Bool(true);
+            payload["hybrid_state_media_digest"] = serde_json::Value::String(digest.to_string());
         }
         let t_http = std::time::Instant::now();
         let (status_code, status_text, body_bytes) =
@@ -10301,6 +10772,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             {
                 Some(format!(
                     "page {page_ref} model/tokenizer fingerprints do not match the serving contract"
+                ))
+            } else if manifest.media_digest.is_some() {
+                Some(format!(
+                    "page {page_ref} is a multimodal MHSP v3 page and cannot satisfy a text-only hybrid turn"
                 ))
             } else if manifest.system_prompt_sha256.as_deref() != Some(expected_sys) {
                 Some(format!(
@@ -11351,6 +11826,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             chunk_layout_unknown: false,
             constituent_memory_ids: Vec::new(),
             captured_token_origin: None,
+            media_digest: None,
+            mrope_delta: None,
+            mrope_sec: None,
+            next_image_idx: None,
+            mmproj_fingerprint: None,
         };
         manifest.validate_composite_schema()?;
         crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent)?;
@@ -11380,6 +11860,1237 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             n_pos: page.n_pos,
             ordered_revisions: manifest.ordered_revisions.len(),
         })
+    }
+
+    fn resolve_expected_mmproj_fingerprint(
+        &self,
+        override_fp: Option<&str>,
+        contract: &crate::model_family::FamilyContract,
+    ) -> Result<Option<String>> {
+        let raw = override_fp
+            .or(self.config.mmproj_fingerprint.as_deref())
+            .or(contract.mmproj_fingerprint.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match raw {
+            Some(fp) => {
+                let decoded = hex_decode_32(fp).ok_or_else(|| {
+                    MindfallError::Validation(
+                        "mmproj_fingerprint must be a 64-character hex SHA-256".into(),
+                    )
+                })?;
+                if decoded.iter().all(|&b| b == 0) {
+                    return Err(MindfallError::Validation(
+                        "mmproj_fingerprint must be non-zero".into(),
+                    ));
+                }
+                Ok(Some(fp.to_ascii_lowercase()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Resolve matching multimodal `MHSP v3` page manifest candidates via the v2 scoped catalog
+    /// and durable `kv_invalidation_outbox`, matching
+    /// `(tenant_id, family, ordered_revisions, media_digest, mmproj_fingerprint, system_prompt_sha256)`.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn select_multimodal_hybrid_page_manifest_candidates(
+        &self,
+        family: HybridFamily,
+        ordered_revisions: Option<&[crate::memory_page::OrderedRevision]>,
+        expected_media_digest: Option<&str>,
+        expected_mmproj_fp: Option<&str>,
+        expected_system_prompt_sha256: &str,
+        page_store: &crate::memory_page::MemoryPageStore,
+    ) -> Result<(
+        HybridScanCounts,
+        Vec<(String, crate::memory_page::MemoryPageManifest)>,
+        usize,
+        usize,
+    )> {
+        if family != HybridFamily::Qwen4 {
+            return Err(MindfallError::Validation(
+                "multimodal MHSP v3 page selection is only supported for family 'qwen4'".into(),
+            ));
+        }
+        let contract = self
+            .backend
+            .hybrid_serving_contract()
+            .ok_or_else(|| {
+                MindfallError::Validation(
+                    "multimodal hybrid-state page selection requires a loaded --family-contract"
+                        .into(),
+                )
+            })?
+            .clone();
+        let eff_cap =
+            effective_hybrid_page_byte_cap(&self.config, Some(contract.max_hybrid_page_bytes));
+        let eff_geometry = self.resolve_hybrid_budget_geometry(&contract);
+        let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
+            &self.config,
+            Some(family),
+            Some(contract.max_hybrid_page_bytes),
+            eff_geometry,
+        );
+        let norm_media_digest = match expected_media_digest {
+            Some(raw) => {
+                let decoded = hex_decode_32(raw.trim()).ok_or_else(|| {
+                    MindfallError::Validation(
+                        "expected media_digest must be a 64-character hex SHA-256".into(),
+                    )
+                })?;
+                if decoded.iter().all(|&b| b == 0) {
+                    return Err(MindfallError::Validation(
+                        "expected media_digest must be non-zero".into(),
+                    ));
+                }
+                Some(raw.trim().to_ascii_lowercase())
+            }
+            None => None,
+        };
+        let norm_mmproj_fp =
+            self.resolve_expected_mmproj_fingerprint(expected_mmproj_fp, &contract)?;
+
+        let pending_memory_ids: Vec<i64> = self
+            .store
+            .pending_kv_invalidation_receipts(self.config.tenant_id)?
+            .into_iter()
+            .map(|(_, mid)| mid)
+            .collect();
+        if !pending_memory_ids.is_empty() {
+            page_store.mark_composite_pages_stale_for_memories(&pending_memory_ids)?;
+        }
+        let explicit_target = self.kv_page_ref.clone();
+        let (counts, candidate_manifests): (
+            HybridScanCounts,
+            Vec<(String, crate::memory_page::MemoryPageManifest)>,
+        ) = match explicit_target.as_ref() {
+            Some(target) => {
+                let manifest = match page_store.try_read_manifest(target)? {
+                    Some(m) if m.hybrid_family() == Some(family) => m,
+                    _ => {
+                        return Err(MindfallError::Validation(format!(
+                            "explicit --kv-page '{target}' is not an eligible '{}' hybrid-state page",
+                            family.as_str()
+                        )));
+                    }
+                };
+                let stale_refs = page_store.load_persisted_composite_stale_set()?;
+                if stale_refs.contains(target) {
+                    return Err(MindfallError::Validation(format!(
+                        "explicit --kv-page '{target}' is stale or revoked"
+                    )));
+                }
+                (
+                    HybridScanCounts {
+                        candidates: 1,
+                        foreign_family_skipped: 0,
+                        stale_skipped: 0,
+                    },
+                    vec![(target.clone(), manifest)],
+                )
+            }
+            None => {
+                let stale_refs = page_store.load_persisted_composite_stale_set()?;
+                let scan = if let Some(ref digest) = norm_media_digest {
+                    page_store.scan_hybrid_multimodal_candidates(
+                        family,
+                        self.config.tenant_id,
+                        digest,
+                        &stale_refs,
+                    )?
+                } else if let Some(revs) = ordered_revisions {
+                    page_store.scan_hybrid_exact_bundle_candidates(
+                        family,
+                        self.config.tenant_id,
+                        revs,
+                        &stale_refs,
+                    )?
+                } else {
+                    return Ok((
+                        HybridScanCounts::default(),
+                        Vec::new(),
+                        eff_cap,
+                        eff_tok_ceiling,
+                    ));
+                };
+                let c = HybridScanCounts {
+                    candidates: scan.candidates.len(),
+                    foreign_family_skipped: scan.foreign_family_skipped,
+                    stale_skipped: scan.stale_skipped,
+                };
+                let mut loaded = Vec::with_capacity(scan.candidates.len());
+                for page_ref in scan.candidates {
+                    match page_store.try_read_manifest(&page_ref) {
+                        Ok(Some(m)) => loaded.push((page_ref, m)),
+                        Ok(None) => page_store.evict_missing_catalog_ref(&page_ref),
+                        Err(MindfallError::Json(_) | MindfallError::Validation(_)) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                (c, loaded)
+            }
+        };
+
+        let policy_floor = self.config.min_policy_generation;
+        let mut matched: Vec<(String, crate::memory_page::MemoryPageManifest)> = Vec::new();
+        for (page_ref, manifest) in candidate_manifests {
+            let rejection = if !manifest.is_composite() {
+                Some(format!("page {page_ref} is not a schema-2 composite page"))
+            } else if manifest.hybrid_family() != Some(family)
+                || manifest.family.as_deref() != Some(family.as_str())
+            {
+                Some(format!(
+                    "page {page_ref} is not a '{}' hybrid-state page",
+                    family.as_str()
+                ))
+            } else if manifest.principal_scope.0 != self.config.tenant_id {
+                Some(format!(
+                    "page {page_ref} manifest principal tenant {} != serving tenant {}",
+                    manifest.principal_scope.0, self.config.tenant_id
+                ))
+            } else if manifest.policy_generation < policy_floor {
+                Some(format!(
+                    "page {page_ref} policy_generation {} is below the enforced floor {policy_floor}",
+                    manifest.policy_generation
+                ))
+            } else if manifest.model_fingerprint != contract.model_fingerprint
+                || manifest.tokenizer_fingerprint != contract.tokenizer_fingerprint
+            {
+                Some(format!(
+                    "page {page_ref} model/tokenizer fingerprints do not match the serving contract"
+                ))
+            } else if manifest.system_prompt_sha256.as_deref()
+                != Some(expected_system_prompt_sha256)
+            {
+                Some(format!(
+                    "page {page_ref} system_prompt_sha256 does not match this turn"
+                ))
+            } else if manifest.enable_thinking != Some(false) {
+                Some(format!(
+                    "page {page_ref} enable_thinking {:?} does not match hybrid non-thinking contract",
+                    manifest.enable_thinking
+                ))
+            } else if manifest
+                .n_pos
+                .is_some_and(|n_pos| (n_pos as usize) > eff_tok_ceiling)
+            {
+                Some(format!(
+                    "page {page_ref} n_pos {} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}",
+                    manifest.n_pos.unwrap_or(0)
+                ))
+            } else if manifest.media_digest.is_none() {
+                Some(format!(
+                    "page {page_ref} is missing required multimodal media_digest"
+                ))
+            } else if let (Some(ref exp_md), Some(ref got_md)) =
+                (&norm_media_digest, &manifest.media_digest)
+            {
+                if !crate::ledger::constant_time_eq(
+                    got_md.to_ascii_lowercase().as_bytes(),
+                    exp_md.as_bytes(),
+                ) {
+                    Some(format!(
+                        "page {page_ref} media_digest does not match expected media_digest"
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let rejection = rejection.or_else(|| {
+                if let Some(ref exp_mmproj) = norm_mmproj_fp {
+                    match manifest.mmproj_fingerprint.as_deref() {
+                        Some(got) if got.eq_ignore_ascii_case(exp_mmproj) => None,
+                        _ => Some(format!(
+                            "page {page_ref} mmproj_fingerprint does not match expected '{exp_mmproj}'"
+                        )),
+                    }
+                } else {
+                    None
+                }
+            });
+            let rejection = rejection.or_else(|| {
+                if let Some(revs) = ordered_revisions {
+                    if manifest.ordered_revisions.len() != revs.len()
+                        || !manifest
+                            .ordered_revisions
+                            .iter()
+                            .zip(revs.iter())
+                            .all(|(a, b)| {
+                                a.memory_id == b.memory_id
+                                    && a.revision_id == b.revision_id
+                                    && a.content_hash == b.content_hash
+                            })
+                    {
+                        return Some(format!(
+                            "page {page_ref} ordered revisions do not match active multimodal evidence"
+                        ));
+                    }
+                }
+                None
+            });
+            match rejection {
+                None => matched.push((page_ref, manifest)),
+                Some(reason) if explicit_target.is_some() => {
+                    return Err(MindfallError::Validation(reason));
+                }
+                Some(_) => continue,
+            }
+        }
+        matched.sort_by(|a, b| {
+            b.1.policy_generation
+                .cmp(&a.1.policy_generation)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        Ok((counts, matched, eff_cap, eff_tok_ceiling))
+    }
+
+    /// Select and verify a matching multimodal `MHSP v3` page from `page_store` via the v2 catalog.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_multimodal_hybrid_page(
+        &self,
+        ordered_revisions: Option<&[crate::memory_page::OrderedRevision]>,
+        expected_media_digest: Option<&str>,
+        expected_mmproj_fp: Option<&str>,
+        system_prompt: Option<&str>,
+        page_store: &crate::memory_page::MemoryPageStore,
+    ) -> Result<Option<HybridPageSelection>> {
+        let sys_sha = crate::memory_page::sha256_bytes_hex(system_prompt.unwrap_or("").as_bytes());
+        let (counts, matched, eff_cap, eff_tok_ceiling) = self
+            .select_multimodal_hybrid_page_manifest_candidates(
+                HybridFamily::Qwen4,
+                ordered_revisions,
+                expected_media_digest,
+                expected_mmproj_fp,
+                &sys_sha,
+                page_store,
+            )?;
+        let explicit_target = self.kv_page_ref.is_some();
+        for (page_ref, _manifest) in matched {
+            if let Some(selection) = self.load_verified_hybrid_selection_with_caps(
+                HybridFamily::Qwen4,
+                page_ref,
+                counts,
+                page_store,
+                eff_cap,
+                eff_tok_ceiling,
+                explicit_target,
+            )? {
+                return Ok(Some(selection));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Capture, verify, and publish one schema-2 `MHSP v3` multimodal hybrid page bound to
+    /// ordered active `multimodal_evidence` record(s) in `MindfallStore`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_multimodal_hybrid_page(
+        &mut self,
+        images: &[HybridMultimodalImageInput],
+        system_prompt: Option<&str>,
+        mmproj_fingerprint: Option<&str>,
+        tmax: u32,
+        continuation_tokens: Option<u64>,
+        generation_budget: Option<u64>,
+        model: Option<&str>,
+        page_store: &crate::memory_page::MemoryPageStore,
+        index: Option<&mut crate::memory_page::CompositePageIndex>,
+    ) -> Result<HybridCaptureOutcome> {
+        self.backend.ensure_capabilities_discovered();
+        let family = self.hybrid_turn_family()?;
+        if family != HybridFamily::Qwen4 {
+            return Err(MindfallError::Validation(
+                "multimodal MHSP v3 capture requires Qwen4 hybrid-state family".into(),
+            ));
+        }
+        if images.is_empty() || images.len() > MHSP_MAX_NEXT_IMAGE_IDX as usize {
+            return Err(MindfallError::Validation(format!(
+                "capture_multimodal_hybrid_page requires 1..={MHSP_MAX_NEXT_IMAGE_IDX} images (got {})",
+                images.len()
+            )));
+        }
+        let contract = self
+            .backend
+            .hybrid_serving_contract()
+            .cloned()
+            .ok_or_else(|| {
+                MindfallError::Validation(
+                    "multimodal hybrid-state capture requires a loaded --family-contract".into(),
+                )
+            })?;
+        if contract.max_hybrid_page_bytes == 0 {
+            return Err(MindfallError::Validation(
+                "serving contract max_hybrid_page_bytes is 0: refusing to start hybrid capture"
+                    .into(),
+            ));
+        }
+        let eff_system_prompt = system_prompt.or(contract.system_prompt.as_deref());
+        let resolved_mmproj_fp =
+            self.resolve_expected_mmproj_fingerprint(mmproj_fingerprint, &contract)?;
+        let eff_geometry = self.resolve_hybrid_budget_geometry(&contract);
+        let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
+            &self.config,
+            Some(family),
+            Some(contract.max_hybrid_page_bytes),
+            eff_geometry,
+        );
+        if eff_tok_ceiling == 0 {
+            return Err(MindfallError::Validation(
+                "effective hybrid prefix token ceiling is 0; refusing multimodal hybrid capture"
+                    .into(),
+            ));
+        }
+
+        let frozen_read_ts = self.next_op_ts();
+        let snap = self.store.begin_turn_snapshot();
+        let authorized_repos: HashSet<i64> = match self.config.allowed_repos.as_ref() {
+            Some(set) => set.clone(),
+            None => HashSet::from([self.config.default_repo_id]),
+        };
+        let pending_receipts = self
+            .store
+            .pending_kv_invalidation_receipts(self.config.tenant_id)?;
+
+        let mut ordered_revisions = Vec::with_capacity(images.len());
+        let mut image_data_urls = Vec::with_capacity(images.len());
+        let mut raw_manifest_parts = Vec::with_capacity(images.len());
+        for img in images {
+            if img.mime_type.trim().is_empty()
+                || img
+                    .mime_type
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == ';')
+            {
+                return Err(MindfallError::Validation(format!(
+                    "invalid image mime_type '{}'",
+                    img.mime_type
+                )));
+            }
+            if img.media_bytes.is_empty() {
+                return Err(MindfallError::Validation(format!(
+                    "multimodal capture image memory_id={} has empty media_bytes",
+                    img.memory_id
+                )));
+            }
+            let rec = self
+                .store
+                .get_memory_at(img.memory_id, Some(snap.snapshot()))?
+                .ok_or_else(|| {
+                    MindfallError::Authorization(format!(
+                        "multimodal evidence memory_id={} missing or hidden at capture snapshot",
+                        img.memory_id
+                    ))
+                })?;
+            if rec.tenant_id != self.config.tenant_id || !authorized_repos.contains(&rec.repo_id) {
+                return Err(MindfallError::Authorization(format!(
+                    "multimodal evidence memory_id={} is outside authorized tenant/repo scope",
+                    img.memory_id
+                )));
+            }
+            if rec.state != "active" {
+                return Err(MindfallError::Authorization(format!(
+                    "multimodal evidence memory_id={} is not active (state='{}')",
+                    img.memory_id, rec.state
+                )));
+            }
+            if frozen_read_ts < rec.valid_from_ts || frozen_read_ts > rec.valid_to_ts {
+                return Err(MindfallError::Authorization(format!(
+                    "multimodal evidence memory_id={} is not visible at ts {frozen_read_ts}",
+                    img.memory_id
+                )));
+            }
+            if pending_receipts.iter().any(|&(_, mid)| mid == rec.id) {
+                return Err(MindfallError::Authorization(format!(
+                    "multimodal evidence memory_id={} has a pending kv invalidation receipt",
+                    img.memory_id
+                )));
+            }
+            let parsed_mm = crate::multimodal_evidence::parse_multimodal_evidence_record(&rec)
+                .ok_or_else(|| {
+                    MindfallError::Validation(format!(
+                        "memory_id={} is not a valid multimodal_evidence record",
+                        img.memory_id
+                    ))
+                })?;
+            let actual_sha = crate::memory_page::sha256_bytes_hex(&img.media_bytes);
+            if !actual_sha.eq_ignore_ascii_case(&parsed_mm.media_sha256) {
+                return Err(MindfallError::Validation(format!(
+                    "multimodal capture bytes SHA-256 '{actual_sha}' does not match archived media_sha256 '{}' for memory_id={}",
+                    parsed_mm.media_sha256, img.memory_id
+                )));
+            }
+            ordered_revisions.push(crate::memory_page::OrderedRevision {
+                memory_id: rec.id,
+                revision_id: rec.id,
+                lineage_id: rec.origin_lineage_id,
+                content_hash: crate::memory_page::sha256_bytes_hex(rec.content.as_bytes()),
+                valid_from_ts: rec.valid_from_ts,
+                valid_to_ts: rec.valid_to_ts,
+                repo_id: rec.repo_id,
+            });
+            raw_manifest_parts.push(format!(
+                "[media mem:{} ref={} sha256={}]\n{}",
+                rec.id, parsed_mm.media_ref, parsed_mm.media_sha256, parsed_mm.redacted_text
+            ));
+            let b64 = encode_base64_rfc4648(&img.media_bytes);
+            image_data_urls.push(format!("data:{};base64,{b64}", img.mime_type.trim()));
+        }
+
+        let tenant = format!("mf_t{}", self.config.tenant_id);
+        let cap =
+            effective_hybrid_page_byte_cap(&self.config, Some(contract.max_hybrid_page_bytes));
+        let expected_adapter = self.expected_hybrid_adapter_fp()?;
+        let request = HybridMultimodalCaptureRequest {
+            family,
+            model,
+            tenant_id: tenant.as_str(),
+            system_prompt: eff_system_prompt,
+            image_data_urls,
+            recurrent_quant: self.config.hybrid_disk_recurrent_quant,
+            tmax,
+            generation_budget,
+        };
+        self.backend
+            .set_expected_hybrid_adapter_fingerprint(Some(expected_adapter));
+        let page = self
+            .backend
+            .capture_multimodal_hybrid_state(&request, cap)?;
+        if page.envelope.tmax == 0 {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid capture returned envelope with tmax == 0".into(),
+            ));
+        }
+        if (page.n_pos as usize) > eff_tok_ceiling {
+            return Err(MindfallError::Validation(format!(
+                "multimodal hybrid capture n_pos {} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}",
+                page.n_pos
+            )));
+        }
+        let ext = page.multimodal_ext.ok_or_else(|| {
+            MindfallError::Validation(
+                "multimodal hybrid capture did not return MHSP v3 multimodal extension".into(),
+            )
+        })?;
+        let expanded_fp32_bytes =
+            crate::memory_page::hybrid_page_expanded_fp32_bytes(family, &page.bytes)?;
+        if page.bytes.len() > cap || expanded_fp32_bytes > cap as u64 {
+            return Err(MindfallError::Validation(format!(
+                "multimodal hybrid capture page size (wire={} B, expanded_fp32={expanded_fp32_bytes} B) exceeds effective ceiling {cap}",
+                page.bytes.len()
+            )));
+        }
+        let effective_tmax = page.envelope.tmax;
+        if let (Some(continuation), Some(generation)) = (continuation_tokens, generation_budget) {
+            let ceiling = match self.backend.effective_context_window() {
+                Some(ctx) => u64::from(effective_tmax).min(u64::try_from(ctx).unwrap_or(u64::MAX)),
+                None => u64::from(effective_tmax),
+            };
+            let total = u64::from(page.n_pos)
+                .checked_add(continuation)
+                .and_then(|v| v.checked_add(generation))
+                .ok_or_else(|| {
+                    MindfallError::Validation("multimodal hybrid capture budget overflow".into())
+                })?;
+            if total > ceiling {
+                return Err(MindfallError::Validation(format!(
+                    "multimodal hybrid capture budget overflow: {total} > {ceiling}"
+                )));
+            }
+        }
+
+        let latent = if page.envelope.recurrent_quant()? == self.config.hybrid_disk_recurrent_quant
+        {
+            page.bytes.clone()
+        } else {
+            crate::memory_page::compress_hybrid_page_for_disk(
+                &page.bytes,
+                self.config.hybrid_disk_recurrent_quant,
+            )?
+        };
+        let raw = raw_manifest_parts.join("\n").into_bytes();
+        let lat_sha = hex_encode(&sha256_bytes(&latent));
+        let page_ref = format!("hs_mm_{}_{}", family.as_str(), &lat_sha[..32]);
+        let geometry = crate::memory_page::hybrid_manifest_geometry(family, &latent, page.n_pos)?;
+        let first = ordered_revisions[0].clone();
+        let sys_sha =
+            crate::memory_page::sha256_bytes_hex(eff_system_prompt.unwrap_or("").as_bytes());
+        let mut manifest = crate::memory_page::MemoryPageManifest {
+            memory_id: first.memory_id,
+            revision_id: first.revision_id,
+            parent_id: None,
+            lineage_id: first.lineage_id,
+            principal_scope: (self.config.tenant_id, first.repo_id),
+            policy_generation: self.config.min_policy_generation.max(1),
+            transaction_generation: if let Some(ref alloc) = self.turn_ids {
+                alloc.next_seq()?
+            } else {
+                self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1
+            },
+            valid_from_ts: first.valid_from_ts,
+            valid_to_ts: first.valid_to_ts,
+            content_hash: crate::memory_page::sha256_bytes_hex(&raw),
+            source_byte_ranges: vec![(0, raw.len())],
+            tokenizer_fingerprint: contract.tokenizer_fingerprint.clone(),
+            token_ids: Vec::new(),
+            byte_token_map: Vec::new(),
+            embedder_fingerprint: self.embedder_fingerprint_label(),
+            representation_kind: family.representation_kind().to_string(),
+            model_fingerprint: contract.model_fingerprint.clone(),
+            adapter_fingerprint: Some(hex_encode(&page.envelope.adapter_fingerprint)),
+            layer_set: geometry.layer_set,
+            shape: geometry.shape,
+            dtype: geometry.dtype,
+            quantization: geometry.quantization,
+            position_contract: geometry.position_contract,
+            payload_reference: page_ref.clone(),
+            checksum: crate::memory_page::compute_combined_checksum(&raw, Some(&latent)),
+            manifest_hmac_hex: None,
+            manifest_schema: Some(crate::memory_page::COMPOSITE_MANIFEST_SCHEMA),
+            ordered_revisions,
+            prefix_token_sha256: Some(page.prefix_token_sha256.clone()),
+            n_pos: Some(page.n_pos),
+            tmax: Some(effective_tmax),
+            enable_thinking: Some(false),
+            separator: Some("\n".to_string()),
+            family: Some(family.as_str().to_string()),
+            question_sha256: None,
+            system_prompt_sha256: Some(sys_sha),
+            chunk_spans: Vec::new(),
+            rank0_chunk_id: None,
+            chunk_layout_unknown: false,
+            constituent_memory_ids: Vec::new(),
+            captured_token_origin: None,
+            media_digest: ext.has_media().then(|| ext.media_digest_hex()),
+            mrope_delta: ext.has_canvas_mrope().then_some(ext.mrope_delta),
+            mrope_sec: ext.has_canvas_mrope().then_some(ext.mrope_sec),
+            next_image_idx: ext.has_media().then_some(ext.next_image_idx),
+            mmproj_fingerprint: resolved_mmproj_fp,
+        };
+        manifest.validate_composite_schema()?;
+        crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent)?;
+        let publish_ts = self.next_op_ts();
+        let publish_snap = self.store.begin_turn_snapshot();
+        self.authorize_hybrid_manifest(&page_ref, &manifest, publish_snap.snapshot(), publish_ts)?;
+        if let Some(key) = self.config.page_hmac_key.as_ref() {
+            manifest.sign_hmac(key.as_bytes())?;
+        }
+        page_store.stage_and_publish(
+            &manifest,
+            &crate::memory_page::PagePayload {
+                raw_bytes: raw,
+                latent_blob: Some(latent),
+            },
+        )?;
+        if let Some(idx) = index {
+            idx.insert_page(&manifest);
+        }
+        Ok(HybridCaptureOutcome::Published {
+            page_ref,
+            n_pos: page.n_pos,
+            ordered_revisions: manifest.ordered_revisions.len(),
+        })
+    }
+
+    fn retrieve_active_multimodal_revisions(
+        &self,
+        question: &str,
+        snapshot: mongreldb_core::Snapshot,
+        frozen_read_ts: i64,
+    ) -> Result<Vec<crate::memory_page::OrderedRevision>> {
+        if question.trim().is_empty()
+            || self.config.tenant_id <= 0
+            || self.config.default_repo_id <= 0
+        {
+            return Ok(Vec::new());
+        }
+        let repo_filter = match self.config.allowed_repos.as_ref() {
+            Some(set) if set.is_empty() => return Ok(Vec::new()),
+            Some(set) if set.len() == 1 => set.iter().next().copied(),
+            Some(_) => None,
+            None => Some(self.config.default_repo_id),
+        };
+        let retrieval_query = extract_last_user_query_for_retrieval(question);
+        let dense = self.embedder.as_ref().and_then(|p| {
+            let ctrl = ExecutionControl::new(None);
+            p.embed(EmbeddingRequest {
+                texts: &[retrieval_query],
+                control: &ctrl,
+                trace_id: "mindfall-multimodal-hybrid-select",
+            })
+            .ok()
+            .and_then(|r| r.vectors.into_iter().next())
+        });
+        let sparse = encode_query_sparse_terms(retrieval_query, 2.5);
+        let weights = self.config.hybrid_search.resolve_weights(
+            self.config.use_bm25,
+            retrieval_query,
+            &[],
+        )?;
+        let req = MindfallSearch {
+            tenant_id: self.config.tenant_id,
+            repo_id: repo_filter,
+            as_of_ts: Some(frozen_read_ts),
+            symbol_prefix: None,
+            use_fm_for_symbol_prefix: false,
+            content_contains: None,
+            dense_query: dense.clone(),
+            sparse_query: Some(sparse),
+            bm25_query: (self.config.use_bm25
+                && weights.bm25 > 0.0
+                && !retrieval_query.trim().is_empty())
+            .then(|| retrieval_query.to_string()),
+            minhash_members: None,
+            rerank_exact_vector: dense.is_some(),
+            rerank_metric: VectorMetric::Cosine,
+            rerank_weight: 1.0,
+            fusion_constant: 60,
+            limit: self.config.candidate_k.max(32),
+            candidate_k: self.config.candidate_k.max(64),
+        };
+        let hits = self
+            .store
+            .search_with_records_weighted_at(&req, weights, Some(snapshot))?;
+        let mut seen = HashSet::new();
+        let mut revs = Vec::new();
+        for (rec, _row_id, _score) in hits {
+            if rec.tenant_id != self.config.tenant_id
+                || rec.state != "active"
+                || rec.memory_kind != "multimodal_evidence"
+            {
+                continue;
+            }
+            let repo_ok = match self.config.allowed_repos.as_ref() {
+                Some(set) => set.contains(&rec.repo_id),
+                None => rec.repo_id == self.config.default_repo_id,
+            };
+            if !repo_ok || !seen.insert(rec.id) {
+                continue;
+            }
+            revs.push(crate::memory_page::OrderedRevision {
+                memory_id: rec.id,
+                revision_id: rec.id,
+                lineage_id: rec.origin_lineage_id,
+                content_hash: crate::memory_page::sha256_bytes_hex(rec.content.as_bytes()),
+                valid_from_ts: rec.valid_from_ts,
+                valid_to_ts: rec.valid_to_ts,
+                repo_id: rec.repo_id,
+            });
+        }
+        Ok(revs)
+    }
+
+    fn authorize_multimodal_hybrid_manifest(
+        &self,
+        page_ref: &str,
+        manifest: &crate::memory_page::MemoryPageManifest,
+        snapshot: mongreldb_core::Snapshot,
+        frozen_read_ts: i64,
+    ) -> Result<()> {
+        self.authorize_hybrid_manifest(page_ref, manifest, snapshot, frozen_read_ts)?;
+        for rev in &manifest.ordered_revisions {
+            let rec = self
+                .store
+                .get_memory_at(rev.memory_id, Some(snapshot))?
+                .ok_or_else(|| {
+                    MindfallError::Authorization(format!(
+                        "multimodal page {page_ref} memory_id={} missing at turn snapshot",
+                        rev.memory_id
+                    ))
+                })?;
+            if rec.memory_kind != "multimodal_evidence" {
+                return Err(MindfallError::Authorization(format!(
+                    "multimodal page {page_ref} constituent memory_id={} has memory_kind '{}' (expected 'multimodal_evidence')",
+                    rev.memory_id, rec.memory_kind
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute one Arm E multimodal turn: retrieve active `multimodal_evidence` from `MongrelDB`,
+    /// resolve its `MHSP v3` page via the v2 catalog, verify snapshot authorization and
+    /// `kv_invalidation_outbox`, load or renew resident lease, and drive TriPi in suffix-only
+    /// mode (`hybrid_state_suffix_mode: true` + `hybrid_state_media_digest` pin).
+    pub fn run_multimodal_turn_with_hybrid_state(
+        &mut self,
+        question: &str,
+        expected_media_digest: Option<&str>,
+        mmproj_fingerprint: Option<&str>,
+    ) -> Result<MultimodalHybridTurnOutcome> {
+        let prev_max_tokens_override = self.backend.raw_max_tokens_per_step_override();
+        let res = self.run_multimodal_turn_with_hybrid_state_inner(
+            question,
+            None,
+            expected_media_digest,
+            mmproj_fingerprint,
+            prev_max_tokens_override,
+        );
+        self.backend
+            .set_max_tokens_per_step(prev_max_tokens_override);
+        self.backend.clear_hybrid_state();
+        res
+    }
+
+    /// Explicit-revision variant of [`Self::run_multimodal_turn_with_hybrid_state`] for known
+    /// single- or multi-image `multimodal_evidence` bundles (`[imgA]` or `[imgA, imgB]`).
+    pub fn run_multimodal_turn_with_hybrid_state_for_memories(
+        &mut self,
+        question: &str,
+        memory_ids: &[i64],
+        expected_media_digest: Option<&str>,
+        mmproj_fingerprint: Option<&str>,
+    ) -> Result<MultimodalHybridTurnOutcome> {
+        if memory_ids.is_empty() {
+            return Err(MindfallError::Validation(
+                "run_multimodal_turn_with_hybrid_state_for_memories requires at least one memory_id"
+                    .into(),
+            ));
+        }
+        let prev_max_tokens_override = self.backend.raw_max_tokens_per_step_override();
+        let res = self.run_multimodal_turn_with_hybrid_state_inner(
+            question,
+            Some(memory_ids),
+            expected_media_digest,
+            mmproj_fingerprint,
+            prev_max_tokens_override,
+        );
+        self.backend
+            .set_max_tokens_per_step(prev_max_tokens_override);
+        self.backend.clear_hybrid_state();
+        res
+    }
+
+    fn run_multimodal_turn_with_hybrid_state_inner(
+        &mut self,
+        question: &str,
+        explicit_memory_ids: Option<&[i64]>,
+        expected_media_digest: Option<&str>,
+        mmproj_fingerprint: Option<&str>,
+        _prev_max_tokens_override: Option<usize>,
+    ) -> Result<MultimodalHybridTurnOutcome> {
+        if question.trim().is_empty() {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid turn question must be non-empty".into(),
+            ));
+        }
+        self.backend.ensure_capabilities_discovered();
+        let family = self.hybrid_turn_family()?;
+        if family != HybridFamily::Qwen4 {
+            return Err(MindfallError::Validation(
+                "multimodal MHSP v3 turns require Qwen4 hybrid-state family".into(),
+            ));
+        }
+        let contract = self
+            .backend
+            .hybrid_serving_contract()
+            .cloned()
+            .ok_or_else(|| {
+                MindfallError::Validation(
+                    "multimodal hybrid-state turns require a loaded --family-contract".into(),
+                )
+            })?;
+        let Some(page_store) = self.kv_page_store.clone() else {
+            return Err(MindfallError::Validation(
+                "multimodal hybrid-state turns require a --kv-page-dir backed MemoryPageStore"
+                    .into(),
+            ));
+        };
+
+        let explicit_target = self.kv_page_ref.clone();
+        let frozen_read_ts = self.next_op_ts();
+        let snap = self.store.begin_turn_snapshot();
+        let t_ret = std::time::Instant::now();
+        let target_revisions: Option<Vec<crate::memory_page::OrderedRevision>> = if let Some(mids) =
+            explicit_memory_ids
+        {
+            let authorized_repos: HashSet<i64> = match self.config.allowed_repos.as_ref() {
+                Some(set) => set.clone(),
+                None => HashSet::from([self.config.default_repo_id]),
+            };
+            let mut revs = Vec::with_capacity(mids.len());
+            for &mid in mids {
+                let Some(rec) = self.store.get_memory_at(mid, Some(snap.snapshot()))? else {
+                    if let Some(ref target) = explicit_target {
+                        return Err(MindfallError::Validation(format!(
+                            "explicit --kv-page '{target}' cannot be restored: multimodal evidence memory_id={mid} missing or hidden at turn snapshot"
+                        )));
+                    }
+                    return Ok(MultimodalHybridTurnOutcome::CacheMiss {
+                            desired_evidence_ids: mids.to_vec(),
+                            retrieval_ms: t_ret.elapsed().as_secs_f64() * 1000.0,
+                            page_resolution_ms: 0.0,
+                            reason: format!(
+                                "multimodal evidence memory_id={mid} missing or hidden at turn snapshot"
+                            ),
+                        });
+                };
+                if rec.tenant_id != self.config.tenant_id
+                    || !authorized_repos.contains(&rec.repo_id)
+                    || rec.state != "active"
+                    || rec.memory_kind != "multimodal_evidence"
+                {
+                    if let Some(ref target) = explicit_target {
+                        return Err(MindfallError::Authorization(format!(
+                            "explicit --kv-page '{target}' cannot be restored: multimodal evidence memory_id={mid} is inactive, superseded, or unauthorized"
+                        )));
+                    }
+                    return Ok(MultimodalHybridTurnOutcome::CacheMiss {
+                            desired_evidence_ids: mids.to_vec(),
+                            retrieval_ms: t_ret.elapsed().as_secs_f64() * 1000.0,
+                            page_resolution_ms: 0.0,
+                            reason: format!(
+                                "multimodal evidence memory_id={mid} is inactive, superseded, or unauthorized"
+                            ),
+                        });
+                }
+                revs.push(crate::memory_page::OrderedRevision {
+                    memory_id: rec.id,
+                    revision_id: rec.id,
+                    lineage_id: rec.origin_lineage_id,
+                    content_hash: crate::memory_page::sha256_bytes_hex(rec.content.as_bytes()),
+                    valid_from_ts: rec.valid_from_ts,
+                    valid_to_ts: rec.valid_to_ts,
+                    repo_id: rec.repo_id,
+                });
+            }
+            Some(revs)
+        } else if expected_media_digest.is_some() {
+            None
+        } else {
+            let hits = self.retrieve_active_multimodal_revisions(
+                question,
+                snap.snapshot(),
+                frozen_read_ts,
+            )?;
+            if hits.is_empty() {
+                if let Some(ref target) = explicit_target {
+                    return Err(MindfallError::Validation(format!(
+                        "explicit --kv-page '{target}' cannot be restored: no active multimodal_evidence hits matched query"
+                    )));
+                }
+                return Ok(MultimodalHybridTurnOutcome::CacheMiss {
+                    desired_evidence_ids: Vec::new(),
+                    retrieval_ms: t_ret.elapsed().as_secs_f64() * 1000.0,
+                    page_resolution_ms: 0.0,
+                    reason: "no active multimodal_evidence hits matched query".into(),
+                });
+            }
+            // Match the top-ranked active multimodal evidence record deterministically so a
+            // superseded/changed winning image never falls through to an unrelated image.
+            Some(vec![hits[0].clone()])
+        };
+        let retrieval_ms = t_ret.elapsed().as_secs_f64() * 1000.0;
+        let desired_evidence_ids: Vec<i64> = target_revisions
+            .as_ref()
+            .map(|revs| revs.iter().map(|r| r.memory_id).collect())
+            .unwrap_or_default();
+
+        let sys_sha = crate::memory_page::sha256_bytes_hex(
+            contract.system_prompt.as_deref().unwrap_or("").as_bytes(),
+        );
+        let expected_adapter = self.expected_hybrid_adapter_fp()?;
+        let tenant = format!("mf_t{}", self.config.tenant_id);
+        let t_res = std::time::Instant::now();
+        let (cand_counts, matched, eff_cap, eff_tok_ceiling) = self
+            .select_multimodal_hybrid_page_manifest_candidates(
+                family,
+                target_revisions.as_deref(),
+                expected_media_digest,
+                mmproj_fingerprint,
+                &sys_sha,
+                &page_store,
+            )?;
+        if matched.is_empty() {
+            if let Some(ref target) = explicit_target {
+                return Err(MindfallError::Validation(format!(
+                    "explicit --kv-page '{target}' did not match multimodal catalog selection"
+                )));
+            }
+            return Ok(MultimodalHybridTurnOutcome::CacheMiss {
+                desired_evidence_ids,
+                retrieval_ms,
+                page_resolution_ms: t_res.elapsed().as_secs_f64() * 1000.0,
+                reason: "no eligible MHSP v3 page matched catalog selection".into(),
+            });
+        }
+
+        let _active_turn_guard = self.async_page_compiler.as_ref().map(|s| s.enter_turn());
+        let explicit_target = explicit_target.is_some();
+        let mut resolved: Option<(String, String, Vec<i64>, f64)> = None;
+        for (cand_ref, cand_manifest) in matched {
+            if let Some(key) = self.config.page_hmac_key.as_ref().map(|k| k.as_bytes()) {
+                if let Err(err) = cand_manifest.verify_hmac(key) {
+                    if explicit_target {
+                        return Err(err);
+                    }
+                    continue;
+                }
+            }
+            if let Err(err) = self.authorize_multimodal_hybrid_manifest(
+                &cand_ref,
+                &cand_manifest,
+                snap.snapshot(),
+                frozen_read_ts,
+            ) {
+                if explicit_target {
+                    return Err(err);
+                }
+                continue;
+            }
+            let page_adapter = match cand_manifest.adapter_fingerprint.as_deref() {
+                Some(fp) => hex_decode_32(fp).ok_or_else(|| {
+                    MindfallError::Validation(format!(
+                        "hybrid page {cand_ref} adapter_fingerprint is not a 64-character hex SHA-256"
+                    ))
+                })?,
+                None => [0u8; HYBRID_FINGERPRINT_BYTES],
+            };
+            if page_adapter != expected_adapter {
+                if explicit_target {
+                    return Err(MindfallError::Authorization(format!(
+                        "hybrid page {cand_ref} adapter_fingerprint does not match the loaded adapter"
+                    )));
+                }
+                continue;
+            }
+            let Some(cand_media_digest) = cand_manifest.media_digest.clone() else {
+                continue;
+            };
+            self.backend
+                .set_expected_hybrid_adapter_fingerprint(Some(expected_adapter));
+
+            if self.backend.keep_hybrid_resident() {
+                let cand_manifest_digest: [u8; 32] = {
+                    let raw_man = serde_json::to_vec(&cand_manifest)?;
+                    let h = sha256_bytes(&raw_man);
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&h);
+                    arr
+                };
+                let probed = self.backend.probe_resident_hybrid_state(
+                    family,
+                    &cand_ref,
+                    &cand_manifest_digest,
+                    &tenant,
+                    None,
+                )?;
+                if let Some(HybridLoadOutcome::Stored { n_pos }) = probed {
+                    if (n_pos as usize) > eff_tok_ceiling {
+                        self.backend.clear_hybrid_state();
+                        return Err(MindfallError::Validation(format!(
+                            "loaded MHSP v3 page {cand_ref} n_pos {n_pos} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}"
+                        )));
+                    }
+                    let res_ms = t_res.elapsed().as_secs_f64() * 1000.0;
+                    let ev_ids = cand_manifest
+                        .ordered_revisions
+                        .iter()
+                        .map(|r| r.memory_id)
+                        .collect();
+                    resolved = Some((cand_ref, cand_media_digest, ev_ids, res_ms));
+                    break;
+                }
+            }
+
+            let Some(selection) = self.load_verified_hybrid_selection_with_caps(
+                family,
+                cand_ref,
+                cand_counts,
+                &page_store,
+                eff_cap,
+                eff_tok_ceiling,
+                explicit_target,
+            )?
+            else {
+                continue;
+            };
+            if let Err(err) = self.authorize_multimodal_hybrid_manifest(
+                &selection.page_ref,
+                &selection.manifest,
+                snap.snapshot(),
+                frozen_read_ts,
+            ) {
+                if explicit_target {
+                    return Err(err);
+                }
+                continue;
+            }
+            let verified_media_digest =
+                selection.manifest.media_digest.clone().ok_or_else(|| {
+                    MindfallError::Validation(format!(
+                        "verified page {} missing multimodal media_digest",
+                        selection.page_ref
+                    ))
+                })?;
+            let verified_manifest_digest: [u8; 32] = {
+                let raw_man = serde_json::to_vec(&selection.manifest)?;
+                let h = sha256_bytes(&raw_man);
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&h);
+                arr
+            };
+            let res_ms = t_res.elapsed().as_secs_f64() * 1000.0;
+            match self
+                .backend
+                .load_hybrid_state(family, &selection.latent_bytes, &tenant, None)?
+            {
+                HybridLoadOutcome::Stored { n_pos } => {
+                    if (n_pos as usize) > eff_tok_ceiling {
+                        self.backend.clear_hybrid_state();
+                        return Err(MindfallError::Validation(format!(
+                            "loaded MHSP v3 page {} n_pos {n_pos} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}",
+                            selection.page_ref
+                        )));
+                    }
+                    if self.backend.keep_hybrid_resident() {
+                        self.backend.record_resident_hybrid_page(
+                            family,
+                            &selection.page_ref,
+                            &verified_manifest_digest,
+                            &tenant,
+                        );
+                    }
+                }
+                HybridLoadOutcome::CacheFull => {
+                    self.backend.clear_hybrid_state();
+                    return Ok(MultimodalHybridTurnOutcome::CacheMiss {
+                        desired_evidence_ids,
+                        retrieval_ms,
+                        page_resolution_ms: res_ms,
+                        reason: "tripi hybrid cache full (HTTP 507) after resident eviction".into(),
+                    });
+                }
+            }
+            let ev_ids = selection
+                .manifest
+                .ordered_revisions
+                .iter()
+                .map(|r| r.memory_id)
+                .collect();
+            resolved = Some((selection.page_ref, verified_media_digest, ev_ids, res_ms));
+            break;
+        }
+
+        let Some((page_ref, media_digest, selected_evidence_ids, page_resolution_ms)) = resolved
+        else {
+            return Ok(MultimodalHybridTurnOutcome::CacheMiss {
+                desired_evidence_ids,
+                retrieval_ms,
+                page_resolution_ms: t_res.elapsed().as_secs_f64() * 1000.0,
+                reason: "all candidate MHSP v3 pages failed authorization or verification".into(),
+            });
+        };
+
+        let suffix_messages = vec![serde_json::json!({
+            "role": "user",
+            "content": question,
+        })];
+        self.backend.set_tenant_id(tenant.clone());
+        self.backend
+            .stage_multimodal_hybrid_restore(&tenant, suffix_messages, &media_digest)?;
+        let eff_max_tokens = self
+            .backend
+            .effective_max_tokens_per_step()
+            .map(|b| b.min(self.config.max_tokens))
+            .unwrap_or(self.config.max_tokens);
+        self.backend.set_max_tokens_per_step(Some(eff_max_tokens));
+        self.backend.begin_hybrid_generation()?;
+
+        let mut answer = String::new();
+        let mut sampled_steps = 0usize;
+        let mut failure: Option<MindfallError> = None;
+        loop {
+            if sampled_steps >= self.config.max_tokens {
+                break;
+            }
+            match self.backend.sample_next_token() {
+                Ok(Some(token)) => {
+                    let piece = self.backend.detokenize(token)?;
+                    answer.push_str(&piece);
+                    sampled_steps += 1;
+                    if answer.contains("<mem_query") || answer.contains("<mem_load") {
+                        failure = Some(MindfallError::Validation(
+                            "model emitted <mem_query>/<mem_load> during a multimodal hybrid-state turn: failing closed"
+                                .into(),
+                        ));
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        let tokens_generated = self
+            .backend
+            .last_usage()
+            .map(|(_, completion)| completion)
+            .unwrap_or(sampled_steps);
+        let backend_injection_confirmation = match self.backend.confirmed_hybrid_state_restore() {
+            Some(true) => BackendInjectionConfirmation::Confirmed,
+            Some(false) => BackendInjectionConfirmation::Denied,
+            None => BackendInjectionConfirmation::Unknown,
+        };
+        let execution_route =
+            if backend_injection_confirmation == BackendInjectionConfirmation::Confirmed {
+                Some(ExecutionRoute::LatentKvInjection)
+            } else {
+                None
+            };
+        let kv_telemetry = self.backend.last_kv_turn_telemetry().map(|mut t| {
+            t.retrieval_ms = Some(retrieval_ms);
+            t.page_resolution_ms = Some(page_resolution_ms);
+            t
+        });
+        let final_desired = if desired_evidence_ids.is_empty() {
+            selected_evidence_ids.clone()
+        } else {
+            desired_evidence_ids
+        };
+        self.advance_session_hybrid_branch_turn();
+        Ok(MultimodalHybridTurnOutcome::Restored(Box::new(
+            RuntimeTurnOutput {
+                full_transcript: answer.clone(),
+                final_answer: sanitize_final_answer(&answer),
+                events: Vec::new(),
+                tokens_generated,
+                kv_tokens_ingested: 0,
+                final_kv_position: self.backend.kv_position(),
+                verification: None,
+                citation_trie_audit: None,
+                execution_route,
+                recommended_route: None,
+                attribution_audit: None,
+                pipeline_overlap: None,
+                alias_map: BTreeMap::new(),
+                kv_telemetry,
+                kv_attn_sculpt: None,
+                async_page_compile: self.async_page_compiler.as_ref().map(|s| s.telemetry()),
+                backend_injection_confirmation,
+                injected_page_ref: Some(page_ref),
+                injected_page_format: Some(
+                    crate::async_page_compile::CompiledPageFormat::from_hybrid_family(family)
+                        .as_str()
+                        .to_string(),
+                ),
+                desired_evidence_ids: final_desired,
+                selected_evidence_ids,
+                partial_page_hit: false,
+                finish_reason: self
+                    .backend
+                    .last_finish_reason()
+                    .unwrap_or("stop")
+                    .to_string(),
+            },
+        )))
     }
 }
 #[cfg(test)]

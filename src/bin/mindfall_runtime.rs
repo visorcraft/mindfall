@@ -303,7 +303,25 @@ fn print_usage() {
         "  --capture-hybrid-state  Capture, verify, and publish one schema-2 hybrid-state page for --prompt (never generates an answer)"
     );
     println!(
-        "  --hybrid-disk-quant <fp32|int8_g32|bf16>  Disk-only recurrent-state quantization for captured MHSP/CHSP pages (default: fp32 v1; int8_g32/bf16 write v2 and restore FP32 once on load)"
+        "  --capture-multimodal-hybrid-state  Capture, verify, and publish one MHSP v3 multimodal hybrid page for --media-item inputs"
+    );
+    println!(
+        "  --media-item <MEM_ID>:<MIME>:<PATH>  Ordered archived image input for --capture-multimodal-hybrid-state (repeatable, 1..=16)"
+    );
+    println!(
+        "  --multimodal-hybrid-turn  Execute one Arm E multimodal MHSP v3 turn (suffix-only restore) for --prompt/--prompt-file"
+    );
+    println!(
+        "  --media-memory-id <ID>  Explicit archived multimodal_evidence memory_id for --multimodal-hybrid-turn (repeatable)"
+    );
+    println!(
+        "  --media-digest <HEX64>  Optional MHSP v3 canonical media_digest pin for --multimodal-hybrid-turn"
+    );
+    println!(
+        "  --mmproj-fingerprint <HEX64>  Optional 64-hex SHA-256 fingerprint of the multimodal projector GGUF"
+    );
+    println!(
+        "  --hybrid-disk-quant <fp32|int8_g32|bf16>  Disk-only recurrent-state quantization for captured MHSP/CHSP pages (default: fp32 v1; int8_g32/bf16 write v2/v3 natively)"
     );
     println!(
         "  --hybrid-keep-resident  Keep leased hybrid-state pages resident in tripi-server RAM across turns (default: off)"
@@ -703,8 +721,20 @@ struct CliArgs {
     hybrid_prefix_max_bytes: Option<usize>,
     /// `--capture-hybrid-state`: capture + publish one page, never generate an answer.
     capture_hybrid_state: bool,
+    /// `--capture-multimodal-hybrid-state`: capture + publish one `MHSP v3` multimodal page.
+    capture_multimodal_hybrid_state: bool,
+    /// `--media-item <MEM_ID>:<MIME>:<PATH>` entries for multimodal `MHSP v3` capture.
+    media_items: Vec<(i64, String, PathBuf)>,
+    /// `--multimodal-hybrid-turn`: execute one Arm E multimodal `MHSP v3` suffix-only turn.
+    multimodal_hybrid_turn: bool,
+    /// Optional explicit `--media-memory-id` list for `--multimodal-hybrid-turn`.
+    media_memory_ids: Vec<i64>,
+    /// Optional explicit `--media-digest <64-hex>` pin for `--multimodal-hybrid-turn`.
+    media_digest: Option<String>,
+    /// Optional `--mmproj-fingerprint <64-hex>` for multimodal `MHSP v3` capture/selection.
+    mmproj_fingerprint: Option<String>,
     /// `--hybrid-disk-quant`: disk-only recurrent-state storage format (`fp32` v1 default,
-    /// `int8_g32` or `bf16` v2).
+    /// `int8_g32` or `bf16` v2/v3).
     hybrid_disk_recurrent_quant: HybridRecurrentQuant,
     /// `--hybrid-keep-resident`: keep leased hybrid-state pages resident across turns.
     hybrid_keep_resident: bool,
@@ -886,6 +916,12 @@ where
         hybrid_prefix_max_tokens: None,
         hybrid_prefix_max_bytes: None,
         capture_hybrid_state: false,
+        capture_multimodal_hybrid_state: false,
+        media_items: Vec::new(),
+        multimodal_hybrid_turn: false,
+        media_memory_ids: Vec::new(),
+        media_digest: None,
+        mmproj_fingerprint: None,
         hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
         hybrid_keep_resident: false,
         hybrid_text_rag: false,
@@ -1193,6 +1229,76 @@ where
             }
             "--capture-hybrid-state" => {
                 cli.capture_hybrid_state = true;
+            }
+            "--capture-multimodal-hybrid-state" => {
+                cli.capture_multimodal_hybrid_state = true;
+            }
+            "--media-item" => {
+                let raw = args
+                    .next()
+                    .ok_or("--media-item requires <MEMORY_ID>:<MIME>:<IMAGE_PATH>")?;
+                let mut parts = raw.splitn(3, ':');
+                let id_str = parts
+                    .next()
+                    .ok_or("--media-item requires <MEMORY_ID>:<MIME>:<IMAGE_PATH>")?;
+                let mime = parts
+                    .next()
+                    .ok_or("--media-item requires <MEMORY_ID>:<MIME>:<IMAGE_PATH>")?;
+                let path_str = parts
+                    .next()
+                    .ok_or("--media-item requires <MEMORY_ID>:<MIME>:<IMAGE_PATH>")?;
+                let mem_id = id_str
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid memory_id '{id_str}' in --media-item"))?;
+                if mem_id <= 0 {
+                    return Err("--media-item memory_id must be > 0".into());
+                }
+                if mime.trim().is_empty() || path_str.trim().is_empty() {
+                    return Err("--media-item mime and path must be non-empty".into());
+                }
+                cli.media_items
+                    .push((mem_id, mime.trim().to_string(), PathBuf::from(path_str)));
+            }
+            "--multimodal-hybrid-turn" => {
+                cli.multimodal_hybrid_turn = true;
+            }
+            "--media-memory-id" => {
+                let raw = args
+                    .next()
+                    .ok_or("--media-memory-id requires a positive integer memory id")?;
+                let mem_id = raw
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid --media-memory-id '{raw}'"))?;
+                if mem_id <= 0 {
+                    return Err("--media-memory-id must be > 0".into());
+                }
+                cli.media_memory_ids.push(mem_id);
+            }
+            "--media-digest" => {
+                let v = args
+                    .next()
+                    .ok_or("--media-digest requires a 64-character hex SHA-256")?;
+                if v.len() != 64
+                    || !v.bytes().all(|b| b.is_ascii_hexdigit())
+                    || v.bytes().all(|b| b == b'0')
+                {
+                    return Err("--media-digest must be a non-zero 64-character hex SHA-256".into());
+                }
+                cli.media_digest = Some(v.to_ascii_lowercase());
+            }
+            "--mmproj-fingerprint" => {
+                let v = args
+                    .next()
+                    .ok_or("--mmproj-fingerprint requires a 64-character hex SHA-256")?;
+                if v.len() != 64
+                    || !v.bytes().all(|b| b.is_ascii_hexdigit())
+                    || v.bytes().all(|b| b == b'0')
+                {
+                    return Err(
+                        "--mmproj-fingerprint must be a non-zero 64-character hex SHA-256".into(),
+                    );
+                }
+                cli.mmproj_fingerprint = Some(v.to_ascii_lowercase());
             }
             "--hybrid-disk-quant" => {
                 let v = args
@@ -2045,6 +2151,12 @@ where
         if cli.capture_hybrid_state {
             return Err("--capture-hybrid-state cannot be combined with --mcp".into());
         }
+        if cli.capture_multimodal_hybrid_state {
+            return Err("--capture-multimodal-hybrid-state cannot be combined with --mcp".into());
+        }
+        if cli.multimodal_hybrid_turn {
+            return Err("--multimodal-hybrid-turn cannot be combined with --mcp".into());
+        }
         if cli.hybrid_keep_resident {
             return Err("--hybrid-keep-resident cannot be combined with --mcp".into());
         }
@@ -2063,6 +2175,24 @@ where
     }
     if cli.capture_hybrid_state && cli.serve.is_some() {
         return Err("--capture-hybrid-state cannot be combined with --serve".into());
+    }
+    if cli.capture_multimodal_hybrid_state && cli.serve.is_some() {
+        return Err("--capture-multimodal-hybrid-state cannot be combined with --serve".into());
+    }
+    if cli.multimodal_hybrid_turn && cli.serve.is_some() {
+        return Err("--multimodal-hybrid-turn cannot be combined with --serve".into());
+    }
+    if cli.capture_multimodal_hybrid_state && cli.capture_hybrid_state {
+        return Err(
+            "--capture-multimodal-hybrid-state cannot be combined with --capture-hybrid-state"
+                .into(),
+        );
+    }
+    if cli.capture_multimodal_hybrid_state && cli.multimodal_hybrid_turn {
+        return Err(
+            "--capture-multimodal-hybrid-state cannot be combined with --multimodal-hybrid-turn"
+                .into(),
+        );
     }
     let has_sculpt_overrides = kv_rank0_attn_bias_ovr.is_some()
         || kv_rank0_head_ramp_ovr.is_some()
@@ -2261,6 +2391,19 @@ fn inspect_hybrid_pages(
                 entry["tmax"] = serde_json::json!(summary.tmax);
                 entry["prefix_token_sha256"] = serde_json::json!(summary.prefix_token_sha256_hex);
                 entry["ordered_memory_ids"] = serde_json::json!(summary.ordered_memory_ids);
+                if let Some(ext) = summary.multimodal_ext {
+                    if ext.has_media() {
+                        entry["media_digest"] = serde_json::json!(ext.media_digest_hex());
+                        entry["next_image_idx"] = serde_json::json!(ext.next_image_idx);
+                    }
+                    if ext.has_canvas_mrope() {
+                        entry["mrope_delta"] = serde_json::json!(ext.mrope_delta);
+                        entry["mrope_sec"] = serde_json::json!(ext.mrope_sec);
+                    }
+                }
+                if let Some(ref mmproj_fp) = manifest.mmproj_fingerprint {
+                    entry["mmproj_fingerprint"] = serde_json::json!(mmproj_fp);
+                }
                 entry["codec_verified"] = serde_json::json!(true);
                 // Null when no --family-contract was supplied: fingerprints are unverifiable.
                 entry["fingerprint_match"] = match contract {
@@ -5230,6 +5373,195 @@ fn build_proxy_serve_config(
     }
 }
 
+fn stream_sha256_file_hex(path: &std::path::Path) -> mindfall::Result<String> {
+    let mut f = std::fs::File::open(path).map_err(|e| {
+        mindfall::error::MindfallError::Validation(format!(
+            "cannot open --mmproj '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| {
+            mindfall::error::MindfallError::Runtime(format!(
+                "read --mmproj '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn resolve_cli_mmproj_fingerprint(cli: &CliArgs) -> mindfall::Result<Option<String>> {
+    let file_fp = match cli.mmproj.as_deref() {
+        Some(path) => Some(stream_sha256_file_hex(path)?),
+        None => None,
+    };
+    match (cli.mmproj_fingerprint.as_deref(), file_fp) {
+        (Some(explicit), Some(computed)) => {
+            if !explicit.eq_ignore_ascii_case(&computed) {
+                return Err(mindfall::error::MindfallError::Validation(format!(
+                    "--mmproj-fingerprint '{explicit}' disagrees with SHA-256 '{computed}' of --mmproj"
+                )));
+            }
+            Ok(Some(computed))
+        }
+        (Some(explicit), None) => Ok(Some(explicit.to_ascii_lowercase())),
+        (None, Some(computed)) => Ok(Some(computed)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn run_multimodal_hybrid_capture<B: LlamaBackend + 'static>(
+    cli: &CliArgs,
+    rt: &mut MindfallRuntime<B>,
+    kv_page_store: Option<Arc<MemoryPageStore>>,
+) -> mindfall::Result<()> {
+    const MAX_MM_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let Some(path) = cli.family_contract.as_deref() else {
+        return Err(mindfall::error::MindfallError::Validation(
+            "--capture-multimodal-hybrid-state requires --family-contract".into(),
+        ));
+    };
+    let contract = FamilyContract::load(path)?;
+    if contract.max_hybrid_page_bytes == 0 {
+        return Err(mindfall::error::MindfallError::Validation(
+            "--capture-multimodal-hybrid-state requires a serving contract with a non-zero max_hybrid_page_bytes"
+                .into(),
+        ));
+    }
+    let Some(page_store) = kv_page_store else {
+        return Err(mindfall::error::MindfallError::Validation(
+            "--capture-multimodal-hybrid-state requires --kv-page-dir".into(),
+        ));
+    };
+    if cli.media_items.is_empty() {
+        return Err(mindfall::error::MindfallError::Validation(
+            "--capture-multimodal-hybrid-state requires at least one --media-item <MEM_ID>:<MIME>:<PATH>"
+                .into(),
+        ));
+    }
+    let resolved_mmproj_fp = resolve_cli_mmproj_fingerprint(cli)?;
+    let mut images = Vec::with_capacity(cli.media_items.len());
+    for (memory_id, mime_type, img_path) in &cli.media_items {
+        let media_bytes = read_bounded_bytes(img_path, MAX_MM_IMAGE_FILE_BYTES)?;
+        images.push(mindfall::runtime::HybridMultimodalImageInput {
+            memory_id: *memory_id,
+            mime_type: mime_type.clone(),
+            media_bytes,
+        });
+    }
+    let outcome = rt.capture_multimodal_hybrid_page(
+        &images,
+        contract.system_prompt.as_deref(),
+        resolved_mmproj_fp.as_deref(),
+        cli.n_ctx,
+        Some(0),
+        Some(u64::try_from(cli.max_tokens_per_step).unwrap_or(u64::MAX)),
+        None,
+        &page_store,
+        None,
+    )?;
+    let report = match outcome {
+        mindfall::runtime::HybridCaptureOutcome::Published {
+            page_ref,
+            n_pos,
+            ordered_revisions,
+        } => serde_json::json!({
+            "captured": true,
+            "page_ref": page_ref,
+            "n_pos": n_pos,
+            "ordered_revisions": ordered_revisions,
+            "family": contract.family,
+            "format": "mhsp_v3",
+        }),
+        mindfall::runtime::HybridCaptureOutcome::NoHits => serde_json::json!({
+            "captured": false,
+            "reason": "no_authorized_hits",
+            "family": contract.family,
+        }),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn run_multimodal_hybrid_turn<B: LlamaBackend + 'static>(
+    cli: &CliArgs,
+    rt: &mut MindfallRuntime<B>,
+) -> mindfall::Result<()> {
+    let resolved_mmproj_fp = resolve_cli_mmproj_fingerprint(cli)?;
+    let question = if let Some(ref pf) = cli.prompt_file {
+        let bytes = read_bounded_bytes(pf, MAX_BENCH_PROMPT_BYTES)?;
+        String::from_utf8(bytes).map_err(|e| {
+            mindfall::error::MindfallError::Validation(format!(
+                "prompt file {} not UTF-8: {e}",
+                pf.display()
+            ))
+        })?
+    } else {
+        cli.prompt.clone()
+    };
+    let outcome = if cli.media_memory_ids.is_empty() {
+        rt.run_multimodal_turn_with_hybrid_state(
+            &question,
+            cli.media_digest.as_deref(),
+            resolved_mmproj_fp.as_deref(),
+        )?
+    } else {
+        rt.run_multimodal_turn_with_hybrid_state_for_memories(
+            &question,
+            &cli.media_memory_ids,
+            cli.media_digest.as_deref(),
+            resolved_mmproj_fp.as_deref(),
+        )?
+    };
+    let report = match outcome {
+        mindfall::runtime::MultimodalHybridTurnOutcome::Restored(out) => serde_json::json!({
+            "restored": true,
+            "answer": out.final_answer,
+            "injected_page_ref": out.injected_page_ref,
+            "injected_page_format": out.injected_page_format,
+            "tokens_generated": out.tokens_generated,
+            "desired_evidence_ids": out.desired_evidence_ids,
+            "selected_evidence_ids": out.selected_evidence_ids,
+            "finish_reason": out.finish_reason,
+            "kv_telemetry": out.kv_telemetry,
+        }),
+        mindfall::runtime::MultimodalHybridTurnOutcome::CacheMiss {
+            desired_evidence_ids,
+            retrieval_ms,
+            page_resolution_ms,
+            reason,
+        } => serde_json::json!({
+            "restored": false,
+            "cache_miss": true,
+            "desired_evidence_ids": desired_evidence_ids,
+            "retrieval_ms": retrieval_ms,
+            "page_resolution_ms": page_resolution_ms,
+            "reason": reason,
+        }),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    Ok(())
+}
+
 fn dispatch_backend<B: LlamaBackend + 'static>(
     cli: &CliArgs,
     mut rt: MindfallRuntime<B>,
@@ -5238,6 +5570,12 @@ fn dispatch_backend<B: LlamaBackend + 'static>(
 ) -> mindfall::Result<()> {
     if cli.capture_hybrid_state {
         return run_hybrid_capture(cli, &mut rt, kv_page_store);
+    }
+    if cli.capture_multimodal_hybrid_state {
+        return run_multimodal_hybrid_capture(cli, &mut rt, kv_page_store);
+    }
+    if cli.multimodal_hybrid_turn {
+        return run_multimodal_hybrid_turn(cli, &mut rt);
     }
     if let Some(ref bind_addr) = cli.serve {
         return run_http_proxy(bind_addr, rt, proxy_cfg, cli.max_queued_turns);
@@ -7477,6 +7815,7 @@ fn main() {
         hybrid_prefix_max_bytes: cli.hybrid_prefix_max_bytes,
         hybrid_disk_recurrent_quant: cli.hybrid_disk_recurrent_quant,
         hybrid_separator: cli.hybrid_separator.clone(),
+        mmproj_fingerprint: cli.mmproj_fingerprint.clone(),
         hybrid_text_rag: cli.hybrid_text_rag,
         page_hmac_key,
         kv_attn_sculpt: cli.kv_attn_sculpt.clone(),
@@ -9373,6 +9712,89 @@ mod tests {
         )
         .unwrap();
         assert!(!should_auto_discover_repo(&explicit_mcp));
+    }
+
+    #[test]
+    fn parses_suite3_multimodal_hybrid_flags_and_rejects_invalid_combos() {
+        let digest = "ab".repeat(32);
+        let mmproj = "cd".repeat(32);
+        let cap_cli = parse_args_from(
+            [
+                "--capture-multimodal-hybrid-state",
+                "--media-item",
+                "42:image/png:/tmp/sample.png",
+                "--mmproj-fingerprint",
+                &mmproj,
+                "--hybrid-disk-quant",
+                "int8_g32",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(cap_cli.capture_multimodal_hybrid_state);
+        assert_eq!(
+            cap_cli.media_items,
+            vec![(
+                42,
+                "image/png".to_string(),
+                PathBuf::from("/tmp/sample.png")
+            )]
+        );
+        assert_eq!(cap_cli.mmproj_fingerprint.as_deref(), Some(mmproj.as_str()));
+
+        let turn_cli = parse_args_from(
+            [
+                "--multimodal-hybrid-turn",
+                "--media-memory-id",
+                "42",
+                "--media-digest",
+                &digest,
+                "--hybrid-keep-resident",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(turn_cli.multimodal_hybrid_turn);
+        assert_eq!(turn_cli.media_memory_ids, vec![42]);
+        assert_eq!(turn_cli.media_digest.as_deref(), Some(digest.as_str()));
+        assert!(turn_cli.hybrid_keep_resident);
+
+        // Fail-closed invalid flags & combinations:
+        assert!(parse_args_from(
+            ["--media-digest", &"0".repeat(64)]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--mmproj-fingerprint", "short"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--capture-multimodal-hybrid-state", "--mcp"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        assert!(parse_args_from(
+            ["--multimodal-hybrid-turn", "--serve", "127.0.0.1:8080"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        assert!(parse_args_from(
+            [
+                "--capture-multimodal-hybrid-state",
+                "--multimodal-hybrid-turn",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
 
         let explicit_repl = parse_args_from(
             ["--db", "/tmp/explicit.db", "--repl"]
@@ -9490,6 +9912,11 @@ mod tests {
             chunk_layout_unknown: false,
             constituent_memory_ids: Vec::new(),
             captured_token_origin: None,
+            media_digest: None,
+            mrope_delta: None,
+            mrope_sec: None,
+            next_image_idx: None,
+            mmproj_fingerprint: None,
         }
     }
 

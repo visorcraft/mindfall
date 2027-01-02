@@ -118,11 +118,71 @@ pub fn archive_multimodal_evidence(
     let media_sha256 = sha256_bytes_hex(&input.media_bytes);
     let redaction = redact_secrets(&input.transcript_or_ocr);
     let modality_str = input.modality.as_str();
+    let symbol_path = format!("media/{modality_str}/{}", input.media_ref);
+
+    // Check for any existing active multimodal_evidence record with the same
+    // (tenant_id, repo_id, modality, media_ref). Replacing or updating an image
+    // supersedes the prior active memory_id atomically and records a kv_invalidation_outbox
+    // receipt so any MHSP v3 page bound to the prior revision deterministically misses.
+    let existing_rows = store.db().query_for_current_principal(
+        MEMORIES_TABLE,
+        &Query {
+            conditions: vec![
+                Condition::BitmapEq {
+                    column_id: mem_col::TENANT_ID,
+                    value: input.tenant_id.to_be_bytes().to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: mem_col::REPO_ID,
+                    value: input.repo_id.to_be_bytes().to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: mem_col::MEMORY_KIND,
+                    value: b"multimodal_evidence".to_vec(),
+                },
+                Condition::BitmapEq {
+                    column_id: mem_col::STATE,
+                    value: b"active".to_vec(),
+                },
+                Condition::FmContains {
+                    column_id: mem_col::SYMBOL_PATH,
+                    pattern: symbol_path.as_bytes().to_vec(),
+                },
+            ],
+            limit: Some(MAX_MULTIMODAL_SCAN_ROWS),
+            offset: 0,
+        },
+        None,
+    )?;
+    let mut prior_active: Vec<MemoryRecord> = existing_rows
+        .iter()
+        .filter_map(MemoryRecord::from_row)
+        .filter(|r| r.symbol_path == symbol_path)
+        .collect();
+    prior_active.sort_by(|a, b| {
+        b.valid_from_ts
+            .cmp(&a.valid_from_ts)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    let effective_captured_at_ns = match prior_active.first() {
+        Some(prev) => {
+            let min_next_ts = prev.valid_from_ts.checked_add(1).ok_or_else(|| {
+                MindfallError::Validation(format!(
+                    "timestamp overflow superseding multimodal evidence memory {}",
+                    prev.id
+                ))
+            })?;
+            input.captured_at_ns.max(min_next_ts)
+        }
+        None => input.captured_at_ns,
+    };
+
     let header = format!(
         "modality={modality_str} media_ref={} media_sha256={media_sha256} media_bytes={} captured_at_ns={} source_revision={} redactions={}",
         input.media_ref,
         input.media_bytes.len(),
-        input.captured_at_ns,
+        effective_captured_at_ns,
         input.source_revision,
         redaction.redactions_applied
     );
@@ -138,24 +198,35 @@ pub fn archive_multimodal_evidence(
         .into_iter()
         .next();
     let id = store.try_next_memory_id()?;
+    let origin_lineage_id = prior_active
+        .first()
+        .map(|prev| prev.origin_lineage_id)
+        .unwrap_or(id);
     let rec = MemoryInput {
         id,
         tenant_id: input.tenant_id,
         repo_id: input.repo_id,
         state: "active".to_string(),
         memory_kind: "multimodal_evidence".to_string(),
-        origin_lineage_id: id,
-        symbol_path: format!("media/{modality_str}/{}", input.media_ref),
+        origin_lineage_id,
+        symbol_path,
         sparse_terms: encode_boosted_sparse_terms(&content, 2.5),
         content,
         dense_vec: vec,
-        valid_from_ts: input.captured_at_ns,
+        valid_from_ts: effective_captured_at_ns,
         valid_to_ts: VALID_OPEN_END,
-        ingested_at: input.captured_at_ns,
+        ingested_at: effective_captured_at_ns,
         superseded_by: None,
         trust_ring: Default::default(),
     };
-    store.insert_memory(&rec)?;
+    if let Some(prev) = prior_active.first() {
+        store.supersede_memory(prev.id, &rec, effective_captured_at_ns)?;
+        for dup in prior_active.iter().skip(1) {
+            store.retire_memory(dup.id, effective_captured_at_ns)?;
+        }
+    } else {
+        store.insert_memory(&rec)?;
+    }
 
     Ok(MultimodalEvidenceRecord {
         memory_id: id,
@@ -163,7 +234,7 @@ pub fn archive_multimodal_evidence(
         media_ref: input.media_ref.clone(),
         media_sha256,
         media_bytes_len: input.media_bytes.len(),
-        captured_at_ns: input.captured_at_ns,
+        captured_at_ns: effective_captured_at_ns,
         redacted_text: redaction.redacted_text,
         redactions_applied: redaction.redactions_applied,
     })
@@ -174,6 +245,37 @@ fn parse_header_val<'a>(header: &'a str, key: &str) -> Option<&'a str> {
     header
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix(&prefix))
+}
+
+/// Parse a stored `multimodal_evidence` [`MemoryRecord`] into its structured metadata and
+/// redacted OCR/caption body. Returns `None` for non-multimodal or malformed records.
+pub fn parse_multimodal_evidence_record(rec: &MemoryRecord) -> Option<MultimodalEvidenceRecord> {
+    if rec.memory_kind != "multimodal_evidence" {
+        return None;
+    }
+    let (header, body) = rec.content.split_once('\n').unwrap_or((&rec.content, ""));
+    let modality = MediaModality::parse(parse_header_val(header, "modality")?)?;
+    let media_ref = parse_header_val(header, "media_ref")?.to_string();
+    let media_sha256 = parse_header_val(header, "media_sha256")?.to_string();
+    let media_bytes_len: usize = parse_header_val(header, "media_bytes")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let captured_at_ns: i64 = parse_header_val(header, "captured_at_ns")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(rec.valid_from_ts);
+    let redactions_applied: usize = parse_header_val(header, "redactions")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Some(MultimodalEvidenceRecord {
+        memory_id: rec.id,
+        modality,
+        media_ref,
+        media_sha256,
+        media_bytes_len,
+        captured_at_ns,
+        redacted_text: body.to_string(),
+        redactions_applied,
+    })
 }
 
 /// Query scoped multimodal evidence optionally filtered by `modality` and `as_of_ts` (P6.6).

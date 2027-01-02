@@ -139,6 +139,9 @@ pub struct FamilyContract {
     pub model_fingerprint: String,
     /// Census tokenizer SHA-256 fingerprint.
     pub tokenizer_fingerprint: String,
+    /// Optional full 64-hex SHA-256 fingerprint of the multimodal projector GGUF (`mmproj`).
+    #[serde(default)]
+    pub mmproj_fingerprint: Option<String>,
     /// Existing TriPi fast `model_fp`.
     pub tripi_model_fp: String,
     /// Measured hybrid page size; stays `0` until the census records it.
@@ -302,6 +305,17 @@ impl FamilyContract {
             if per_tok == 0 {
                 return Err(MindfallError::Validation(
                     "family contract field 'hybrid_expanded_bytes_per_token' must be > 0".into(),
+                ));
+            }
+        }
+        if let Some(ref mmproj_fp) = self.mmproj_fingerprint {
+            let valid = mmproj_fp.len() == 64
+                && mmproj_fp.bytes().all(|b| b.is_ascii_hexdigit())
+                && !mmproj_fp.bytes().all(|b| b == b'0');
+            if !valid {
+                return Err(MindfallError::Validation(
+                    "family contract field 'mmproj_fingerprint' must be a non-zero 64-character hex SHA-256"
+                        .into(),
                 ));
             }
         }

@@ -654,6 +654,11 @@ impl CompiledPageArtifact {
             chunk_layout_unknown: false,
             constituent_memory_ids,
             captured_token_origin: Some(0),
+            media_digest: None,
+            mrope_delta: None,
+            mrope_sec: None,
+            next_image_idx: None,
+            mmproj_fingerprint: None,
         };
         if let Some(key) = hmac_key {
             manifest.sign_hmac(key.as_bytes())?;
@@ -864,6 +869,23 @@ impl CompiledPageArtifact {
             .clone()
             .unwrap_or_else(|| "\n\n".to_string());
 
+        let mm_ext = if family == HybridFamily::Qwen4
+            && env.version == crate::hybrid_state_page::HYBRID_STATE_PAGE_VERSION_V3
+        {
+            crate::qwen4_state_page::Qwen4StatePage::decode(&hybrid_bytes)?.multimodal_ext
+        } else {
+            None
+        };
+        let (media_digest, mrope_delta, mrope_sec, next_image_idx) = match mm_ext {
+            Some(ext) => (
+                ext.has_media().then(|| ext.media_digest_hex()),
+                ext.has_canvas_mrope().then_some(ext.mrope_delta),
+                ext.has_canvas_mrope().then_some(ext.mrope_sec),
+                ext.has_media().then_some(ext.next_image_idx),
+            ),
+            None => (None, None, None, None),
+        };
+
         let mut manifest = MemoryPageManifest {
             memory_id: first_rev.memory_id,
             revision_id: first_rev.revision_id,
@@ -906,6 +928,11 @@ impl CompiledPageArtifact {
             chunk_layout_unknown: false,
             constituent_memory_ids: Vec::new(),
             captured_token_origin: None,
+            media_digest,
+            mrope_delta,
+            mrope_sec,
+            next_image_idx,
+            mmproj_fingerprint: None,
         };
         manifest.validate_composite_schema()?;
         verify_manifest_and_hybrid_blob(&manifest, &hybrid_bytes)?;
@@ -4125,6 +4152,11 @@ fn manifests_share_immutable_identity(
         && existing.n_pos == candidate.n_pos
         && existing.tmax == candidate.tmax
         && existing.captured_token_origin == candidate.captured_token_origin
+        && existing.media_digest == candidate.media_digest
+        && existing.mrope_delta == candidate.mrope_delta
+        && existing.mrope_sec == candidate.mrope_sec
+        && existing.next_image_idx == candidate.next_image_idx
+        && existing.mmproj_fingerprint == candidate.mmproj_fingerprint
         && existing.prefix_token_sha256 == candidate.prefix_token_sha256
         && existing.ordered_revisions == candidate.ordered_revisions
         && existing.constituent_memory_ids == candidate.constituent_memory_ids

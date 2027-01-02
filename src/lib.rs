@@ -181,8 +181,8 @@ pub use multi_vec::{
     LabeledVector, MultiVectorDoc, MultiVectorEvalSummary, MultiVectorQuery, VectorViewKind,
 };
 pub use multimodal_evidence::{
-    archive_multimodal_evidence, query_multimodal_evidence, MediaModality, MultimodalEvidenceInput,
-    MultimodalEvidenceRecord,
+    archive_multimodal_evidence, parse_multimodal_evidence_record, query_multimodal_evidence,
+    MediaModality, MultimodalEvidenceInput, MultimodalEvidenceRecord,
 };
 pub use page_lifecycle::{
     validate_header_before_map, ManagedMemoryPage, PageLeaseHandle, PageSecurityHeader, PageState,
@@ -213,9 +213,10 @@ pub use retrieval::{
 };
 pub use runtime::{
     format_turn_provenance, BackendInjectionConfirmation, HashEmbeddingProvider,
-    KvAttnSculptTurnReport, KvTurnTelemetry, LlamaBackend, LlamaServerConfig, LlamaToken,
-    MindfallRuntime, RuntimeConfig, RuntimeTurnOutput, ScriptedLlamaBackend, TriPiBackend,
-    TriPiConfig, TriPiContinuationMode, TriPiMode, TriPiServerEndpoint,
+    HybridMultimodalCaptureRequest, HybridMultimodalImageInput, KvAttnSculptTurnReport,
+    KvTurnTelemetry, LlamaBackend, LlamaServerConfig, LlamaToken, MindfallRuntime,
+    MultimodalHybridTurnOutcome, RuntimeConfig, RuntimeTurnOutput, ScriptedLlamaBackend,
+    TriPiBackend, TriPiConfig, TriPiContinuationMode, TriPiMode, TriPiServerEndpoint,
 };
 pub use scip::{
     decode_scip_index, encode_scip_index, import_scip_bytes, import_scip_file, import_scip_index,

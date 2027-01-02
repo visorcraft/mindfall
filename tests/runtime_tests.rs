@@ -8682,6 +8682,7 @@ fn s3_mhsp_page(n_pos: u32, tmax: u32) -> Vec<u8> {
             [0u8; 32],
             prefix_sha,
         ),
+        multimodal_ext: None,
         layers: vec![
             Qwen4LayerState {
                 row: Qwen4LayerRow {
@@ -9352,7 +9353,8 @@ fn s3_hybrid_v2_disk_quant_compresses_on_disk_and_restores_v1_fp32_on_load() {
         assert_eq!(summary.wire_version, HYBRID_STATE_PAGE_VERSION_V2);
         assert_eq!(summary.recurrent_quant, quant);
 
-        // Turn: reads v2 from disk -> expands ONCE to FP32 v1 wire bytes -> POST /load -> chat -> DELETE.
+        // Turn: reads v2 from disk -> uploads native v2 bytes directly (ZERO client v2->v1 FP32
+        // expansion bloat!) -> POST /load -> chat -> DELETE.
         let out = fx.rt.run_turn_with_hybrid_state(S3_Q).unwrap();
         assert_eq!(out.final_answer.trim(), "restored answer");
 
@@ -9362,27 +9364,33 @@ fn s3_hybrid_v2_disk_quant_compresses_on_disk_and_restores_v1_fp32_on_load() {
             .find(|(f, _, _)| f.contains("/load"))
             .expect("load request")
             .clone();
-        let wire_env = HybridEnvelope::decode(&load_body).expect("valid v1 wire envelope");
+        let wire_env = HybridEnvelope::decode(&load_body).expect("valid v2 wire envelope");
         assert_eq!(
-            wire_env.version, HYBRID_STATE_PAGE_VERSION_V1,
-            "server /load must receive restored FP32 v1 wire bytes (zero low-bit recurrence in decode)"
+            wire_env.version, HYBRID_STATE_PAGE_VERSION_V2,
+            "server /load must receive native v2 wire bytes directly without client FP32 expansion"
         );
+        assert_eq!(wire_env.recurrent_quant().unwrap(), quant);
         assert_eq!(
-            wire_env.recurrent_quant().unwrap(),
-            HybridRecurrentQuant::Fp32
+            load_body, disk_lat,
+            "wire upload bytes must match on-disk v2 bytes verbatim for {route}/{quant:?}"
         );
+        let expanded_v1 = mindfall::memory_page::expand_hybrid_page_to_v1_fp32(&disk_lat).unwrap();
         assert!(
-            disk_lat.len() < load_body.len(),
-            "on-disk v2 ({} B) must be smaller than restored v1 FP32 ({} B) for {route}/{quant:?}",
-            disk_lat.len(),
-            load_body.len()
+            load_body.len() < expanded_v1.len(),
+            "native v2 upload ({} B) must be strictly smaller than expanded FP32 ({} B) for {route}/{quant:?}",
+            load_body.len(),
+            expanded_v1.len()
+        );
+        assert_eq!(
+            HybridEnvelope::decode(&expanded_v1).unwrap().version,
+            HYBRID_STATE_PAGE_VERSION_V1
         );
         let wire_handle = s3_header(&load_head, "x-tripi-hybrid-handle").expect("handle header");
         assert_eq!(
             wire_handle,
             mindfall::runtime::hybrid_page_handle(&load_body)
         );
-        // Verify DELETE targeted the exact restored wire handle.
+        // Verify DELETE targeted the exact native v2 wire handle.
         assert_eq!(
             reqs.iter()
                 .filter(|(f, _, _)| f.contains(&format!("/pages/{wire_handle} ")))
@@ -9719,6 +9727,11 @@ fn s3_authorization_validation_and_security_guards_fail_closed() {
         chunk_layout_unknown: false,
         constituent_memory_ids: Vec::new(),
         captured_token_origin: None,
+        media_digest: None,
+        mrope_delta: None,
+        mrope_sec: None,
+        next_image_idx: None,
+        mmproj_fingerprint: None,
     };
     qwen_dir
         .stage_and_publish(

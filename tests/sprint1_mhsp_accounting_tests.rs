@@ -218,6 +218,7 @@ fn build_page(header: Qwen4Header, rows: Vec<Qwen4LayerRow>, n_pos: u32) -> Qwen
             fp(3),
             prefix_sha,
         ),
+        multimodal_ext: None,
         ple_conv: vec![0.0; header.ple_conv_elements().expect("ple_el")],
         tok_hist,
         last_h_nextn: vec![0.0; header.nextn_elements().expect("nextn_el")],
@@ -1608,6 +1609,7 @@ fn canonical_chsp_and_mhsp_wire_interoperability_across_all_quant_families() {
                 fp(3),
                 prefix_sha,
             ),
+            multimodal_ext: None,
             layers: vec![
                 Qwen4LayerState {
                     row: Qwen4LayerRow {

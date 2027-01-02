@@ -14,8 +14,12 @@ pub const MHSP_MAGIC: [u8; 4] = *b"MHSP";
 pub const HYBRID_STATE_PAGE_VERSION_V1: u16 = 1;
 /// Wire version 2 (disk-only quantized recurrent state, restored to FP32 once on load).
 pub const HYBRID_STATE_PAGE_VERSION_V2: u16 = 2;
+/// Wire version 3 (self-describing `MHSP` v3 multimodal hybrid-state page, 272-byte header).
+pub const HYBRID_STATE_PAGE_VERSION_V3: u16 = 3;
 /// Canonical v1 wire version constant kept for backwards compatibility.
 pub const HYBRID_STATE_PAGE_VERSION: u16 = HYBRID_STATE_PAGE_VERSION_V1;
+/// Fixed header byte size of an `MHSP` v3 page (`152` envelope + `76` family header + `44` multimodal ext).
+pub const HYBRID_MHSP_V3_HEADER_BYTES: usize = 272;
 /// Hard ceiling on one hybrid-state page (256 MiB).
 pub const MAX_HYBRID_PAGE_BYTES: usize = 256 * 1024 * 1024;
 
@@ -272,6 +276,33 @@ impl HybridEnvelope {
         }
     }
 
+    /// Build an `MHSP` v3 envelope (`version = 3`, `header_bytes = 272`) with the requested
+    /// recurrent-state storage format (`Fp32`, `Int8Group32`, or `Bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_mhsp_v3_with_quant(
+        n_pos: u32,
+        tmax: u32,
+        model_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        tokenizer_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        adapter_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        prefix_token_sha256: [u8; HYBRID_FINGERPRINT_BYTES],
+        recurrent_quant: HybridRecurrentQuant,
+    ) -> Self {
+        Self {
+            magic: MHSP_MAGIC,
+            version: HYBRID_STATE_PAGE_VERSION_V3,
+            flags: recurrent_quant.wire_flags(),
+            header_bytes: HYBRID_MHSP_V3_HEADER_BYTES as u32,
+            payload_bytes: 0,
+            n_pos,
+            tmax,
+            model_fingerprint,
+            tokenizer_fingerprint,
+            adapter_fingerprint,
+            prefix_token_sha256,
+        }
+    }
+
     /// Owning family of this envelope.
     pub fn family(&self) -> Result<HybridFamily> {
         HybridFamily::from_magic(&self.magic).ok_or_else(|| {
@@ -289,13 +320,14 @@ impl HybridEnvelope {
 
     /// Resolve the validated recurrent-state quantization layout from `(version, flags)`.
     pub fn recurrent_quant(&self) -> Result<HybridRecurrentQuant> {
-        if self.enable_thinking() {
-            return Err(MindfallError::Validation(
-                "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
-            ));
-        }
+        let family = self.family()?;
         match self.version {
             HYBRID_STATE_PAGE_VERSION_V1 => {
+                if self.enable_thinking() {
+                    return Err(MindfallError::Validation(
+                        "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
+                    ));
+                }
                 if self.flags != 0 {
                     return Err(MindfallError::Validation(format!(
                         "hybrid-state page reserved flag bits must be zero (flags=0x{:04x})",
@@ -305,6 +337,11 @@ impl HybridEnvelope {
                 Ok(HybridRecurrentQuant::Fp32)
             }
             HYBRID_STATE_PAGE_VERSION_V2 => {
+                if self.enable_thinking() {
+                    return Err(MindfallError::Validation(
+                        "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
+                    ));
+                }
                 if self.flags & !(FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK) != 0 {
                     return Err(MindfallError::Validation(format!(
                         "hybrid-state v2 page reserved flag bits must be zero (flags=0x{:04x})",
@@ -316,6 +353,32 @@ impl HybridEnvelope {
                     HYBRID_FLAG_RECURRENT_QUANT_BF16 => Ok(HybridRecurrentQuant::Bf16),
                     other => Err(MindfallError::Validation(format!(
                         "hybrid-state v2 page requires a valid recurrent quantization flag (got 0x{other:04x})"
+                    ))),
+                }
+            }
+            HYBRID_STATE_PAGE_VERSION_V3 => {
+                if family != HybridFamily::Qwen4 {
+                    return Err(MindfallError::Validation(
+                        "hybrid-state page version 3 is only supported for MHSP (Qwen4)".into(),
+                    ));
+                }
+                if self.enable_thinking() {
+                    return Err(MindfallError::Validation(
+                        "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
+                    ));
+                }
+                if self.flags & !(FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK) != 0 {
+                    return Err(MindfallError::Validation(format!(
+                        "hybrid-state v3 page reserved flag bits must be zero (flags=0x{:04x})",
+                        self.flags
+                    )));
+                }
+                match self.flags & HYBRID_FLAG_RECURRENT_QUANT_MASK {
+                    0 => Ok(HybridRecurrentQuant::Fp32),
+                    HYBRID_FLAG_RECURRENT_QUANT_INT8_G32 => Ok(HybridRecurrentQuant::Int8Group32),
+                    HYBRID_FLAG_RECURRENT_QUANT_BF16 => Ok(HybridRecurrentQuant::Bf16),
+                    other => Err(MindfallError::Validation(format!(
+                        "hybrid-state v3 page has invalid recurrent quantization flag (got 0x{other:04x})"
                     ))),
                 }
             }
@@ -336,13 +399,26 @@ impl HybridEnvelope {
 
     /// Validate every envelope invariant that does not need the family header.
     pub fn validate(&self) -> Result<()> {
-        self.family()?;
+        let family = self.family()?;
         self.recurrent_quant()?;
         if (self.header_bytes as usize) < HYBRID_ENVELOPE_BYTES {
             return Err(MindfallError::Validation(format!(
                 "hybrid-state header_bytes {} is smaller than the {} byte envelope",
                 self.header_bytes, HYBRID_ENVELOPE_BYTES
             )));
+        }
+        if self.version == HYBRID_STATE_PAGE_VERSION_V3 {
+            if family != HybridFamily::Qwen4 {
+                return Err(MindfallError::Validation(
+                    "hybrid-state page version 3 is only supported for MHSP (Qwen4)".into(),
+                ));
+            }
+            if (self.header_bytes as usize) != HYBRID_MHSP_V3_HEADER_BYTES {
+                return Err(MindfallError::Validation(format!(
+                    "MHSP v3 header_bytes must be {HYBRID_MHSP_V3_HEADER_BYTES} (got {})",
+                    self.header_bytes
+                )));
+            }
         }
         if self.n_pos == 0 {
             return Err(MindfallError::Validation(
@@ -987,7 +1063,8 @@ mod tests {
             }
         }
 
-        // v2 with flags==0, thinking bit set, unknown quant code, reserved bit, or version 3 fail closed.
+        // v2 with flags==0, thinking bit set, unknown quant code, reserved bit, v3 with wrong header_bytes,
+        // or unsupported version 4 all fail closed.
         for (ver, flags) in [
             (2u16, 0x0000u16),
             (2, 0x0001),
@@ -996,6 +1073,7 @@ mod tests {
             (2, 0x0012),
             (1, HYBRID_FLAG_RECURRENT_QUANT_INT8_G32),
             (3, HYBRID_FLAG_RECURRENT_QUANT_INT8_G32),
+            (4, HYBRID_FLAG_RECURRENT_QUANT_INT8_G32),
         ] {
             let mut env = envelope(HybridFamily::Qwen4);
             env.version = ver;
@@ -1003,6 +1081,55 @@ mod tests {
             assert!(
                 env.validate().is_err(),
                 "version={ver} flags=0x{flags:04x} must fail closed"
+            );
+        }
+
+        // Valid MHSP v3 envelope accepts FP32 (0x0000), Int8Group32 (0x0002), and Bf16 (0x0004)
+        // with header_bytes == 272, and rejects CHSP v3, thinking bit, reserved bits, or bad quant codes.
+        for quant in [
+            HybridRecurrentQuant::Fp32,
+            HybridRecurrentQuant::Int8Group32,
+            HybridRecurrentQuant::Bf16,
+        ] {
+            let mut env =
+                HybridEnvelope::new_mhsp_v3_with_quant(73, 4096, fp(1), fp(2), fp(3), fp(4), quant);
+            env.payload_bytes = 4;
+            let mut bytes = Vec::new();
+            env.encode_into(&mut bytes).expect("encode v3 envelope");
+            bytes.extend_from_slice(
+                &[0u8; (HYBRID_MHSP_V3_HEADER_BYTES - HYBRID_ENVELOPE_BYTES) + 4],
+            );
+            let decoded = HybridEnvelope::decode(&bytes).expect("decode v3 envelope");
+            assert_eq!(decoded, env);
+            assert_eq!(decoded.version, HYBRID_STATE_PAGE_VERSION_V3);
+            assert_eq!(decoded.header_bytes as usize, HYBRID_MHSP_V3_HEADER_BYTES);
+            assert_eq!(decoded.recurrent_quant().expect("quant"), quant);
+        }
+        let mut chsp_v3 = HybridEnvelope::new_mhsp_v3_with_quant(
+            73,
+            4096,
+            fp(1),
+            fp(2),
+            fp(3),
+            fp(4),
+            HybridRecurrentQuant::Fp32,
+        );
+        chsp_v3.magic = CHSP_MAGIC;
+        assert!(chsp_v3.validate().is_err(), "CHSP v3 must fail closed");
+        for bad_flags in [0x0001u16, 0x0003, 0x0006, 0x0008, 0x0010, 0x0012] {
+            let mut bad_v3 = HybridEnvelope::new_mhsp_v3_with_quant(
+                73,
+                4096,
+                fp(1),
+                fp(2),
+                fp(3),
+                fp(4),
+                HybridRecurrentQuant::Fp32,
+            );
+            bad_v3.flags = bad_flags;
+            assert!(
+                bad_v3.validate().is_err(),
+                "MHSP v3 flags=0x{bad_flags:04x} must fail closed"
             );
         }
 
