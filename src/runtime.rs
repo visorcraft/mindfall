@@ -2646,7 +2646,9 @@ fn parse_hybrid_budget_geometry_from_health(
             .checked_mul(n_kv_heads)?
             .checked_mul(head_dim)?
             .checked_mul(4)?;
-        let idx_hd = health.get("idx_hd").and_then(|v| v.as_u64()).unwrap_or(128);
+        // Require explicit `idx_hd` (note `0` is valid for non-indexer Qwen3.5/MiniCPM-V-4.7
+        // models) rather than guessing `128`, which would under-bound models with `idx_hd > 128`.
+        let idx_hd = health.get("idx_hd").and_then(|v| v.as_u64())?;
         // Default omitted `idx_kpool` conservatively to `1` (worst-case pooling density) so
         // models with `idx_kpool = 4` (Qwen4-35B) are never under-bounded.
         let idx_kpool = health
@@ -6983,19 +6985,60 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                         } else {
                             sched.scope_epoch(self.config.tenant_id, target_repo)
                         };
-                        if let Ok(req) =
-                            crate::async_page_compile::AsyncPageCompileRequest::from_evidence_records(
-                                self.config.tenant_id,
-                                target_repo,
-                                req_epoch,
-                                self.config.min_policy_generation.max(1),
-                                &single_repo_records,
-                                self.kv_expected_model_fp.clone(),
-                                self.kv_expected_tokenizer_fp.clone(),
-                                self.kv_expected_adapter_fp.clone(),
-                            )
-                        {
-                            let _ = sched.enqueue(req);
+                        let hybrid_contract_cap = self
+                            .backend
+                            .hybrid_serving_contract()
+                            .map(|c| c.max_hybrid_page_bytes);
+                        let hybrid_family = self.backend.hybrid_state_family();
+                        let hybrid_geom = self
+                            .backend
+                            .hybrid_serving_contract()
+                            .and_then(|c| self.resolve_hybrid_budget_geometry(c))
+                            .or(self.config.hybrid_page_budget_geometry)
+                            .or_else(|| self.backend.hybrid_page_budget_geometry())
+                            .or_else(|| self.backend.discovered_hybrid_page_budget_geometry());
+                        let enforce_hybrid_caps = hybrid_family.is_some()
+                            || hybrid_contract_cap.is_some()
+                            || self.config.max_hybrid_page_bytes.is_some()
+                            || self.config.hybrid_prefix_max_tokens.is_some()
+                            || hybrid_geom.is_some();
+                        let (generic_max_tok, generic_max_bytes, skip_generic_enqueue) =
+                            if enforce_hybrid_caps {
+                                let eff_cap = effective_hybrid_page_byte_cap(
+                                    &self.config,
+                                    hybrid_contract_cap,
+                                );
+                                let eff_tok = effective_hybrid_prefix_token_budget_with_geometry(
+                                    &self.config,
+                                    hybrid_family,
+                                    hybrid_contract_cap,
+                                    hybrid_geom,
+                                );
+                                if eff_tok == 0 {
+                                    (None, None, true)
+                                } else {
+                                    (u32::try_from(eff_tok).ok(), Some(eff_cap as u64), false)
+                                }
+                            } else {
+                                (None, None, false)
+                            };
+                        if !skip_generic_enqueue {
+                            if let Ok(req) =
+                                crate::async_page_compile::AsyncPageCompileRequest::from_evidence_records(
+                                    self.config.tenant_id,
+                                    target_repo,
+                                    req_epoch,
+                                    self.config.min_policy_generation.max(1),
+                                    &single_repo_records,
+                                    self.kv_expected_model_fp.clone(),
+                                    self.kv_expected_tokenizer_fp.clone(),
+                                    self.kv_expected_adapter_fp.clone(),
+                                )
+                                .and_then(|r| r.with_hybrid_max_prefix_tokens(generic_max_tok))
+                                .and_then(|r| r.with_hybrid_max_page_bytes(generic_max_bytes))
+                            {
+                                let _ = sched.enqueue(req);
+                            }
                         }
                     }
                 }
@@ -10353,10 +10396,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         };
 
         let tenant = format!("mf_t{}", self.config.tenant_id);
-        let cap = self
-            .config
-            .max_hybrid_page_bytes
-            .unwrap_or(MAX_HYBRID_PAGE_BYTES);
+        let cap =
+            effective_hybrid_page_byte_cap(&self.config, Some(contract.max_hybrid_page_bytes));
         let expected_adapter = self.expected_hybrid_adapter_fp()?;
         if family == HybridFamily::Cascade && expected_adapter != [0u8; 32] {
             return Err(MindfallError::Validation(
