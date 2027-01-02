@@ -33,13 +33,13 @@ use mindfall::memory_page::{
 use mindfall::model_family::FamilyContract;
 use mindfall::protocol::estimate_model_tokens;
 use mindfall::qwen4_state_page::{
-    compute_mhsp_prefix_token_sha256, estimate_mhsp_page_sizes, Qwen4GdnState, Qwen4Header,
-    Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage,
-    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
-    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+    compute_mhsp_prefix_token_sha256, estimate_mhsp_budget_geometry, estimate_mhsp_page_sizes,
+    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
+    Qwen4StatePage, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV,
+    MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
 };
 use mindfall::runtime::{
-    pack_ordered_hybrid_prefix, pack_ordered_hybrid_prefix_for_family, CapturedHybridPage,
+    pack_ordered_hybrid_prefix, pack_ordered_hybrid_prefix_with_options, CapturedHybridPage,
     HybridCaptureOutcome, HybridCaptureRequest, HybridLoadOutcome, LlamaBackend, LlamaToken,
     MindfallRuntime, RuntimeConfig,
 };
@@ -1287,6 +1287,15 @@ fn make_family_contract(family: HybridFamily) -> FamilyContract {
         HybridFamily::Qwen4 => ("qwen4", "qwen4exp"),
         HybridFamily::Cascade => ("cascade3", "cascade3"),
     };
+    let geom = match family {
+        HybridFamily::Qwen4 => {
+            let (h, rows) = qwen4_35b_geometry(Qwen4KvType::Q8_0, 1, 128);
+            estimate_mhsp_budget_geometry(&h, &rows).unwrap()
+        }
+        HybridFamily::Cascade => cascade_large_geometry(CascadeKvType::Q8_0)
+            .expanded_budget_geometry()
+            .unwrap(),
+    };
     serde_json::from_value(serde_json::json!({
         "family": fam_str,
         "arch": arch_str,
@@ -1301,6 +1310,8 @@ fn make_family_contract(family: HybridFamily) -> FamilyContract {
         "tokenizer_fingerprint": HYBRID_TOK_FP_HEX,
         "tripi_model_fp": HYBRID_MODEL_FP_HEX,
         "max_hybrid_page_bytes": MAX_HYBRID_PAGE_BYTES as u64,
+        "hybrid_fixed_expanded_bytes": geom.fixed_expanded_bytes,
+        "hybrid_expanded_bytes_per_token": geom.expanded_bytes_per_token,
         "renderer_digest": "rd",
         "user_content_verbatim": true,
         "add_special": false,
@@ -1827,8 +1838,9 @@ fn run_hybrid_boundary_for_family(
             ..Default::default()
         };
 
+        let contract = make_family_contract(family);
         let snap = store.begin_turn_snapshot();
-        let packed = pack_ordered_hybrid_prefix_for_family(
+        let packed = pack_ordered_hybrid_prefix_with_options(
             &store,
             &cfg,
             Some(&embedder),
@@ -1839,6 +1851,8 @@ fn run_hybrid_boundary_for_family(
             1_000,
             Some(family),
             Some(MAX_HYBRID_PAGE_BYTES as u64),
+            contract.hybrid_budget_geometry(),
+            None,
         )
         .unwrap()
         .expect("packed prefix should exist");
@@ -2146,8 +2160,9 @@ fn run_large_chunk_256mib_safety(work_root: &Path) -> Vec<LargeChunk256MibCase> 
             ..Default::default()
         };
 
+        let contract = make_family_contract(family);
         let snap = store.begin_turn_snapshot();
-        let packed = pack_ordered_hybrid_prefix_for_family(
+        let packed = pack_ordered_hybrid_prefix_with_options(
             &store,
             &cfg,
             Some(&embedder),
@@ -2158,6 +2173,8 @@ fn run_large_chunk_256mib_safety(work_root: &Path) -> Vec<LargeChunk256MibCase> 
             1_000,
             Some(family),
             Some(MAX_HYBRID_PAGE_BYTES as u64),
+            contract.hybrid_budget_geometry(),
+            None,
         )
         .unwrap()
         .expect("packed prefix should exist");

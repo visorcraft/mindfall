@@ -290,6 +290,14 @@ impl FamilyContract {
             }
         }
 
+        if self.hybrid_fixed_expanded_bytes.is_some()
+            != self.hybrid_expanded_bytes_per_token.is_some()
+        {
+            return Err(MindfallError::Validation(
+                "family contract fields 'hybrid_fixed_expanded_bytes' and 'hybrid_expanded_bytes_per_token' must either both be set or both be omitted"
+                    .into(),
+            ));
+        }
         if let Some(per_tok) = self.hybrid_expanded_bytes_per_token {
             if per_tok == 0 {
                 return Err(MindfallError::Validation(
@@ -297,25 +305,20 @@ impl FamilyContract {
                 ));
             }
         }
-        if self.hybrid_fixed_expanded_bytes.is_some()
-            && self.hybrid_expanded_bytes_per_token.is_none()
-        {
-            return Err(MindfallError::Validation(
-                "family contract field 'hybrid_fixed_expanded_bytes' requires 'hybrid_expanded_bytes_per_token'"
-                    .into(),
-            ));
-        }
 
         Ok(())
     }
 
     /// Optional exact model-geometry budget parameters advertised by this contract.
+    /// Returns `None` unless both `hybrid_fixed_expanded_bytes` and a positive
+    /// `hybrid_expanded_bytes_per_token` are present.
     pub fn hybrid_budget_geometry(
         &self,
     ) -> Option<crate::hybrid_state_page::HybridPageBudgetGeometry> {
+        let fixed = self.hybrid_fixed_expanded_bytes?;
         let per_tok = self.hybrid_expanded_bytes_per_token.filter(|&v| v > 0)?;
         Some(crate::hybrid_state_page::HybridPageBudgetGeometry {
-            fixed_expanded_bytes: self.hybrid_fixed_expanded_bytes.unwrap_or(0),
+            fixed_expanded_bytes: fixed,
             expanded_bytes_per_token: per_tok,
         })
     }

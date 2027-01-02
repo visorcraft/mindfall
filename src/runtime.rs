@@ -771,6 +771,8 @@ pub struct TriPiBackend {
     discovered_supports_literal_hints: Option<bool>,
     discovered_supports_cascade_hybrid_state: Option<bool>,
     discovered_supports_qwen4_hybrid_state: Option<bool>,
+    discovered_hybrid_budget_geometry: Option<HybridPageBudgetGeometry>,
+    explicit_hybrid_budget_geometry: Option<HybridPageBudgetGeometry>,
     family_contract: Option<Arc<FamilyContract>>,
     last_renderer_digest: Option<String>,
     last_prompt_sha256: Option<String>,
@@ -888,6 +890,8 @@ impl TriPiBackend {
             discovered_supports_literal_hints: None,
             discovered_supports_cascade_hybrid_state: None,
             discovered_supports_qwen4_hybrid_state: None,
+            discovered_hybrid_budget_geometry: None,
+            explicit_hybrid_budget_geometry: None,
             family_contract: None,
             last_renderer_digest: None,
             last_prompt_sha256: None,
@@ -1043,6 +1047,20 @@ impl TriPiBackend {
 
     pub fn discovered_supports_qwen4_hybrid_state(&self) -> Option<bool> {
         self.discovered_supports_qwen4_hybrid_state
+    }
+
+    pub fn discovered_hybrid_budget_geometry(&self) -> Option<HybridPageBudgetGeometry> {
+        self.discovered_hybrid_budget_geometry
+    }
+
+    /// Configure an explicit model-geometry budget override on this backend.
+    pub fn with_hybrid_page_budget_geometry(
+        mut self,
+        geometry: HybridPageBudgetGeometry,
+    ) -> Result<Self> {
+        geometry.validate()?;
+        self.explicit_hybrid_budget_geometry = Some(geometry);
+        Ok(self)
     }
 
     pub fn last_renderer_digest(&self) -> Option<&str> {
@@ -1252,6 +1270,9 @@ impl TriPiBackend {
         }
         if self.discovered_supports_qwen4_hybrid_state.is_none() {
             self.discovered_supports_qwen4_hybrid_state = disc.supports_qwen4_hybrid_state;
+        }
+        if self.discovered_hybrid_budget_geometry.is_none() {
+            self.discovered_hybrid_budget_geometry = disc.hybrid_budget_geometry;
         }
     }
 
@@ -2552,6 +2573,7 @@ struct ServerDiscovery {
     supports_literal_hints: Option<bool>,
     supports_cascade_hybrid_state: Option<bool>,
     supports_qwen4_hybrid_state: Option<bool>,
+    hybrid_budget_geometry: Option<HybridPageBudgetGeometry>,
 }
 
 impl ServerDiscovery {
@@ -2572,7 +2594,85 @@ impl ServerDiscovery {
             || self.supports_literal_hints.is_some()
             || self.supports_cascade_hybrid_state.is_some()
             || self.supports_qwen4_hybrid_state.is_some()
+            || self.hybrid_budget_geometry.is_some()
     }
+}
+
+fn parse_hybrid_budget_geometry_from_health(
+    health: &serde_json::Value,
+) -> Option<HybridPageBudgetGeometry> {
+    let explicit_fixed = health
+        .get("hybrid_fixed_expanded_bytes")
+        .and_then(|v| v.as_u64());
+    let explicit_per_tok = health
+        .get("hybrid_expanded_bytes_per_token")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0);
+    if let (Some(fixed_expanded_bytes), Some(expanded_bytes_per_token)) =
+        (explicit_fixed, explicit_per_tok)
+    {
+        return Some(HybridPageBudgetGeometry {
+            fixed_expanded_bytes,
+            expanded_bytes_per_token,
+        });
+    }
+    let n_kv_heads = health
+        .get("n_kv_heads")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)?;
+    let head_dim = health
+        .get("head_dim")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)?;
+    if let Some(n_qsa) = health
+        .get("n_qsa")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+    {
+        let has_mtp = health
+            .get("has_mtp")
+            .and_then(|v| v.as_bool().map(u64::from).or_else(|| v.as_u64()))
+            .unwrap_or(1)
+            .min(1);
+        let kv_layers = n_qsa.checked_add(has_mtp)?;
+        let kv_per_tok = kv_layers
+            .checked_mul(2)?
+            .checked_mul(n_kv_heads)?
+            .checked_mul(head_dim)?
+            .checked_mul(4)?;
+        let idx_hd = health.get("idx_hd").and_then(|v| v.as_u64()).unwrap_or(128);
+        let idx_kpool = health
+            .get("idx_kpool")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .unwrap_or(8);
+        let pool_per_tok = idx_hd.checked_mul(4)?.div_ceil(idx_kpool);
+        let per_tok = kv_per_tok
+            .checked_add(4)?
+            .checked_add(n_qsa.checked_mul(pool_per_tok)?)?;
+        let fixed = explicit_fixed.unwrap_or(QWEN4_DEFAULT_FIXED_EXPANDED_BYTES as u64);
+        return Some(HybridPageBudgetGeometry {
+            fixed_expanded_bytes: fixed,
+            expanded_bytes_per_token: per_tok,
+        });
+    }
+    if let Some(n_attn) = health
+        .get("n_attn")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+    {
+        let per_tok = n_attn
+            .checked_mul(2)?
+            .checked_mul(n_kv_heads)?
+            .checked_mul(head_dim)?
+            .checked_mul(4)?;
+        let fixed = explicit_fixed.unwrap_or(CASCADE_DEFAULT_FIXED_EXPANDED_BYTES as u64);
+        return Some(HybridPageBudgetGeometry {
+            fixed_expanded_bytes: fixed,
+            expanded_bytes_per_token: per_tok,
+        });
+    }
+    None
 }
 
 fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
@@ -2652,6 +2752,7 @@ fn discover_server_info(host: &str, port: u16) -> ServerDiscovery {
         disc.supports_qwen4_hybrid_state = health
             .get("supports_qwen4_hybrid_state")
             .and_then(|v| v.as_bool());
+        disc.hybrid_budget_geometry = parse_hybrid_budget_geometry_from_health(&health);
     }
     if disc.model_id.is_none() {
         if let Some(models) = http_get_json(host, port, "/v1/models") {
@@ -3246,6 +3347,11 @@ impl LlamaBackend for TriPiBackend {
 
     fn hybrid_serving_contract(&self) -> Option<&crate::model_family::FamilyContract> {
         self.family_contract.as_deref()
+    }
+
+    fn hybrid_page_budget_geometry(&self) -> Option<HybridPageBudgetGeometry> {
+        self.explicit_hybrid_budget_geometry
+            .or(self.discovered_hybrid_budget_geometry)
     }
 
     fn set_expected_hybrid_adapter_fingerprint(
@@ -6784,16 +6890,21 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                                     hctx.adapter_fingerprint.clone(),
                                 )
                             {
-                                if let Ok(req) = base_req.with_hybrid_context(
-                                    hctx.family,
-                                    hctx.packed.system_prompt.clone(),
-                                    hctx.packed.system_prompt_sha256.clone(),
-                                    hctx.packed.separator.clone(),
-                                    Some(hctx.packed.question.clone()),
-                                    Some(hctx.packed.question_sha256.clone()),
-                                    Some(hctx.packed.packed_evidence.clone()),
-                                    Some(hctx.tmax),
-                                ) {
+                                if let Ok(req) = base_req
+                                    .with_hybrid_context(
+                                        hctx.family,
+                                        hctx.packed.system_prompt.clone(),
+                                        hctx.packed.system_prompt_sha256.clone(),
+                                        hctx.packed.separator.clone(),
+                                        Some(hctx.packed.question.clone()),
+                                        Some(hctx.packed.question_sha256.clone()),
+                                        Some(hctx.packed.packed_evidence.clone()),
+                                        Some(hctx.tmax),
+                                    )
+                                    .and_then(|r| {
+                                        r.with_hybrid_max_prefix_tokens(hctx.max_prefix_tokens)
+                                    })
+                                {
                                     let _ = sched.enqueue(req);
                                 }
                             }
@@ -6927,6 +7038,7 @@ struct HybridMissCompileContext {
     tokenizer_fingerprint: String,
     adapter_fingerprint: Option<String>,
     tmax: u32,
+    max_prefix_tokens: Option<u32>,
 }
 
 fn ordered_selected_memory_ids(pages: &[crate::memory_page::PreparedKvPage]) -> Vec<i64> {
@@ -7863,6 +7975,10 @@ pub mod llama_ffi {
                 buf.truncate(n_usize);
             }
             Ok(String::from_utf8_lossy(&buf).into_owned())
+        }
+
+        fn exact_model_token_count(&self, text: &str, add_special: bool) -> Option<usize> {
+            self.tokenize(text, add_special).ok().map(|toks| toks.len())
         }
 
         fn ingest_tokens(&mut self, tokens: &[LlamaToken]) -> Result<()> {
@@ -8988,18 +9104,22 @@ fn hybrid_xml_escape_attr(value: &str) -> String {
 /// `RuntimeConfig::hybrid_prefix_limit` nor a higher `RuntimeConfig::default_query_limit` is set.
 pub const DEFAULT_HYBRID_PREFIX_LIMIT: usize = 15;
 
-/// Minimum auto-derived token budget floor when `RuntimeConfig::hybrid_prefix_max_tokens` is
-/// unset so tiny synthetic test contracts (e.g. 4 KiB-8 MiB mock caps) remain packable until
-/// transport-level cap enforcement runs. Explicit `hybrid_prefix_max_tokens` has no floor.
+/// Minimum auto-derived token budget floor applied ONLY when no geometry and no explicit
+/// `RuntimeConfig::hybrid_prefix_max_tokens` override is configured and the effective byte cap
+/// is at least 8 MiB (preserving compatibility with legacy 8 MiB synthetic contracts while never
+/// inflating tiny `< 8 MiB` byte caps or explicit `hybrid_prefix_max_tokens` overrides).
 const AUTO_HYBRID_PREFIX_TOKEN_BUDGET_FLOOR: usize = 256;
+const AUTO_HYBRID_PREFIX_FLOOR_MIN_CAP_BYTES: usize = 8 * 1024 * 1024;
 /// Conservative fixed expanded-FP32 state overhead reserved for Qwen4-35B-class hybrid pages (80 MiB).
 const QWEN4_DEFAULT_FIXED_EXPANDED_BYTES: usize = 80 * 1024 * 1024;
-/// Conservative per-token expanded-FP32 KV budget for Qwen4-class hybrid pages (64 KiB/tok).
-const QWEN4_DEFAULT_EXPANDED_BYTES_PER_TOKEN: usize = 64 * 1024;
+/// Conservative per-token expanded-FP32 KV fallback for Qwen4-class hybrid pages when exact model
+/// geometry is omitted (96 KiB/tok -> covers wide `n_kv_heads = 4` Qwen4 <= 256 MiB).
+const QWEN4_DEFAULT_EXPANDED_BYTES_PER_TOKEN: usize = 96 * 1024;
 /// Conservative fixed expanded-FP32 state overhead reserved for Cascade Mamba-2 hybrid pages (32 MiB).
 const CASCADE_DEFAULT_FIXED_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
-/// Conservative per-token expanded-FP32 KV budget for Cascade-class hybrid pages (128 KiB/tok).
-const CASCADE_DEFAULT_EXPANDED_BYTES_PER_TOKEN: usize = 128 * 1024;
+/// Conservative per-token expanded-FP32 KV fallback for Cascade-class hybrid pages when exact model
+/// geometry is omitted (256 KiB/tok -> covers wide `n_kv_heads = 16` Cascade <= 256 MiB).
+const CASCADE_DEFAULT_EXPANDED_BYTES_PER_TOKEN: usize = 256 * 1024;
 
 /// Resolve the effective chunk retrieval limit for ordered hybrid prefix packing.
 ///
@@ -9067,7 +9187,14 @@ pub fn effective_hybrid_prefix_token_budget_with_geometry(
             ),
         };
         let usable = eff_cap.saturating_sub(fixed);
-        (usable / per_tok).max(AUTO_HYBRID_PREFIX_TOKEN_BUDGET_FLOOR)
+        let raw = usable / per_tok;
+        if eff_cap >= AUTO_HYBRID_PREFIX_FLOOR_MIN_CAP_BYTES
+            && config.hybrid_prefix_max_tokens.is_none()
+        {
+            raw.max(AUTO_HYBRID_PREFIX_TOKEN_BUDGET_FLOOR)
+        } else {
+            raw
+        }
     };
     match config.hybrid_prefix_max_tokens {
         Some(explicit_tokens) => explicit_tokens.min(auto_ceiling),
@@ -9464,6 +9591,16 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         Ok(family)
     }
 
+    fn resolve_hybrid_budget_geometry(
+        &self,
+        contract: &crate::model_family::FamilyContract,
+    ) -> Option<HybridPageBudgetGeometry> {
+        self.config
+            .hybrid_page_budget_geometry
+            .or_else(|| self.backend.hybrid_page_budget_geometry())
+            .or_else(|| contract.hybrid_budget_geometry())
+    }
+
     /// Exact-match candidate selection over the shared page store.
     ///
     /// `question_sha256` is audit metadata only and never blocks reuse.
@@ -9482,6 +9619,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 )
             })?
             .clone();
+        let eff_geometry = self.resolve_hybrid_budget_geometry(&contract);
+        let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
+            &self.config,
+            Some(family),
+            Some(contract.max_hybrid_page_bytes),
+            eff_geometry,
+        );
         // Durable index: atomically merge pending invalidation receipts under the exclusive
         // page-store lock before loading the merged composite index (prevents lost stale marks).
         let pending_memory_ids: Vec<i64> = self
@@ -9594,6 +9738,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     "page {page_ref} enable_thinking {:?} does not match hybrid non-thinking contract",
                     manifest.enable_thinking
                 ))
+            } else if manifest
+                .n_pos
+                .is_some_and(|n_pos| (n_pos as usize) > eff_tok_ceiling)
+            {
+                Some(format!(
+                    "page {page_ref} n_pos {} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}",
+                    manifest.n_pos.unwrap_or(0)
+                ))
             } else if manifest.ordered_revisions.len() != packed.ordered_revisions.len()
                 || !manifest
                     .ordered_revisions
@@ -9625,52 +9777,64 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 .cmp(&a.1.policy_generation)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        let Some((page_ref, _manifest)) = matched.into_iter().next() else {
-            return Ok(None);
-        };
         let hmac_key = self.config.page_hmac_key.as_ref().map(|key| key.as_bytes());
-        let (manifest, raw_bytes, latent) =
-            match page_store.load_verified_for_cartridge(&page_ref, hmac_key) {
-                Ok(v) => v,
-                Err(e) => {
+        for (page_ref, _manifest) in matched {
+            let (manifest, raw_bytes, latent) =
+                match page_store.load_verified_for_cartridge(&page_ref, hmac_key) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(ref sched) = self.async_page_compiler {
+                            sched.invalidate_completed_page_ref(&page_ref);
+                        }
+                        return Err(e);
+                    }
+                };
+            let latent_bytes = match latent {
+                Some(b) => b,
+                None => {
                     if let Some(ref sched) = self.async_page_compiler {
                         sched.invalidate_completed_page_ref(&page_ref);
                     }
-                    return Err(e);
+                    return Err(MindfallError::Validation(format!(
+                        "page {page_ref} is missing its .lat hybrid-state blob"
+                    )));
                 }
             };
-        let latent_bytes = match latent {
-            Some(b) => b,
-            None => {
-                if let Some(ref sched) = self.async_page_compiler {
-                    sched.invalidate_completed_page_ref(&page_ref);
-                }
+            let summary =
+                match crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent_bytes)
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Some(ref sched) = self.async_page_compiler {
+                            sched.invalidate_completed_page_ref(&page_ref);
+                        }
+                        return Err(e);
+                    }
+                };
+            if manifest.hybrid_family() != Some(family) {
                 return Err(MindfallError::Validation(format!(
-                    "page {page_ref} is missing its .lat hybrid-state blob"
+                    "page {page_ref} is not a '{}' hybrid-state page",
+                    family.as_str()
                 )));
             }
-        };
-        if let Err(e) =
-            crate::memory_page::verify_manifest_and_hybrid_blob(&manifest, &latent_bytes)
-        {
-            if let Some(ref sched) = self.async_page_compiler {
-                sched.invalidate_completed_page_ref(&page_ref);
+            if (summary.n_pos as usize) > eff_tok_ceiling {
+                if explicit_target.is_some() {
+                    return Err(MindfallError::Validation(format!(
+                        "page {page_ref} verified n_pos {} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}",
+                        summary.n_pos
+                    )));
+                }
+                continue;
             }
-            return Err(e);
+            return Ok(Some(HybridPageSelection {
+                page_ref,
+                manifest,
+                raw_bytes,
+                latent_bytes,
+                scan: counts,
+            }));
         }
-        if manifest.hybrid_family() != Some(family) {
-            return Err(MindfallError::Validation(format!(
-                "page {page_ref} is not a '{}' hybrid-state page",
-                family.as_str()
-            )));
-        }
-        Ok(Some(HybridPageSelection {
-            page_ref,
-            manifest,
-            raw_bytes,
-            latent_bytes,
-            scan: counts,
-        }))
+        Ok(None)
     }
 
     fn authorize_hybrid_page(
@@ -9822,6 +9986,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         question: &str,
         prev_max_tokens_override: Option<usize>,
     ) -> Result<RuntimeTurnOutput> {
+        self.backend.ensure_capabilities_discovered();
         let family = self.hybrid_turn_family()?;
         let Some(page_store) = self.kv_page_store.clone() else {
             return Err(MindfallError::Validation(
@@ -9845,11 +10010,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let system_prompt = contract.system_prompt.clone();
         let frozen_read_ts = self.next_op_ts();
         let snap = self.store.begin_turn_snapshot();
-        let eff_geometry = self
-            .config
-            .hybrid_page_budget_geometry
-            .or_else(|| self.backend.hybrid_page_budget_geometry())
-            .or_else(|| contract.hybrid_budget_geometry());
+        let eff_geometry = self.resolve_hybrid_budget_geometry(&contract);
+        let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
+            &self.config,
+            Some(family),
+            Some(contract.max_hybrid_page_bytes),
+            eff_geometry,
+        );
         let token_counter = |text: &str| {
             self.backend
                 .exact_model_token_count(text, contract.add_special)
@@ -9895,6 +10062,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 tokenizer_fingerprint: contract.tokenizer_fingerprint.clone(),
                 adapter_fingerprint: adapter_fp,
                 tmax,
+                max_prefix_tokens: u32::try_from(eff_tok_ceiling).ok().filter(|&v| v > 0),
             }
         };
         let Some(selection) = self.select_hybrid_page(family, &packed, &page_store)? else {
@@ -9937,7 +10105,15 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             .backend
             .load_hybrid_state(family, &selection.latent_bytes, &tenant, None)?
         {
-            HybridLoadOutcome::Stored { .. } => {}
+            HybridLoadOutcome::Stored { n_pos } => {
+                if (n_pos as usize) > eff_tok_ceiling {
+                    self.backend.clear_hybrid_state();
+                    return Err(MindfallError::Validation(format!(
+                        "loaded hybrid page {} n_pos {n_pos} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}",
+                        selection.page_ref
+                    )));
+                }
+            }
             HybridLoadOutcome::CacheFull => {
                 drop(_active_turn_guard);
                 self.backend.clear_hybrid_state();
@@ -10101,11 +10277,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         let eff_system_prompt = system_prompt.or(contract.system_prompt.as_deref());
         let frozen_read_ts = self.next_op_ts();
         let snap = self.store.begin_turn_snapshot();
-        let eff_geometry = self
-            .config
-            .hybrid_page_budget_geometry
-            .or_else(|| self.backend.hybrid_page_budget_geometry())
-            .or_else(|| contract.hybrid_budget_geometry());
+        let eff_geometry = self.resolve_hybrid_budget_geometry(&contract);
+        let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
+            &self.config,
+            Some(family),
+            Some(contract.max_hybrid_page_bytes),
+            eff_geometry,
+        );
+        if eff_tok_ceiling == 0 {
+            return Err(MindfallError::Validation(
+                "effective hybrid prefix token ceiling is 0 for configured max_hybrid_page_bytes / model geometry; refusing hybrid capture"
+                    .into(),
+            ));
+        }
         let token_counter = |text: &str| {
             self.backend
                 .exact_model_token_count(text, contract.add_special)
@@ -10159,23 +10343,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 "hybrid capture returned envelope with tmax == 0".into(),
             ));
         }
-        let eff_tok_ceiling = effective_hybrid_prefix_token_budget_with_geometry(
-            &self.config,
-            Some(family),
-            Some(contract.max_hybrid_page_bytes),
-            eff_geometry,
-        );
-        if let Some(explicit_tok_cap) = self.config.hybrid_prefix_max_tokens {
-            let enforced_cap = explicit_tok_cap.min(eff_tok_ceiling);
-            if (page.n_pos as usize) > enforced_cap {
-                return Err(MindfallError::Validation(format!(
-                    "hybrid capture n_pos {} exceeds effective hybrid_prefix_max_tokens ceiling {enforced_cap}",
-                    page.n_pos
-                )));
-            }
-        } else if eff_geometry.is_some() && (page.n_pos as usize) > eff_tok_ceiling {
+        if (page.n_pos as usize) > eff_tok_ceiling {
             return Err(MindfallError::Validation(format!(
-                "hybrid capture n_pos {} exceeds geometry-derived hybrid page token ceiling {eff_tok_ceiling}",
+                "hybrid capture n_pos {} exceeds effective hybrid prefix token ceiling {eff_tok_ceiling}",
                 page.n_pos
             )));
         }
