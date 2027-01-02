@@ -217,6 +217,11 @@ pub trait LlamaBackend: Send {
     fn sample_steps_are_utf8_chars(&self) -> bool {
         false
     }
+    /// Whether the backend still has unread pre-generated tokens buffered in memory
+    /// (used to detect local safety-cap truncation without issuing extra network/CLI fetches).
+    fn has_buffered_tokens(&self) -> bool {
+        false
+    }
     /// Optional turn-level BPE token ceiling installed by `MindfallRuntime` for the active
     /// turn without modifying the caller's `raw_max_tokens_per_step_override()`.
     fn set_turn_token_budget(&mut self, _max_tokens: Option<usize>) {}
@@ -224,6 +229,15 @@ pub trait LlamaBackend: Send {
     /// unset), used to save and restore cleanly across turns and fallbacks.
     fn raw_turn_token_budget(&self) -> Option<usize> {
         None
+    }
+    /// Save the active `(turn_token_budget, baseline)` state so nested or fallback turns
+    /// restore it verbatim (including any outer baseline) on normal exit, error, or unwind.
+    fn turn_token_budget_state(&self) -> (Option<usize>, usize) {
+        (self.raw_turn_token_budget(), 0)
+    }
+    /// Restore a previously saved `(turn_token_budget, baseline)` state verbatim.
+    fn restore_turn_token_budget_state(&mut self, state: (Option<usize>, usize)) {
+        self.set_turn_token_budget(state.0);
     }
     /// Optional effective model context window (tokens) used for aggregate `<mem_result>` budgeting.
     fn effective_context_window(&self) -> Option<usize> {
@@ -882,6 +896,10 @@ pub struct TriPiBackend {
     session_conversation_id: String,
     accum_prompt_tokens: usize,
     accum_completion_tokens: usize,
+    /// Separate budget-accounting counter used to deplete per-turn BPE caps across hops
+    /// even when `usage` is absent (`TriPiMode::Cli` or omitted HTTP `usage`) or reports
+    /// `completion_tokens == 0` alongside non-empty text, keeping `last_usage()` strictly exact.
+    accum_budget_tokens: usize,
     latest_prompt_tokens: Option<usize>,
     latest_completion_tokens: Option<usize>,
     usage_steps: usize,
@@ -893,7 +911,7 @@ pub struct TriPiBackend {
     step_count: usize,
     turn_max_tokens_override: Option<usize>,
     runtime_turn_max_tokens: Option<usize>,
-    runtime_turn_completion_baseline: usize,
+    runtime_turn_budget_baseline: usize,
     pending_mongrel_kv_v2_raw: Option<Arc<Vec<u8>>>,
     pending_mongrel_kv_page_handle: Option<String>,
     pending_mongrel_kv_sha256: Option<String>,
@@ -1041,6 +1059,7 @@ impl TriPiBackend {
             session_conversation_id,
             accum_prompt_tokens: 0,
             accum_completion_tokens: 0,
+            accum_budget_tokens: 0,
             latest_prompt_tokens: None,
             latest_completion_tokens: None,
             usage_steps: 0,
@@ -1052,7 +1071,7 @@ impl TriPiBackend {
             step_count: 0,
             turn_max_tokens_override: None,
             runtime_turn_max_tokens: None,
-            runtime_turn_completion_baseline: 0,
+            runtime_turn_budget_baseline: 0,
             pending_mongrel_kv_v2_raw: None,
             pending_mongrel_kv_page_handle: None,
             pending_mongrel_kv_sha256: None,
@@ -1460,6 +1479,15 @@ impl TriPiBackend {
         }
     }
 
+    fn charge_budget_tokens(&mut self, reported_completion: Option<usize>, text: &str) {
+        let charged = match reported_completion {
+            Some(c) if c > 0 || text.is_empty() => c,
+            _ if text.is_empty() => 0,
+            _ => crate::protocol::estimate_model_tokens(text).max(1),
+        };
+        self.accum_budget_tokens = self.accum_budget_tokens.saturating_add(charged);
+    }
+
     /// Effective BPE `max_tokens` budget for the next upstream generation request.
     ///
     /// - If a per-turn request override (`set_max_tokens_per_step`) is installed, it acts as a
@@ -1468,13 +1496,13 @@ impl TriPiBackend {
     ///   remaining `runtime_turn_max_tokens` turn budget.
     fn effective_request_max_tokens(&self) -> usize {
         let turn_used = self
-            .accum_completion_tokens
-            .saturating_sub(self.runtime_turn_completion_baseline);
+            .accum_budget_tokens
+            .saturating_sub(self.runtime_turn_budget_baseline);
         match (self.turn_max_tokens_override, self.runtime_turn_max_tokens) {
             (Some(ov), Some(turn_cap)) => ov
-                .saturating_sub(self.accum_completion_tokens)
+                .saturating_sub(self.accum_budget_tokens)
                 .min(turn_cap.saturating_sub(turn_used)),
-            (Some(ov), None) => ov.saturating_sub(self.accum_completion_tokens),
+            (Some(ov), None) => ov.saturating_sub(self.accum_budget_tokens),
             (None, Some(turn_cap)) => self
                 .config
                 .max_tokens_per_step
@@ -1525,7 +1553,9 @@ impl TriPiBackend {
                         stderr.trim()
                     )));
                 }
-                Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                self.charge_budget_tokens(None, &text);
+                Ok(text)
             }
             TriPiMode::LlamaServer {
                 host,
@@ -1945,11 +1975,13 @@ impl TriPiBackend {
                     .get("matched_stop")
                     .and_then(|v| v.as_str())
                     .or_else(|| choice.get("stop_reason").and_then(|v| v.as_str()));
-                if finish_reason == "stop" {
-                    Ok(reappend_stripped_control_closing_tag(&text, matched_stop))
+                let out_text = if finish_reason == "stop" {
+                    reappend_stripped_control_closing_tag(&text, matched_stop)
                 } else {
-                    Ok(text)
-                }
+                    text
+                };
+                self.charge_budget_tokens(step_usage.map(|(_, c)| c), &out_text);
+                Ok(out_text)
             }
             TriPiMode::Server {
                 host,
@@ -2529,11 +2561,13 @@ impl TriPiBackend {
                     .get("matched_stop")
                     .and_then(|v| v.as_str())
                     .or_else(|| choice.get("stop_reason").and_then(|v| v.as_str()));
-                if finish_reason == "stop" {
-                    Ok(reappend_stripped_control_closing_tag(&text, matched_stop))
+                let out_text = if finish_reason == "stop" {
+                    reappend_stripped_control_closing_tag(&text, matched_stop)
                 } else {
-                    Ok(text)
-                }
+                    text
+                };
+                self.charge_budget_tokens(step_usage.map(|(_, c)| c), &out_text);
+                Ok(out_text)
             }
         }
     }
@@ -2721,6 +2755,41 @@ fn max_sample_steps_for_backend<B: LlamaBackend>(backend: &B, token_budget: usiz
             .min(MAX_HTTP_RESPONSE_BYTES as usize)
     } else {
         token_budget
+    }
+}
+
+/// Resolve reported generated model tokens for a completed turn:
+/// - Returns `0` when the turn had zero generation step budget.
+/// - Prefers authoritative server `usage.completion_tokens` delta when available (unless a
+///   char-stream server reported `0` tokens for non-empty text).
+/// - For char-stream backends without usable server `usage` (e.g. `TriPiMode::Cli` or HTTP
+///   servers omitting `usage`), estimates model BPE tokens from the drained generated text
+///   instead of reporting raw UTF-8 character counts.
+/// - For real token-by-token backends, returns exact `sampled_steps`.
+fn resolved_tokens_generated<B: LlamaBackend>(
+    backend: &B,
+    max_sample_steps: usize,
+    sampled_steps: usize,
+    prev_completion_tokens: usize,
+    generated_text: &str,
+) -> usize {
+    if max_sample_steps == 0 {
+        return 0;
+    }
+    if let Some((_, completion)) = backend.last_usage() {
+        let delta = completion.saturating_sub(prev_completion_tokens);
+        if delta > 0 || generated_text.is_empty() || !backend.sample_steps_are_utf8_chars() {
+            return delta;
+        }
+    }
+    if backend.sample_steps_are_utf8_chars() {
+        if generated_text.is_empty() {
+            0
+        } else {
+            crate::protocol::estimate_model_tokens(generated_text).max(1)
+        }
+    } else {
+        sampled_steps
     }
 }
 
@@ -3207,7 +3276,8 @@ impl LlamaBackend for TriPiBackend {
         self.discovery_attempted_this_turn = false;
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
-        self.runtime_turn_completion_baseline = 0;
+        self.accum_budget_tokens = 0;
+        self.runtime_turn_budget_baseline = 0;
         self.latest_prompt_tokens = None;
         self.latest_completion_tokens = None;
         self.usage_steps = 0;
@@ -3243,7 +3313,8 @@ impl LlamaBackend for TriPiBackend {
         self.discovery_attempted_this_turn = false;
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
-        self.runtime_turn_completion_baseline = 0;
+        self.accum_budget_tokens = 0;
+        self.runtime_turn_budget_baseline = 0;
         self.latest_prompt_tokens = None;
         self.latest_completion_tokens = None;
         self.usage_steps = 0;
@@ -3295,10 +3366,14 @@ impl LlamaBackend for TriPiBackend {
         true
     }
 
+    fn has_buffered_tokens(&self) -> bool {
+        self.cursor < self.buffer.len()
+    }
+
     fn set_turn_token_budget(&mut self, max_tokens: Option<usize>) {
         self.runtime_turn_max_tokens = max_tokens;
-        self.runtime_turn_completion_baseline = if max_tokens.is_some() {
-            self.accum_completion_tokens
+        self.runtime_turn_budget_baseline = if max_tokens.is_some() {
+            self.accum_budget_tokens
         } else {
             0
         };
@@ -3306,6 +3381,18 @@ impl LlamaBackend for TriPiBackend {
 
     fn raw_turn_token_budget(&self) -> Option<usize> {
         self.runtime_turn_max_tokens
+    }
+
+    fn turn_token_budget_state(&self) -> (Option<usize>, usize) {
+        (
+            self.runtime_turn_max_tokens,
+            self.runtime_turn_budget_baseline,
+        )
+    }
+
+    fn restore_turn_token_budget_state(&mut self, state: (Option<usize>, usize)) {
+        self.runtime_turn_max_tokens = state.0;
+        self.runtime_turn_budget_baseline = state.1;
     }
 
     fn effective_context_window(&self) -> Option<usize> {
@@ -3630,7 +3717,8 @@ impl LlamaBackend for TriPiBackend {
         self.in_mid_turn_continuation = false;
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
-        self.runtime_turn_completion_baseline = 0;
+        self.accum_budget_tokens = 0;
+        self.runtime_turn_budget_baseline = 0;
         self.latest_prompt_tokens = None;
         self.latest_completion_tokens = None;
         self.usage_steps = 0;
@@ -4819,21 +4907,34 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         literal_hints: Option<&[String]>,
         hybrid_miss_ctx: Option<HybridMissCompileContext>,
     ) -> Result<RuntimeTurnOutput> {
-        let prev_turn_token_budget = self.backend.raw_turn_token_budget();
+        struct TurnBackendGuard<'a, B: LlamaBackend> {
+            rt: &'a mut MindfallRuntime<B>,
+            prev_budget_state: (Option<usize>, usize),
+        }
+        impl<B: LlamaBackend> Drop for TurnBackendGuard<'_, B> {
+            fn drop(&mut self) {
+                // Guarantee pending MongrelKV state, literal hints, and prior (budget, baseline)
+                // are restored on EVERY turn exit, including early errors and panics (Codex P1-01).
+                self.rt
+                    .backend
+                    .restore_turn_token_budget_state(self.prev_budget_state);
+                self.rt.backend.clear_pending_mongrel_kv_state();
+            }
+        }
+        let prev_budget_state = self.backend.turn_token_budget_state();
         self.backend
             .set_turn_token_budget(Some(self.config.max_tokens));
-        let res = self.run_turn_with_kv_page_and_hints_inner(
+        let guard = TurnBackendGuard {
+            rt: self,
+            prev_budget_state,
+        };
+        guard.rt.run_turn_with_kv_page_and_hints_inner(
             prompt,
             latent_signals,
             prepared_page,
             literal_hints,
             hybrid_miss_ctx,
-        );
-        // Guarantee pending MongrelKV state, literal hints, and turn token budget are
-        // restored on EVERY turn exit, including early validation/protocol/generation errors (Codex P1-01).
-        self.backend.set_turn_token_budget(prev_turn_token_budget);
-        self.backend.clear_pending_mongrel_kv_state();
-        res
+        )
     }
 
     fn infer_mongrel_kv_scope_from_layer_set(
@@ -6129,6 +6230,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         const MAX_STRICT_WRITE_REFUSALS_PER_TURN: usize = 3;
 
         let mut full_transcript = String::new();
+        let mut generated_text = String::new();
         let mut final_answer = String::new();
         let mut pending = String::new();
         let mut events = Vec::new();
@@ -6154,6 +6256,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             sampled_steps += 1;
             let piece = self.backend.detokenize(tok)?;
             full_transcript.push_str(&piece);
+            generated_text.push_str(&piece);
             pending.push_str(&piece);
 
             match extract_next_control_span(&pending) {
@@ -7083,11 +7186,17 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             None
         };
 
-        let finish_reason = self
-            .backend
-            .last_finish_reason()
-            .unwrap_or("stop")
-            .to_string();
+        let truncated_by_safety_cap = max_sample_steps > 0
+            && sampled_steps >= max_sample_steps
+            && self.backend.has_buffered_tokens();
+        let finish_reason = if truncated_by_safety_cap {
+            "length".to_string()
+        } else {
+            self.backend
+                .last_finish_reason()
+                .unwrap_or("stop")
+                .to_string()
+        };
         self.advance_session_hybrid_branch_turn();
 
         // Release active-turn guard BEFORE enqueueing post-turn async compilation (A1a pattern:
@@ -7365,14 +7474,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         };
 
         // Prefer authoritative server completion token count over char-stream steps when available.
-        let tokens_generated = if max_sample_steps == 0 {
-            0
-        } else {
-            self.backend
-                .last_usage()
-                .map(|(_, completion)| completion.saturating_sub(prev_completion_tokens))
-                .unwrap_or(sampled_steps)
-        };
+        let tokens_generated = resolved_tokens_generated(
+            &self.backend,
+            max_sample_steps,
+            sampled_steps,
+            prev_completion_tokens,
+            &generated_text,
+        );
 
         Ok(RuntimeTurnOutput {
             full_transcript,
@@ -10134,13 +10242,17 @@ impl TriPiBackend {
             .get("message")
             .and_then(|m| m.get("content"))
             .or_else(|| choice.get("text"));
-        match content_val {
-            Some(serde_json::Value::String(s)) => Ok(s.clone()),
-            Some(serde_json::Value::Null) => Ok(String::new()),
-            _ => Err(MindfallError::Runtime(
-                "hybrid-state restore response missing choices[0].message.content".into(),
-            )),
-        }
+        let out_text = match content_val {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Null) => String::new(),
+            _ => {
+                return Err(MindfallError::Runtime(
+                    "hybrid-state restore response missing choices[0].message.content".into(),
+                ))
+            }
+        };
+        self.charge_budget_tokens(step_usage.map(|(_, c)| c), &out_text);
+        Ok(out_text)
     }
 
     fn run_hybrid_text_rag_messages_impl(
@@ -10237,6 +10349,8 @@ impl TriPiBackend {
         });
         self.accum_prompt_tokens = 0;
         self.accum_completion_tokens = 0;
+        self.accum_budget_tokens = 0;
+        self.runtime_turn_budget_baseline = 0;
         self.latest_prompt_tokens = None;
         self.latest_completion_tokens = None;
         self.usage_steps = 0;
@@ -10270,13 +10384,17 @@ impl TriPiBackend {
             .get("message")
             .and_then(|m| m.get("content"))
             .or_else(|| choice.get("text"));
-        match content_val {
-            Some(serde_json::Value::String(s)) => Ok(s.clone()),
-            Some(serde_json::Value::Null) => Ok(String::new()),
-            _ => Err(MindfallError::Runtime(
-                "hybrid text RAG response missing choices[0].message.content".into(),
-            )),
-        }
+        let out_text = match content_val {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Null) => String::new(),
+            _ => {
+                return Err(MindfallError::Runtime(
+                    "hybrid text RAG response missing choices[0].message.content".into(),
+                ))
+            }
+        };
+        self.charge_budget_tokens(step_usage.map(|(_, c)| c), &out_text);
+        Ok(out_text)
     }
 }
 
@@ -11266,15 +11384,28 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
     /// full (HTTP 507), or when the server rejects the restore request before generation.
     pub fn run_turn_with_hybrid_state(&mut self, question: &str) -> Result<RuntimeTurnOutput> {
         // P1-3: Save and unconditionally restore the backend's raw `turn_max_tokens_override`
-        // across hybrid turns so a non-`--serve` caller (`--repl` / direct Rust) never inherits
-        // a lingering cumulative turn cap on subsequent multi-step `<mem_query>` turns.
+        // across hybrid turns (including errors and panics) so a non-`--serve` caller never
+        // inherits a lingering cumulative turn cap on subsequent multi-step `<mem_query>` turns.
+        struct HybridTurnBackendGuard<'a, B: LlamaBackend> {
+            rt: &'a mut MindfallRuntime<B>,
+            prev_max_tokens_override: Option<usize>,
+        }
+        impl<B: LlamaBackend> Drop for HybridTurnBackendGuard<'_, B> {
+            fn drop(&mut self) {
+                self.rt
+                    .backend
+                    .set_max_tokens_per_step(self.prev_max_tokens_override);
+                self.rt.backend.clear_hybrid_state();
+            }
+        }
         let prev_max_tokens_override = self.backend.raw_max_tokens_per_step_override();
-        let res = self.run_turn_with_hybrid_state_inner(question, prev_max_tokens_override);
-        // Always restore override and clear hybrid state on EVERY exit path (success and error).
-        self.backend
-            .set_max_tokens_per_step(prev_max_tokens_override);
-        self.backend.clear_hybrid_state();
-        res
+        let guard = HybridTurnBackendGuard {
+            rt: self,
+            prev_max_tokens_override,
+        };
+        guard
+            .rt
+            .run_turn_with_hybrid_state_inner(question, prev_max_tokens_override)
     }
 
     /// Whether this runtime can execute an Approach 2 hybrid-state turn: a serving contract is
@@ -11390,11 +11521,8 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             let answer =
                 self.backend
                     .run_hybrid_text_rag_messages(messages, eff_max_tokens, None)?;
-            let tokens_generated = self
-                .backend
-                .last_usage()
-                .map(|(_, completion)| completion)
-                .unwrap_or(0);
+            let tokens_generated =
+                resolved_tokens_generated(&self.backend, eff_max_tokens, 0, 0, &answer);
             let kv_telemetry = self.backend.last_kv_turn_telemetry().map(|mut t| {
                 t.retrieval_ms = Some(retrieval_ms);
                 t
@@ -11771,15 +11899,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if let Some(e) = failure {
             return Err(e);
         }
+        let truncated_by_safety_cap = max_sample_steps > 0
+            && sampled_steps >= max_sample_steps
+            && self.backend.has_buffered_tokens();
         // Prefer authoritative server completion token count over char-stream steps when available.
-        let tokens_generated = if max_sample_steps == 0 {
-            0
-        } else {
-            self.backend
-                .last_usage()
-                .map(|(_, completion)| completion)
-                .unwrap_or(sampled_steps)
-        };
+        let tokens_generated =
+            resolved_tokens_generated(&self.backend, max_sample_steps, sampled_steps, 0, &answer);
 
         let backend_injection_confirmation = match self.backend.confirmed_hybrid_state_restore() {
             Some(true) => BackendInjectionConfirmation::Confirmed,
@@ -11831,11 +11956,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             desired_evidence_ids,
             selected_evidence_ids,
             partial_page_hit: false,
-            finish_reason: self
-                .backend
-                .last_finish_reason()
-                .unwrap_or("stop")
-                .to_string(),
+            finish_reason: if truncated_by_safety_cap {
+                "length".to_string()
+            } else {
+                self.backend
+                    .last_finish_reason()
+                    .unwrap_or("stop")
+                    .to_string()
+            },
         })
     }
 
@@ -12966,18 +13094,30 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         expected_media_digest: Option<&str>,
         mmproj_fingerprint: Option<&str>,
     ) -> Result<MultimodalHybridTurnOutcome> {
+        struct MultimodalTurnBackendGuard<'a, B: LlamaBackend> {
+            rt: &'a mut MindfallRuntime<B>,
+            prev_max_tokens_override: Option<usize>,
+        }
+        impl<B: LlamaBackend> Drop for MultimodalTurnBackendGuard<'_, B> {
+            fn drop(&mut self) {
+                self.rt
+                    .backend
+                    .set_max_tokens_per_step(self.prev_max_tokens_override);
+                self.rt.backend.clear_hybrid_state();
+            }
+        }
         let prev_max_tokens_override = self.backend.raw_max_tokens_per_step_override();
-        let res = self.run_multimodal_turn_with_hybrid_state_inner(
+        let guard = MultimodalTurnBackendGuard {
+            rt: self,
+            prev_max_tokens_override,
+        };
+        guard.rt.run_multimodal_turn_with_hybrid_state_inner(
             question,
             None,
             expected_media_digest,
             mmproj_fingerprint,
             prev_max_tokens_override,
-        );
-        self.backend
-            .set_max_tokens_per_step(prev_max_tokens_override);
-        self.backend.clear_hybrid_state();
-        res
+        )
     }
 
     /// Explicit-revision variant of [`Self::run_multimodal_turn_with_hybrid_state`] for known
@@ -12995,18 +13135,30 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     .into(),
             ));
         }
+        struct MultimodalTurnBackendGuard<'a, B: LlamaBackend> {
+            rt: &'a mut MindfallRuntime<B>,
+            prev_max_tokens_override: Option<usize>,
+        }
+        impl<B: LlamaBackend> Drop for MultimodalTurnBackendGuard<'_, B> {
+            fn drop(&mut self) {
+                self.rt
+                    .backend
+                    .set_max_tokens_per_step(self.prev_max_tokens_override);
+                self.rt.backend.clear_hybrid_state();
+            }
+        }
         let prev_max_tokens_override = self.backend.raw_max_tokens_per_step_override();
-        let res = self.run_multimodal_turn_with_hybrid_state_inner(
+        let guard = MultimodalTurnBackendGuard {
+            rt: self,
+            prev_max_tokens_override,
+        };
+        guard.rt.run_multimodal_turn_with_hybrid_state_inner(
             question,
             Some(memory_ids),
             expected_media_digest,
             mmproj_fingerprint,
             prev_max_tokens_override,
-        );
-        self.backend
-            .set_max_tokens_per_step(prev_max_tokens_override);
-        self.backend.clear_hybrid_state();
-        res
+        )
     }
 
     fn run_multimodal_turn_with_hybrid_state_inner(
@@ -13386,14 +13538,11 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         if let Some(e) = failure {
             return Err(e);
         }
-        let tokens_generated = if max_sample_steps == 0 {
-            0
-        } else {
-            self.backend
-                .last_usage()
-                .map(|(_, completion)| completion)
-                .unwrap_or(sampled_steps)
-        };
+        let truncated_by_safety_cap = max_sample_steps > 0
+            && sampled_steps >= max_sample_steps
+            && self.backend.has_buffered_tokens();
+        let tokens_generated =
+            resolved_tokens_generated(&self.backend, max_sample_steps, sampled_steps, 0, &answer);
         let backend_injection_confirmation = match self.backend.confirmed_hybrid_state_restore() {
             Some(true) => BackendInjectionConfirmation::Confirmed,
             Some(false) => BackendInjectionConfirmation::Denied,
@@ -13444,11 +13593,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 desired_evidence_ids: final_desired,
                 selected_evidence_ids,
                 partial_page_hit: false,
-                finish_reason: self
-                    .backend
-                    .last_finish_reason()
-                    .unwrap_or("stop")
-                    .to_string(),
+                finish_reason: if truncated_by_safety_cap {
+                    "length".to_string()
+                } else {
+                    self.backend
+                        .last_finish_reason()
+                        .unwrap_or("stop")
+                        .to_string()
+                },
             },
         )))
     }
@@ -13860,38 +14012,63 @@ mod hybrid_state_transport_tests {
         assert_eq!(tripi.effective_request_max_tokens(), 512);
         assert!(!tripi.has_cumulative_turn_budget());
 
-        // Runtime turn cap smaller than step cap clamps request max_tokens and tracks accum usage.
+        // Runtime turn cap smaller than step cap clamps request max_tokens and tracks budget.
         tripi.set_turn_token_budget(Some(96));
         assert_eq!(tripi.raw_turn_token_budget(), Some(96));
         assert!(tripi.has_cumulative_turn_budget());
         assert_eq!(tripi.effective_request_max_tokens(), 96);
         assert_eq!(tripi.remaining_generation_budget(), Some(96));
-        tripi.accum_completion_tokens = 30;
+        tripi.charge_budget_tokens(Some(30), "thirty tokens");
         assert_eq!(tripi.effective_request_max_tokens(), 66);
 
         // Large runtime turn cap (default 16_384) preserves full per-step cap across hops.
         tripi.set_turn_token_budget(Some(16_384));
         assert_eq!(tripi.effective_request_max_tokens(), 512);
 
-        // Fresh turn installed without reset_kv() starts from current accum baseline.
-        tripi.accum_completion_tokens = 96;
+        // Fresh turn installed without reset_kv() starts from current budget baseline,
+        // and save/restore preserves any outer (budget, baseline) verbatim.
+        tripi.accum_budget_tokens = 96;
         tripi.set_turn_token_budget(Some(96));
         assert_eq!(tripi.effective_request_max_tokens(), 96);
-        tripi.accum_completion_tokens = 126; // +30 tokens in this turn
+        tripi.accum_budget_tokens = 126; // +30 tokens in outer turn
+        assert_eq!(tripi.effective_request_max_tokens(), 66);
+        let saved_outer = tripi.turn_token_budget_state();
+        tripi.set_turn_token_budget(Some(40));
+        assert_eq!(tripi.effective_request_max_tokens(), 40);
+        tripi.restore_turn_token_budget_state(saved_outer);
         assert_eq!(tripi.effective_request_max_tokens(), 66);
 
+        // Missing usage or completion_tokens=0 with non-empty text charges estimated BPE tokens
+        // without fabricating last_usage().
+        tripi.accum_budget_tokens = 0;
+        tripi.accum_completion_tokens = 0;
+        tripi.set_turn_token_budget(Some(96));
+        tripi.charge_budget_tokens(None, "Missing usage response with several BPE tokens here.");
+        assert!(tripi.accum_budget_tokens > 0);
+        assert!(tripi.effective_request_max_tokens() < 96);
+        assert_eq!(tripi.last_usage(), None);
+        let before_zero = tripi.accum_budget_tokens;
+        tripi.charge_budget_tokens(
+            Some(0),
+            "Non-empty response claiming zero completion tokens.",
+        );
+        assert!(tripi.accum_budget_tokens > before_zero);
+        let before_empty = tripi.accum_budget_tokens;
+        tripi.charge_budget_tokens(Some(0), "");
+        assert_eq!(tripi.accum_budget_tokens, before_empty);
+
         // Per-request override (--serve) bounds cumulatively from 0 and is clamped by turn cap.
-        tripi.accum_completion_tokens = 30;
+        tripi.accum_budget_tokens = 30;
         tripi.set_turn_token_budget(Some(60));
         tripi.set_max_tokens_per_step(Some(80));
         assert_eq!(tripi.effective_request_max_tokens(), 50); // min(80 - 30, 60 - 0)
-        tripi.accum_completion_tokens = 75; // +45 in this turn
+        tripi.accum_budget_tokens = 75; // +45 in this turn
         assert_eq!(tripi.effective_request_max_tokens(), 5); // min(80 - 75, 60 - 45)
-        tripi.accum_completion_tokens = 80;
+        tripi.accum_budget_tokens = 80;
         assert_eq!(tripi.effective_request_max_tokens(), 0);
 
         // Restoring turn budget leaves explicit per-step override intact.
-        tripi.accum_completion_tokens = 60;
+        tripi.accum_budget_tokens = 60;
         tripi.set_turn_token_budget(None);
         assert_eq!(tripi.raw_turn_token_budget(), None);
         assert_eq!(tripi.raw_max_tokens_per_step_override(), Some(80));

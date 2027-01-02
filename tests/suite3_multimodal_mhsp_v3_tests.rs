@@ -589,6 +589,8 @@ struct MockTriPiMmState {
     override_chat_content: Option<String>,
     /// Optional custom `usage.completion_tokens` returned by mock `/v1/chat/completions`.
     override_chat_completion_tokens: Option<usize>,
+    /// When true, mock `/v1/chat/completions` omits the `usage` object completely.
+    override_chat_omit_usage: bool,
     uploaded_versions: Vec<u16>,
     uploaded_quants: Vec<HybridRecurrentQuant>,
     uploaded_byte_lens: Vec<usize>,
@@ -891,6 +893,7 @@ fn spawn_mock_tripi_mm_server(
                 let restored_override = st.override_chat_restored;
                 let content_override = st.override_chat_content.clone();
                 let completion_tokens_override = st.override_chat_completion_tokens;
+                let omit_usage = st.override_chat_omit_usage;
                 drop(st);
 
                 if prefix_mismatch {
@@ -938,8 +941,13 @@ fn spawn_mock_tripi_mm_server(
                             },
                             "finish_reason": "stop"
                         }],
-                        "usage": {"prompt_tokens": 18, "completion_tokens": completion_toks},
                     });
+                    if !omit_usage {
+                        resp_json["usage"] = serde_json::json!({
+                            "prompt_tokens": 18,
+                            "completion_tokens": completion_toks
+                        });
+                    }
                     match restored_override {
                         None => {
                             tripi_stats["hybrid_state_restored"] = serde_json::Value::Bool(true);
@@ -4069,6 +4077,45 @@ fn multimodal_hybrid_turn_max_tokens_96_preserves_full_250_char_and_utf8_answer(
     };
     assert!(out_empty.final_answer.is_empty());
     assert_eq!(out_empty.tokens_generated, 0);
+
+    // 4. Omitted server `usage` returns full 260+ char answer and estimates BPE tokens (not char count).
+    {
+        let mut st = srv_state.lock().unwrap();
+        st.override_chat_content = Some(expected_answer.to_string());
+        st.override_chat_omit_usage = true;
+    }
+    let out_no_usage = match rt
+        .run_multimodal_turn_with_hybrid_state("What is the suite3 invoice total?", None, None)
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored for omitted usage, got {other:?}"),
+    };
+    assert_eq!(out_no_usage.final_answer, expected_answer);
+    assert_eq!(rt.backend().last_usage(), None);
+    let expected_est = mindfall::protocol::estimate_model_tokens(expected_answer).max(1);
+    assert_eq!(out_no_usage.tokens_generated, expected_est);
+    assert!(out_no_usage.tokens_generated < expected_answer.chars().count());
+
+    // 5. Rogue server returning > max_tokens * 128 chars with finish_reason="stop" is capped
+    //    locally and forced to finish_reason="length".
+    {
+        let mut st = srv_state.lock().unwrap();
+        st.override_chat_content = Some("Q".repeat(1_500));
+        st.override_chat_omit_usage = false;
+        st.override_chat_completion_tokens = Some(4);
+    }
+    rt.backend_mut().set_max_tokens_per_step(Some(4));
+    let out_capped = match rt
+        .run_multimodal_turn_with_hybrid_state("What is the suite3 invoice total?", None, None)
+        .unwrap()
+    {
+        MultimodalHybridTurnOutcome::Restored(o) => o,
+        other => panic!("expected Restored for safety-capped turn, got {other:?}"),
+    };
+    rt.backend_mut().set_max_tokens_per_step(None);
+    assert_eq!(out_capped.final_answer.chars().count(), 4 * 128);
+    assert_eq!(out_capped.finish_reason, "length");
 
     srv_stop.store(true, Ordering::Release);
     let _ = std::net::TcpStream::connect(addr);

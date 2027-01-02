@@ -16836,9 +16836,10 @@ fn tripi_standard_turn_max_tokens_96_does_not_truncate_250_char_answer_and_track
                         "usage": {"prompt_tokens": 55, "completion_tokens": 48}
                     }),
                     _ => {
-                        // Rogue server ignoring max_tokens=4 and sending 2,000 chars.
+                        // Rogue server ignoring max_tokens=4 and falsely reporting finish_reason="stop"
+                        // alongside 2,000 chars: local safety cap must still force finish_reason="length".
                         serde_json::json!({
-                            "choices": [{"message": {"role": "assistant", "content": ans2}, "finish_reason": "length"}],
+                            "choices": [{"message": {"role": "assistant", "content": ans2}, "finish_reason": "stop"}],
                             "usage": {"prompt_tokens": 12, "completion_tokens": 4}
                         })
                     }
@@ -17367,4 +17368,166 @@ fn token_by_token_backend_enforces_exact_max_tokens_cap_on_standard_and_hybrid_t
     let out_h = rt_tok_hybrid.run_turn_with_hybrid_state(S3_Q).unwrap();
     assert_eq!(out_h.final_answer, "T".repeat(20));
     assert_eq!(out_h.tokens_generated, 20);
+}
+
+#[test]
+fn tripi_omitted_usage_and_zero_usage_deplete_multihop_budget_and_estimate_tokens() {
+    let hop1 = concat!(
+        "Checking archived deployment records carefully before issuing a memory lookup. ",
+        "<mem_query mode=\"hybrid\">cobalt</mem_query>"
+    );
+    let hop2 = concat!(
+        "Confirmed deployment summary: cobalt-service runs on port 9473 with median TTFT ",
+        "under 64 ms and zero stale cache leaks across all ten changed-image controls. ",
+        "This response exceeds two hundred fifty characters cleanly with marker: OMIT_USAGE_OK."
+    );
+    assert!(hop2.chars().count() >= 240);
+    let expected_hop1_est = mindfall::protocol::estimate_model_tokens(hop1).max(1);
+    let expected_total_est =
+        mindfall::protocol::estimate_model_tokens(&format!("{hop1}{hop2}")).max(1);
+    assert!(expected_hop1_est > 0 && expected_hop1_est < 96);
+    assert!(expected_total_est < hop1.chars().count() + hop2.chars().count());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_caps: Arc<Mutex<Vec<Option<u64>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_caps);
+    let h1 = hop1.to_string();
+    let h2 = hop2.to_string();
+
+    let srv = thread::spawn(move || {
+        let mut post_idx = 0usize;
+        while post_idx < 4 {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut s);
+            let body = if req.starts_with("GET /health ") {
+                serde_json::json!({
+                    "status": "ok",
+                    "model": "gemma4-no-usage",
+                    "arch": "gemma4",
+                    "effective_context_window": 4096,
+                    "supports_assistant_prefill": true
+                })
+                .to_string()
+            } else {
+                let bstr = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: serde_json::Value = serde_json::from_str(bstr).unwrap();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(parsed.get("max_tokens").and_then(|v| v.as_u64()));
+                let reply = match post_idx {
+                    // Case A (posts 0..=1): HTTP server omits `usage` completely.
+                    0 => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": h1}, "finish_reason": "stop"}]
+                    }),
+                    1 => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": h2}, "finish_reason": "stop"}]
+                    }),
+                    // Case B (posts 2..=3): HTTP server reports completion_tokens=0 for non-empty text.
+                    2 => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": h1}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 0}
+                    }),
+                    _ => serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": h2}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 0}
+                    }),
+                };
+                post_idx += 1;
+                reply.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(MindfallStore::create(dir.path(), 32).unwrap());
+    let embedder = Arc::new(HashEmbeddingProvider::new(32));
+    store
+        .insert_memory(&mindfall::store::MemoryInput {
+            id: 1,
+            tenant_id: 1,
+            repo_id: 1,
+            state: "active".into(),
+            memory_kind: "doc".into(),
+            origin_lineage_id: 1,
+            symbol_path: "ops/cobalt.md".into(),
+            content: "cobalt-service listens on port 9473".into(),
+            dense_vec: None,
+            sparse_terms: mindfall::tokenizer::encode_boosted_sparse_terms(
+                "cobalt-service listens on port 9473",
+                1.0,
+            ),
+            valid_from_ts: 1,
+            valid_to_ts: 10_000_000,
+            ingested_at: 100,
+            superseded_by: None,
+            trust_ring: Default::default(),
+        })
+        .unwrap();
+
+    let backend = TriPiBackend::new(TriPiConfig {
+        mode: TriPiMode::Server {
+            host: "127.0.0.1".into(),
+            port,
+            model_name: "gemma4-no-usage".into(),
+        },
+        server_endpoint: TriPiServerEndpoint::ChatCompletions,
+        system_prompt: None,
+        pin_prefix: false,
+        conversation_id: Some("conv-omit-usage".into()),
+        drafter_path: None,
+        drafter_k: None,
+        mmproj_path: None,
+        image_path: None,
+        npu_cache_path: None,
+        profile: None,
+        max_tokens_per_step: 96,
+        repeat_penalty: None,
+        effective_context_window: Some(4096),
+        extra_cli_args: Vec::new(),
+    });
+    let mut rt = MindfallRuntime::new(
+        store,
+        backend,
+        Some(embedder),
+        RuntimeConfig {
+            max_tokens: 96,
+            ..Default::default()
+        },
+    );
+
+    // Case A: omitted `usage` depletes hop-2 max_tokens and estimates tokens (not raw char count).
+    let out_a = rt.run_turn("Check cobalt port without usage").unwrap();
+    assert_eq!(out_a.events.len(), 1);
+    assert!(out_a.final_answer.contains("OMIT_USAGE_OK."));
+    assert_eq!(rt.backend().last_usage(), None);
+    assert_eq!(out_a.tokens_generated, expected_total_est);
+
+    // Case B: completion_tokens=0 with non-empty text STILL depletes hop-2 max_tokens,
+    // keeps last_usage() strictly unfabricated, and reports estimated tokens instead of 0.
+    rt.reset_backend().unwrap();
+    let out_b = rt.run_turn("Check cobalt port with zero usage").unwrap();
+    assert_eq!(out_b.events.len(), 1);
+    assert!(out_b.final_answer.contains("OMIT_USAGE_OK."));
+    assert_eq!(rt.backend().last_usage(), Some((40, 0)));
+    assert_eq!(out_b.tokens_generated, expected_total_est);
+
+    srv.join().unwrap();
+    let expected_hop2_cap = (96 - expected_hop1_est) as u64;
+    assert_eq!(
+        seen_caps.lock().unwrap().as_slice(),
+        &[
+            Some(96),
+            Some(expected_hop2_cap),
+            Some(96),
+            Some(expected_hop2_cap)
+        ]
+    );
 }
