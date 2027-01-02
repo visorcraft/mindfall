@@ -8903,7 +8903,7 @@ pub fn parse_hybrid_capture_response(
                         .into(),
                 )
             })?;
-            if parsed_digest != ext.media_digest {
+            if !crate::ledger::constant_time_eq(&parsed_digest, &ext.media_digest) {
                 return Err(MindfallError::Validation(
                     "hybrid-state capture X-TriPi-Hybrid-Media-Digest disagrees with MHSP v3 header"
                         .into(),
@@ -9409,40 +9409,48 @@ impl TriPiBackend {
         }
     }
 
-    /// Evict and revoke LRU resident lease(s) until at least `min_bytes` of tracked wire bytes
-    /// are freed (prioritizing `preferred_tenant` first to relieve per-tenant caps before global
-    /// caps), returning total tracked wire bytes freed (or `0` when no evictable leases exist).
+    /// Evict and revoke LRU resident lease(s) strictly belonging to `tenant_id` until at least
+    /// `min_bytes` of tracked wire bytes are freed, returning total tracked wire bytes freed
+    /// (or `0` when no revocable leases for `tenant_id` exist).
+    ///
+    /// Never evicts another tenant's resident leases. Only removes local tracking entries,
+    /// credits freed bytes, and increments `resident_hybrid_evictions` when the server confirms
+    /// revocation (`2xx`/`404`); victims whose `DELETE` fails are skipped cleanly so eviction
+    /// neither loops infinitely nor loses track of live server leases.
     fn evict_lru_resident_hybrid_bytes(
         &mut self,
-        preferred_tenant: &str,
+        tenant_id: &str,
         exclude_handle: &str,
         min_bytes: usize,
     ) -> usize {
         let target_bytes = min_bytes.max(1);
         let mut freed_bytes = 0usize;
+        let mut failed_victims: HashSet<(HybridFamily, String)> = HashSet::new();
         while freed_bytes < target_bytes {
             let candidate = self
                 .resident_hybrid_leases
                 .iter()
-                .filter(|(k, v)| k.0 == preferred_tenant && v.handle != exclude_handle)
-                .min_by_key(|(_, v)| v.seq)
-                .or_else(|| {
-                    self.resident_hybrid_leases
-                        .iter()
-                        .filter(|(_, v)| v.handle != exclude_handle)
-                        .min_by_key(|(_, v)| v.seq)
+                .filter(|(k, v)| {
+                    k.0 == tenant_id
+                        && v.handle != exclude_handle
+                        && !failed_victims.contains(&(k.1, v.handle.clone()))
                 })
+                .min_by_key(|(_, v)| v.seq)
                 .map(|(k, v)| (k.0.clone(), k.1, v.handle.clone(), v.wire_bytes));
             let Some((ev_tenant, ev_family, ev_handle, ev_bytes)) = candidate else {
                 break;
             };
-            // Drop every local manifest key sharing this exact server-side handle so
-            // freed bytes are accounted once per unique server entry.
-            self.resident_hybrid_leases
-                .retain(|k, v| !(k.0 == ev_tenant && k.1 == ev_family && v.handle == ev_handle));
-            let _ = self.revoke_resident_hybrid_handle(&ev_tenant, ev_family, &ev_handle);
-            self.resident_hybrid_evictions = self.resident_hybrid_evictions.saturating_add(1);
-            freed_bytes = freed_bytes.saturating_add(ev_bytes.max(1));
+            if self.revoke_resident_hybrid_handle(&ev_tenant, ev_family, &ev_handle) {
+                // Drop every local manifest key sharing this exact server-side handle only
+                // after verified server revocation, crediting freed bytes once per unique handle.
+                self.resident_hybrid_leases.retain(|k, v| {
+                    !(k.0 == ev_tenant && k.1 == ev_family && v.handle == ev_handle)
+                });
+                self.resident_hybrid_evictions = self.resident_hybrid_evictions.saturating_add(1);
+                freed_bytes = freed_bytes.saturating_add(ev_bytes.max(1));
+            } else {
+                failed_victims.insert((ev_family, ev_handle));
+            }
         }
         freed_bytes
     }
@@ -9481,29 +9489,30 @@ impl TriPiBackend {
             )));
         }
         let t_stage = std::time::Instant::now();
-        let envelope = HybridEnvelope::decode(page_bytes)?;
+        // Validate complete wire structure (envelope, family header, v3 multimodal ext,
+        // per-layer row table topology, exact payload length, and materialized FP32 ceiling)
+        // in O(n_layers) without allocating tensor payloads or expanding to FP32.
+        let (envelope, expanded_fp32_bytes) = match family {
+            HybridFamily::Cascade => {
+                crate::cascade_state_page::CascadeStatePage::validate_wire_structure(page_bytes)?
+            }
+            HybridFamily::Qwen4 => {
+                let (env, sizes, _ext) =
+                    crate::qwen4_state_page::Qwen4StatePage::validate_wire_structure(page_bytes)?;
+                (env, sizes.expanded_total_bytes)
+            }
+        };
+        if expanded_fp32_bytes > cap as u64 {
+            return Err(MindfallError::Validation(format!(
+                "hybrid page expanded FP32 size {expanded_fp32_bytes} bytes exceeds the configured {cap} byte cap"
+            )));
+        }
         let expected_adapter = self.enforced_hybrid_adapter_fp();
         envelope.verify_fingerprints(
             Some(&model_fp),
             Some(&tokenizer_fp),
             Some(&expected_adapter),
         )?;
-        if envelope.version == HYBRID_STATE_PAGE_VERSION_V3 {
-            let hdr_end = HYBRID_ENVELOPE_BYTES + MHSP_FIXED_HEADER_BYTES;
-            let ext_end = hdr_end + MHSP_MM_EXT_BYTES;
-            let q4_hdr =
-                Qwen4Header::decode(page_bytes.get(HYBRID_ENVELOPE_BYTES..hdr_end).ok_or_else(
-                    || MindfallError::Validation("MHSP v3 family header truncated".into()),
-                )?)?;
-            let _ext = MhspMultimodalExt::decode(
-                page_bytes.get(hdr_end..ext_end).ok_or_else(|| {
-                    MindfallError::Validation("MHSP v3 multimodal extension truncated".into())
-                })?,
-                envelope.n_pos,
-                envelope.tmax,
-                q4_hdr.head_dim,
-            )?;
-        }
         // Send native v1/v2/v3 wire bytes directly (zero client-side v2->v1 FP32 expansion bloat!)
         // and derive both `handle` and `expected_sha` from a single SHA-256 pass.
         let expected_sha = hex_encode(&sha256_bytes(page_bytes));
@@ -9534,16 +9543,29 @@ impl TriPiBackend {
                 body: page_bytes,
                 cap,
             })?;
-            parse_hybrid_load_response(
+            match parse_hybrid_load_response(
                 &handle,
                 &expected_sha,
                 response.status,
                 &response.status_text,
                 &response.body,
-            )?
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    if (200..300).contains(&response.status) {
+                        // Server returned 2xx (may have admitted the page) before response
+                        // verification failed: revoke unconditionally so no remote page leaks.
+                        let _ = self.revoke_resident_hybrid_handle(tenant_id, family, &handle);
+                        self.resident_hybrid_leases.retain(|k, v| {
+                            !(k.0 == tenant_id && k.1 == family && v.handle == handle)
+                        });
+                    }
+                    return Err(err);
+                }
+            }
         };
-        // On HTTP 507 (CacheFull), proactively revoke LRU resident lease(s) until enough wire-byte
-        // headroom is freed and retry cleanly instead of silently falling back to cold execution.
+        // On HTTP 507 (CacheFull), proactively revoke LRU resident lease(s) of `tenant_id` until
+        // enough wire-byte headroom is freed and retry cleanly instead of falling back cold.
         while matches!(outcome, HybridLoadOutcome::CacheFull) {
             let freed = self.evict_lru_resident_hybrid_bytes(tenant_id, &handle, page_bytes.len());
             if freed == 0 {
@@ -9559,20 +9581,33 @@ impl TriPiBackend {
                 body: page_bytes,
                 cap,
             })?;
-            outcome = parse_hybrid_load_response(
+            outcome = match parse_hybrid_load_response(
                 &handle,
                 &expected_sha,
                 response.status,
                 &response.status_text,
                 &response.body,
-            )?;
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    if (200..300).contains(&response.status) {
+                        let _ = self.revoke_resident_hybrid_handle(tenant_id, family, &handle);
+                        self.resident_hybrid_leases.retain(|k, v| {
+                            !(k.0 == tenant_id && k.1 == family && v.handle == handle)
+                        });
+                    }
+                    return Err(err);
+                }
+            };
         }
         let register_ms = t_reg.elapsed().as_secs_f64() * 1000.0;
         if let HybridLoadOutcome::Stored { n_pos } = outcome {
             if n_pos != envelope.n_pos {
-                if self.keep_hybrid_resident {
-                    let _ = self.revoke_resident_hybrid_handle(tenant_id, family, &handle);
-                }
+                // Always revoke regardless of `keep_hybrid_resident` because `pending_hybrid_*`
+                // will remain unset on this error exit.
+                let _ = self.revoke_resident_hybrid_handle(tenant_id, family, &handle);
+                self.resident_hybrid_leases
+                    .retain(|k, v| !(k.0 == tenant_id && k.1 == family && v.handle == handle));
                 return Err(MindfallError::Validation(format!(
                     "hybrid load n_pos {n_pos} disagrees with page envelope n_pos {}",
                     envelope.n_pos
@@ -9681,11 +9716,14 @@ impl TriPiBackend {
                     cached.n_pos
                 )));
             }
-            // Refresh LRU order on every warm resident hit so hot pages are never evicted first.
+            // Refresh LRU order across EVERY local alias key sharing this resident handle so
+            // handle-level eviction always reflects true recency.
             self.resident_hybrid_lease_seq = self.resident_hybrid_lease_seq.wrapping_add(1);
             let seq = self.resident_hybrid_lease_seq;
-            if let Some(entry) = self.resident_hybrid_leases.get_mut(&key) {
-                entry.seq = seq;
+            for (k, entry) in self.resident_hybrid_leases.iter_mut() {
+                if k.0 == tenant_id && k.1 == family && entry.handle == cached.handle {
+                    entry.seq = seq;
+                }
             }
             self.pending_hybrid_family = Some(family);
             self.pending_hybrid_page_handle = Some(cached.handle);
@@ -9720,10 +9758,31 @@ impl TriPiBackend {
         else {
             return;
         };
-        if self.resident_hybrid_leases.len() >= MAX_RESIDENT_HYBRID_LEASES
+        while self.resident_hybrid_leases.len() >= MAX_RESIDENT_HYBRID_LEASES
             && !self.resident_hybrid_leases.contains_key(&key)
         {
-            let _ = self.evict_lru_resident_hybrid_bytes(tenant_id, &handle, 1);
+            let freed = self.evict_lru_resident_hybrid_bytes(tenant_id, &handle, 1);
+            if freed > 0 {
+                continue;
+            }
+            // Enforce the local 64-entry cap strictly without ever sending a cross-tenant remote
+            // DELETE: first drop an oldest local alias key of `tenant_id` (if any), otherwise
+            // drop the oldest local tracking entry locally without revoking its server lease.
+            let local_victim = self
+                .resident_hybrid_leases
+                .iter()
+                .filter(|(k, _)| k.0 == tenant_id)
+                .min_by_key(|(_, v)| v.seq)
+                .or_else(|| {
+                    self.resident_hybrid_leases
+                        .iter()
+                        .min_by_key(|(_, v)| v.seq)
+                })
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = local_victim else {
+                break;
+            };
+            self.resident_hybrid_leases.remove(&victim_key);
         }
         self.resident_hybrid_lease_seq = self.resident_hybrid_lease_seq.wrapping_add(1);
         let seq = self.resident_hybrid_lease_seq;
@@ -9758,7 +9817,10 @@ impl TriPiBackend {
                         port,
                         path: path.as_str(),
                         content_type: None,
-                        extra_headers: &[("X-Tenant-Id", tenant.as_str())],
+                        extra_headers: &[
+                            ("X-Tenant-Id", tenant.as_str()),
+                            ("X-TriPi-Hybrid-Revoke", "true"),
+                        ],
                         body: &[],
                         cap,
                     });
@@ -10773,9 +10835,9 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 Some(format!(
                     "page {page_ref} model/tokenizer fingerprints do not match the serving contract"
                 ))
-            } else if manifest.media_digest.is_some() {
+            } else if manifest.has_multimodal_fields() {
                 Some(format!(
-                    "page {page_ref} is a multimodal MHSP v3 page and cannot satisfy a text-only hybrid turn"
+                    "page {page_ref} carries multimodal/Canvas M-RoPE fields and cannot satisfy a text-only hybrid turn"
                 ))
             } else if manifest.system_prompt_sha256.as_deref() != Some(expected_sys) {
                 Some(format!(
@@ -10843,6 +10905,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         eff_cap: usize,
         eff_tok_ceiling: usize,
         explicit_target: bool,
+        allow_multimodal: bool,
     ) -> Result<Option<HybridPageSelection>> {
         let hmac_key = self.config.page_hmac_key.as_ref().map(|key| key.as_bytes());
         let (manifest, raw_bytes, latent) =
@@ -10881,6 +10944,31 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 "page {page_ref} is not a '{}' hybrid-state page",
                 family.as_str()
             )));
+        }
+        if !allow_multimodal {
+            let has_mm_ext = summary
+                .multimodal_ext
+                .is_some_and(|ext| ext.has_media() || ext.has_canvas_mrope());
+            if manifest.has_multimodal_fields() || has_mm_ext {
+                let reason = format!(
+                    "page {page_ref} carries MHSP v3 media or Canvas M-RoPE state and cannot satisfy a text-only hybrid turn"
+                );
+                if explicit_target {
+                    return Err(MindfallError::Validation(reason));
+                }
+                return Ok(None);
+            }
+        } else if summary.wire_version != HYBRID_STATE_PAGE_VERSION_V3
+            || !summary.multimodal_ext.is_some_and(|ext| ext.has_media())
+        {
+            let reason = format!(
+                "page {page_ref} is not an MHSP v3 HAS_MEDIA multimodal page (version={})",
+                summary.wire_version
+            );
+            if explicit_target {
+                return Err(MindfallError::Validation(reason));
+            }
+            return Ok(None);
         }
         if (summary.n_pos as usize) > eff_tok_ceiling {
             if explicit_target {
@@ -10931,6 +11019,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 eff_cap,
                 eff_tok_ceiling,
                 explicit_target,
+                false,
             )? {
                 return Ok(Some(selection));
             }
@@ -11371,6 +11460,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                     cand_eff_cap,
                     cand_eff_tok_ceiling,
                     explicit_target,
+                    false,
                 )?
                 else {
                     continue;
@@ -11867,27 +11957,57 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         override_fp: Option<&str>,
         contract: &crate::model_family::FamilyContract,
     ) -> Result<Option<String>> {
-        let raw = override_fp
-            .or(self.config.mmproj_fingerprint.as_deref())
-            .or(contract.mmproj_fingerprint.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match raw {
-            Some(fp) => {
-                let decoded = hex_decode_32(fp).ok_or_else(|| {
-                    MindfallError::Validation(
-                        "mmproj_fingerprint must be a 64-character hex SHA-256".into(),
-                    )
-                })?;
-                if decoded.iter().all(|&b| b == 0) {
-                    return Err(MindfallError::Validation(
-                        "mmproj_fingerprint must be non-zero".into(),
-                    ));
-                }
-                Ok(Some(fp.to_ascii_lowercase()))
+        let parse_opt = |label: &str, raw: Option<&str>| -> Result<Option<String>> {
+            let Some(val) = raw else {
+                return Ok(None);
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(MindfallError::Validation(format!(
+                    "{label} must be a non-empty 64-character hex SHA-256"
+                )));
             }
-            None => Ok(None),
+            let decoded = hex_decode_32(trimmed).ok_or_else(|| {
+                MindfallError::Validation(format!("{label} must be a 64-character hex SHA-256"))
+            })?;
+            if decoded.iter().all(|&b| b == 0) {
+                return Err(MindfallError::Validation(format!(
+                    "{label} must be non-zero"
+                )));
+            }
+            Ok(Some(trimmed.to_ascii_lowercase()))
+        };
+        let ovr = parse_opt("override mmproj_fingerprint", override_fp)?;
+        let cfg = parse_opt(
+            "config mmproj_fingerprint",
+            self.config.mmproj_fingerprint.as_deref(),
+        )?;
+        let ctr = parse_opt(
+            "contract mmproj_fingerprint",
+            contract.mmproj_fingerprint.as_deref(),
+        )?;
+        if let (Some(ref c), Some(ref g)) = (&ctr, &cfg) {
+            if !crate::ledger::constant_time_eq(c.as_bytes(), g.as_bytes()) {
+                return Err(MindfallError::Authorization(format!(
+                    "config mmproj_fingerprint '{g}' conflicts with serving contract mmproj_fingerprint '{c}'"
+                )));
+            }
         }
+        if let (Some(ref c), Some(ref o)) = (&ctr, &ovr) {
+            if !crate::ledger::constant_time_eq(c.as_bytes(), o.as_bytes()) {
+                return Err(MindfallError::Authorization(format!(
+                    "override mmproj_fingerprint '{o}' conflicts with serving contract mmproj_fingerprint '{c}'"
+                )));
+            }
+        }
+        if let (Some(ref g), Some(ref o)) = (&cfg, &ovr) {
+            if !crate::ledger::constant_time_eq(g.as_bytes(), o.as_bytes()) {
+                return Err(MindfallError::Authorization(format!(
+                    "override mmproj_fingerprint '{o}' conflicts with config mmproj_fingerprint '{g}'"
+                )));
+            }
+        }
+        Ok(ovr.or(cfg).or(ctr))
     }
 
     /// Resolve matching multimodal `MHSP v3` page manifest candidates via the v2 scoped catalog
@@ -12102,7 +12222,14 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             let rejection = rejection.or_else(|| {
                 if let Some(ref exp_mmproj) = norm_mmproj_fp {
                     match manifest.mmproj_fingerprint.as_deref() {
-                        Some(got) if got.eq_ignore_ascii_case(exp_mmproj) => None,
+                        Some(got)
+                            if crate::ledger::constant_time_eq(
+                                got.to_ascii_lowercase().as_bytes(),
+                                exp_mmproj.as_bytes(),
+                            ) =>
+                        {
+                            None
+                        }
                         _ => Some(format!(
                             "page {page_ref} mmproj_fingerprint does not match expected '{exp_mmproj}'"
                         )),
@@ -12147,7 +12274,10 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         Ok((counts, matched, eff_cap, eff_tok_ceiling))
     }
 
-    /// Select and verify a matching multimodal `MHSP v3` page from `page_store` via the v2 catalog.
+    /// Select, authorize against a pinned DB snapshot (tenant, `allowed_repos`, active
+    /// `multimodal_evidence` revisions, temporal bounds, `kv_invalidation_outbox`, adapter
+    /// fingerprint, and optional HMAC), and verify a matching multimodal `MHSP v3` page from
+    /// `page_store` via the v2 catalog.
     #[allow(clippy::too_many_arguments)]
     pub fn select_multimodal_hybrid_page(
         &self,
@@ -12158,6 +12288,13 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         page_store: &crate::memory_page::MemoryPageStore,
     ) -> Result<Option<HybridPageSelection>> {
         let sys_sha = crate::memory_page::sha256_bytes_hex(system_prompt.unwrap_or("").as_bytes());
+        let expected_adapter = self.expected_hybrid_adapter_fp()?;
+        let frozen_read_ts = if self.config.use_wall_clock {
+            current_wall_clock_ns().max(self.config.now_ns)
+        } else {
+            self.config.now_ns
+        };
+        let snap = self.store.begin_turn_snapshot();
         let (counts, matched, eff_cap, eff_tok_ceiling) = self
             .select_multimodal_hybrid_page_manifest_candidates(
                 HybridFamily::Qwen4,
@@ -12168,7 +12305,42 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 page_store,
             )?;
         let explicit_target = self.kv_page_ref.is_some();
-        for (page_ref, _manifest) in matched {
+        for (page_ref, cand_manifest) in matched {
+            if let Some(key) = self.config.page_hmac_key.as_ref().map(|k| k.as_bytes()) {
+                if let Err(err) = cand_manifest.verify_hmac(key) {
+                    if explicit_target {
+                        return Err(err);
+                    }
+                    continue;
+                }
+            }
+            if let Err(err) = self.authorize_multimodal_hybrid_manifest(
+                &page_ref,
+                &cand_manifest,
+                snap.snapshot(),
+                frozen_read_ts,
+            ) {
+                if explicit_target {
+                    return Err(err);
+                }
+                continue;
+            }
+            let page_adapter = match cand_manifest.adapter_fingerprint.as_deref() {
+                Some(fp) => hex_decode_32(fp).ok_or_else(|| {
+                    MindfallError::Validation(format!(
+                        "hybrid page {page_ref} adapter_fingerprint is not a 64-character hex SHA-256"
+                    ))
+                })?,
+                None => [0u8; HYBRID_FINGERPRINT_BYTES],
+            };
+            if page_adapter != expected_adapter {
+                if explicit_target {
+                    return Err(MindfallError::Authorization(format!(
+                        "hybrid page {page_ref} adapter_fingerprint does not match the loaded adapter"
+                    )));
+                }
+                continue;
+            }
             if let Some(selection) = self.load_verified_hybrid_selection_with_caps(
                 HybridFamily::Qwen4,
                 page_ref,
@@ -12177,7 +12349,19 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 eff_cap,
                 eff_tok_ceiling,
                 explicit_target,
+                true,
             )? {
+                if let Err(err) = self.authorize_multimodal_hybrid_manifest(
+                    &selection.page_ref,
+                    &selection.manifest,
+                    snap.snapshot(),
+                    frozen_read_ts,
+                ) {
+                    if explicit_target {
+                        return Err(err);
+                    }
+                    continue;
+                }
                 return Ok(Some(selection));
             }
         }
@@ -12412,18 +12596,40 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
         };
         let raw = raw_manifest_parts.join("\n").into_bytes();
         let lat_sha = hex_encode(&sha256_bytes(&latent));
-        let page_ref = format!("hs_mm_{}_{}", family.as_str(), &lat_sha[..32]);
         let geometry = crate::memory_page::hybrid_manifest_geometry(family, &latent, page.n_pos)?;
         let first = ordered_revisions[0].clone();
+        let policy_generation = self.config.min_policy_generation.max(1);
         let sys_sha =
             crate::memory_page::sha256_bytes_hex(eff_system_prompt.unwrap_or("").as_bytes());
+        // Scope multimodal page_ref by principal, policy, system prompt, mmproj, ordered
+        // revisions, and latent digest so identical media across tenants, repos, or re-archives
+        // never collide in the immutable page store.
+        let mut ref_scope = format!(
+            "hs_mm:{}:{}:{}:{}:{}:{}:{lat_sha}",
+            family.as_str(),
+            self.config.tenant_id,
+            first.repo_id,
+            policy_generation,
+            sys_sha,
+            resolved_mmproj_fp.as_deref().unwrap_or(""),
+        );
+        for rev in &ordered_revisions {
+            use std::fmt::Write as _;
+            let _ = write!(
+                ref_scope,
+                "|{}:{}:{}:{}:{}",
+                rev.memory_id, rev.revision_id, rev.repo_id, rev.lineage_id, rev.content_hash
+            );
+        }
+        let scoped_sha = hex_encode(&sha256_bytes(ref_scope.as_bytes()));
+        let page_ref = format!("hs_mm_{}_{}", family.as_str(), &scoped_sha[..32]);
         let mut manifest = crate::memory_page::MemoryPageManifest {
             memory_id: first.memory_id,
             revision_id: first.revision_id,
             parent_id: None,
             lineage_id: first.lineage_id,
             principal_scope: (self.config.tenant_id, first.repo_id),
-            policy_generation: self.config.min_policy_generation.max(1),
+            policy_generation,
             transaction_generation: if let Some(ref alloc) = self.turn_ids {
                 alloc.next_seq()?
             } else {
@@ -12550,9 +12756,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             limit: self.config.candidate_k.max(32),
             candidate_k: self.config.candidate_k.max(64),
         };
-        let hits = self
-            .store
-            .search_with_records_weighted_at(&req, weights, Some(snapshot))?;
+        let hits = self.store.search_with_records_weighted_at_kind(
+            &req,
+            weights,
+            Some(snapshot),
+            Some("multimodal_evidence"),
+        )?;
         let mut seen = HashSet::new();
         let mut revs = Vec::new();
         for (rec, _row_id, _score) in hits {
@@ -12903,6 +13112,7 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
                 eff_cap,
                 eff_tok_ceiling,
                 explicit_target,
+                true,
             )?
             else {
                 continue;
@@ -13039,12 +13249,12 @@ impl<B: LlamaBackend> MindfallRuntime<B> {
             Some(false) => BackendInjectionConfirmation::Denied,
             None => BackendInjectionConfirmation::Unknown,
         };
-        let execution_route =
-            if backend_injection_confirmation == BackendInjectionConfirmation::Confirmed {
-                Some(ExecutionRoute::LatentKvInjection)
-            } else {
-                None
-            };
+        if backend_injection_confirmation != BackendInjectionConfirmation::Confirmed {
+            return Err(MindfallError::Runtime(format!(
+                "multimodal suffix-only restore for page '{page_ref}' was not confirmed by backend (confirmation={backend_injection_confirmation:?}): failing closed"
+            )));
+        }
+        let execution_route = Some(ExecutionRoute::LatentKvInjection);
         let kv_telemetry = self.backend.last_kv_turn_telemetry().map(|mut t| {
             t.retrieval_ms = Some(retrieval_ms);
             t.page_resolution_ms = Some(page_resolution_ms);

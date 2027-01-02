@@ -1041,16 +1041,35 @@ pub fn estimate_mhsp_page_sizes_with_version(
 /// expanded_bytes_per_token)` from a `Qwen4Header` and its per-layer table so callers can
 /// bound hybrid prefix packing strictly inside `MAX_HYBRID_PAGE_BYTES` for any `n_kv_heads` /
 /// `head_dim` / `n_qsa` / `n_gdn` configuration.
+///
+/// Accounts conservatively for the 272-byte `MHSP v3` multimodal header so both v1/v2 (228 B)
+/// and v3 (272 B) pages stay strictly inside the configured byte cap.
 pub fn estimate_mhsp_budget_geometry(
     header: &Qwen4Header,
     rows: &[Qwen4LayerRow],
+) -> Result<HybridPageBudgetGeometry> {
+    estimate_mhsp_budget_geometry_with_version(header, rows, true)
+}
+
+/// Version-aware variant of [`estimate_mhsp_budget_geometry`] accounting for the 228-byte
+/// `MHSP v1/v2` header (`is_v3 = false`) or the 272-byte `MHSP v3` header (`is_v3 = true`).
+pub fn estimate_mhsp_budget_geometry_with_version(
+    header: &Qwen4Header,
+    rows: &[Qwen4LayerRow],
+    is_v3: bool,
 ) -> Result<HybridPageBudgetGeometry> {
     let mut one_rows = rows.to_vec();
     for r in &mut one_rows {
         r.n_pool = 1u32.checked_div(r.pool_stride).unwrap_or(0);
     }
-    let at_one = estimate_mhsp_page_sizes(header, &one_rows, 1, HybridRecurrentQuant::Fp32)?
-        .expanded_total_bytes;
+    let at_one = estimate_mhsp_page_sizes_with_version(
+        header,
+        &one_rows,
+        1,
+        HybridRecurrentQuant::Fp32,
+        is_v3,
+    )?
+    .expanded_total_bytes;
     let kv_f32_per_layer_per_tok = checked_u64_product(
         &[2, header.n_kv_heads as u64, header.head_dim as u64, 4],
         "MHSP per-token FP32 KV bytes",
@@ -1386,6 +1405,99 @@ impl Qwen4StatePage {
         out.extend_from_slice(&family_header);
         out.extend_from_slice(&payload);
         Ok(out)
+    }
+
+    /// Validate the complete wire structure of an `MHSP` v1/v2/v3 page (envelope, family header,
+    /// v3 multimodal extension, per-layer row table topology, exact wire payload length, and
+    /// materialized FP32 byte ceiling) in `O(n_layers)` without allocating tensor payload buffers.
+    pub fn validate_wire_structure(
+        bytes: &[u8],
+    ) -> Result<(
+        HybridEnvelope,
+        Qwen4PageSizeEstimate,
+        Option<MhspMultimodalExt>,
+    )> {
+        let family = detect_hybrid_family(bytes)?;
+        if family != HybridFamily::Qwen4 {
+            return Err(MindfallError::Validation(format!(
+                "expected an MHSP page, got {} magic",
+                family.as_str()
+            )));
+        }
+        let envelope = HybridEnvelope::decode(bytes)?;
+        let recurrent_quant = envelope.recurrent_quant()?;
+        let is_v3 = envelope.version == HYBRID_STATE_PAGE_VERSION_V3;
+        let (header_bytes, payload_bytes) = split_header_payload(bytes, &envelope)?;
+        let (header, multimodal_ext) = if is_v3 {
+            let expected_inner = MHSP_FIXED_HEADER_BYTES + MHSP_MM_EXT_BYTES;
+            if header_bytes.len() != expected_inner {
+                return Err(MindfallError::Validation(format!(
+                    "MHSP v3 inner header must be {expected_inner} bytes (header_bytes={MHSP_V3_HEADER_BYTES}), got {}",
+                    header_bytes.len()
+                )));
+            }
+            let h = Qwen4Header::decode(&header_bytes[..MHSP_FIXED_HEADER_BYTES])?;
+            let ext = MhspMultimodalExt::decode(
+                &header_bytes[MHSP_FIXED_HEADER_BYTES..],
+                envelope.n_pos,
+                envelope.tmax,
+                h.head_dim,
+            )?;
+            (h, Some(ext))
+        } else {
+            let h = Qwen4Header::decode(header_bytes)?;
+            (h, None)
+        };
+
+        let n_pos = envelope.n_pos;
+        let mut r = HybridReader::new(payload_bytes);
+        let expected_rows = (header.n_layers as usize)
+            .checked_add(header.has_mtp as usize)
+            .ok_or_else(|| {
+                MindfallError::Validation("MHSP n_layers + has_mtp row count overflow".into())
+            })?;
+        let max_rows = r.remaining() / MHSP_LAYER_ROW_BYTES;
+        if expected_rows > max_rows {
+            return Err(MindfallError::Validation(format!(
+                "MHSP per-layer table declares {expected_rows} rows but only {max_rows} fit in the {} remaining payload bytes",
+                r.remaining()
+            )));
+        }
+        let mut rows: Vec<Qwen4LayerRow> = Vec::new();
+        rows.try_reserve_exact(expected_rows).map_err(|e| {
+            MindfallError::Validation(format!("MHSP per-layer table allocation failed: {e}"))
+        })?;
+        for _ in 0..expected_rows {
+            rows.push(Qwen4LayerRow::decode(&mut r)?);
+        }
+
+        validate_mhsp_topology(&header, &rows, n_pos)?;
+        let sizes =
+            estimate_mhsp_page_sizes_with_version(&header, &rows, n_pos, recurrent_quant, is_v3)?;
+        debug_assert_eq!(envelope.header_bytes as u64, sizes.header_bytes);
+        let expected_body_bytes = sizes
+            .wire_body_bytes
+            .checked_add(sizes.tail_bytes)
+            .ok_or_else(|| MindfallError::Validation("MHSP payload size overflow".into()))?;
+        if expected_body_bytes != r.remaining() as u64 {
+            return Err(MindfallError::Validation(format!(
+                "MHSP payload body length {} does not match header/row geometry ({expected_body_bytes} bytes expected, including tok_hist)",
+                r.remaining()
+            )));
+        }
+        if sizes.wire_total_bytes > MAX_HYBRID_PAGE_BYTES as u64 {
+            return Err(MindfallError::Validation(format!(
+                "MHSP page {} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling",
+                sizes.wire_total_bytes
+            )));
+        }
+        if sizes.expanded_total_bytes > MAX_HYBRID_PAGE_BYTES as u64 {
+            return Err(MindfallError::Validation(format!(
+                "MHSP expanded FP32 size {} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling",
+                sizes.expanded_total_bytes
+            )));
+        }
+        Ok((envelope, sizes, multimodal_ext))
     }
 
     /// Decode and validate an `MHSP` v1, v2, or v3 page, restoring any quantized `gdn.state`

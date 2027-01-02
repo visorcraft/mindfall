@@ -4211,10 +4211,16 @@ fn verify_manifest_matches_mhsp_multimodal_ext(
                         manifest.payload_reference
                     )));
                 }
-                if manifest.next_image_idx.is_some_and(|n| n != 0) {
+                if manifest.next_image_idx.is_some() {
                     return Err(MindfallError::Validation(format!(
-                        "page {} manifest next_image_idx {:?} must be 0 when MHSP v3 HAS_MEDIA is unset",
+                        "page {} manifest declares next_image_idx {:?} but MHSP v3 HAS_MEDIA is unset",
                         manifest.payload_reference, manifest.next_image_idx
+                    )));
+                }
+                if manifest.mmproj_fingerprint.is_some() {
+                    return Err(MindfallError::Validation(format!(
+                        "page {} manifest declares mmproj_fingerprint but MHSP v3 HAS_MEDIA is unset",
+                        manifest.payload_reference
                     )));
                 }
             }
@@ -4232,15 +4238,15 @@ fn verify_manifest_matches_mhsp_multimodal_ext(
                     )));
                 }
             } else {
-                if manifest.mrope_delta.is_some_and(|d| d != 0) {
+                if manifest.mrope_delta.is_some() {
                     return Err(MindfallError::Validation(format!(
-                        "page {} manifest mrope_delta {:?} must be 0 when MHSP v3 HAS_CANVAS_MROPE is unset",
+                        "page {} manifest declares mrope_delta {:?} but MHSP v3 HAS_CANVAS_MROPE is unset",
                         manifest.payload_reference, manifest.mrope_delta
                     )));
                 }
-                if manifest.mrope_sec.is_some_and(|s| s != [0, 0, 0]) {
+                if manifest.mrope_sec.is_some() {
                     return Err(MindfallError::Validation(format!(
-                        "page {} manifest mrope_sec {:?} must be [0,0,0] when MHSP v3 HAS_CANVAS_MROPE is unset",
+                        "page {} manifest declares mrope_sec {:?} but MHSP v3 HAS_CANVAS_MROPE is unset",
                         manifest.payload_reference, manifest.mrope_sec
                     )));
                 }
@@ -5022,16 +5028,20 @@ impl PageCatalogEntry {
         let mut constituents = Vec::new();
         let mut seen = HashSet::new();
         let mut constituents_valid = true;
-        if manifest.is_composite() && !manifest.ordered_revisions.is_empty() {
+        if is_composite_hybrid && manifest.validate_multimodal_fields().is_err() {
+            // Multimodal-invalid composite hybrid manifest (e.g. malformed `media_digest` or
+            // `mmproj_fingerprint`, or incomplete multimodal field combos): fail closed in the
+            // catalog by marking `constituents_valid = false` with empty constituents so
+            // `validate_v2()` accepts it without infinite rebuilds while all exact-bundle and
+            // multimodal lookups exclude it.
+            constituents_valid = false;
+        } else if manifest.is_composite() && !manifest.ordered_revisions.is_empty() {
             for rev in &manifest.ordered_revisions {
                 if seen.insert(rev.memory_id) {
                     constituents.push(rev.memory_id);
                 }
             }
         } else if is_composite_hybrid {
-            // Schema-2 composite hybrid manifest with empty `ordered_revisions` is schema-invalid:
-            // mark `constituents_valid = false` so `validate_v2()` accepts it without infinite
-            // cold-load rebuilds while exact-bundle lookups cleanly ignore it.
             constituents_valid = false;
         } else if let Ok(ids) = manifest.resolve_constituent_memory_ids(&[], &[]) {
             for id in ids {
@@ -5074,7 +5084,6 @@ impl PageCatalogEntry {
             manifest
                 .media_digest
                 .as_deref()
-                .filter(|d| is_valid_nonzero_hex64(d))
                 .map(str::to_ascii_lowercase)
         } else {
             None
@@ -5083,7 +5092,6 @@ impl PageCatalogEntry {
             manifest
                 .mmproj_fingerprint
                 .as_deref()
-                .filter(|fp| is_valid_nonzero_hex64(fp))
                 .map(str::to_ascii_lowercase)
         } else {
             None
@@ -6969,6 +6977,7 @@ impl MemoryPageStore {
         payload: &PagePayload,
     ) -> Result<()> {
         validate_safe_ref(&manifest.payload_reference)?;
+        manifest.validate_multimodal_fields()?;
         let _dir_guard = DirWriteGuard::enter(self);
         let _lock = self.acquire_page_store_lock()?;
         let raw_path = self
@@ -17501,8 +17510,88 @@ impl MemoryPageManifest {
         HybridFamily::from_representation_kind(&self.representation_kind)
     }
 
+    /// Whether this manifest carries any `MHSP v3` multimodal or Canvas M-RoPE field.
+    pub fn has_multimodal_fields(&self) -> bool {
+        self.media_digest.is_some()
+            || self.mrope_delta.is_some()
+            || self.mrope_sec.is_some()
+            || self.next_image_idx.is_some()
+            || self.mmproj_fingerprint.is_some()
+    }
+
+    /// Fail closed on any `MHSP v3` multimodal or Canvas M-RoPE manifest field invariant.
+    pub fn validate_multimodal_fields(&self) -> Result<()> {
+        let has_any_mm = self.has_multimodal_fields();
+        if !has_any_mm {
+            return Ok(());
+        }
+        if !self.is_composite() {
+            return Err(MindfallError::Validation(
+                "multimodal manifest fields are only permitted on schema-2 composite qwen4 manifests"
+                    .into(),
+            ));
+        }
+        if self.hybrid_family() != Some(HybridFamily::Qwen4) {
+            return Err(MindfallError::Validation(
+                "schema-2 multimodal manifest fields are only supported for qwen4_hybrid_state (MHSP v3)"
+                    .into(),
+            ));
+        }
+        if self.media_digest.is_some() != self.next_image_idx.is_some() {
+            return Err(MindfallError::Validation(
+                "schema-2 composite manifest media_digest and next_image_idx must either both be present or both be absent"
+                    .into(),
+            ));
+        }
+        if let Some(ref digest) = self.media_digest {
+            if !is_valid_nonzero_hex64(digest) {
+                return Err(MindfallError::Validation(
+                    "schema-2 composite manifest media_digest must be a non-zero 64-character hex SHA-256"
+                        .into(),
+                ));
+            }
+            match self.next_image_idx {
+                Some(idx) if (1..=MHSP_MAX_NEXT_IMAGE_IDX).contains(&idx) => {}
+                other => {
+                    return Err(MindfallError::Validation(format!(
+                        "schema-2 composite manifest with media_digest requires next_image_idx in 1..={MHSP_MAX_NEXT_IMAGE_IDX} (got {other:?})"
+                    )));
+                }
+            }
+        }
+        if self.mrope_delta.is_some() != self.mrope_sec.is_some() {
+            return Err(MindfallError::Validation(
+                "schema-2 composite manifest mrope_delta and mrope_sec must either both be present or both be absent"
+                    .into(),
+            ));
+        }
+        if let Some(sec) = self.mrope_sec {
+            if sec.contains(&0) {
+                return Err(MindfallError::Validation(format!(
+                    "schema-2 composite manifest mrope_sec {:?} must have all 3 axes > 0",
+                    sec
+                )));
+            }
+        }
+        if let Some(ref mmproj_fp) = self.mmproj_fingerprint {
+            if self.media_digest.is_none() {
+                return Err(MindfallError::Validation(
+                    "schema-2 composite manifest mmproj_fingerprint requires media_digest".into(),
+                ));
+            }
+            if !is_valid_nonzero_hex64(mmproj_fp) {
+                return Err(MindfallError::Validation(
+                    "schema-2 composite manifest mmproj_fingerprint must be a non-zero 64-character hex SHA-256"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Fail closed on any schema-2 manifest invariant.
     pub fn validate_composite_schema(&self) -> Result<()> {
+        self.validate_multimodal_fields()?;
         if !self.is_composite() {
             return Ok(());
         }
@@ -17524,46 +17613,6 @@ impl MemoryPageManifest {
         }
         for rev in &self.ordered_revisions {
             rev.validate_identity()?;
-        }
-        let has_any_mm = self.media_digest.is_some()
-            || self.mrope_delta.is_some()
-            || self.mrope_sec.is_some()
-            || self.next_image_idx.is_some()
-            || self.mmproj_fingerprint.is_some();
-        if has_any_mm && self.hybrid_family() != Some(HybridFamily::Qwen4) {
-            return Err(MindfallError::Validation(
-                "schema-2 multimodal manifest fields are only supported for qwen4_hybrid_state (MHSP v3)"
-                    .into(),
-            ));
-        }
-        if let Some(ref digest) = self.media_digest {
-            if !is_valid_nonzero_hex64(digest) {
-                return Err(MindfallError::Validation(
-                    "schema-2 composite manifest media_digest must be a non-zero 64-character hex SHA-256"
-                        .into(),
-                ));
-            }
-            if self.next_image_idx == Some(0) {
-                return Err(MindfallError::Validation(
-                    "schema-2 composite manifest with media_digest requires next_image_idx in 1..=16"
-                        .into(),
-                ));
-            }
-        }
-        if let Some(ref mmproj_fp) = self.mmproj_fingerprint {
-            if !is_valid_nonzero_hex64(mmproj_fp) {
-                return Err(MindfallError::Validation(
-                    "schema-2 composite manifest mmproj_fingerprint must be a non-zero 64-character hex SHA-256"
-                        .into(),
-                ));
-            }
-        }
-        if let Some(idx) = self.next_image_idx {
-            if idx > MHSP_MAX_NEXT_IMAGE_IDX {
-                return Err(MindfallError::Validation(format!(
-                    "schema-2 composite manifest next_image_idx {idx} exceeds maximum {MHSP_MAX_NEXT_IMAGE_IDX}"
-                )));
-            }
         }
         Ok(())
     }
@@ -17602,6 +17651,85 @@ fn hybrid_position_contract(recorded: &[u8], n_pos: u32, tmax: u32) -> String {
         String::from_utf8_lossy(recorded).into_owned()
     };
     format!("{base}:n_pos={n_pos}:tmax={tmax}")
+}
+
+/// Decode a `Qwen4StatePage` into canonical manifest geometry without re-decoding bytes.
+pub fn hybrid_manifest_geometry_from_qwen4(
+    decoded: &Qwen4StatePage,
+) -> Result<HybridManifestGeometry> {
+    let recurrent_quant = decoded.recurrent_quant()?;
+    let header = &decoded.header;
+    let mut layer_set: Vec<u16> = decoded
+        .layers
+        .iter()
+        .map(|layer| layer.row.layer_id)
+        .collect();
+    layer_set.sort_unstable();
+    Ok(HybridManifestGeometry {
+        layer_set,
+        shape: vec![
+            decoded.envelope.n_pos as usize,
+            header.n_kv_heads as usize,
+            header.head_dim as usize,
+        ],
+        dtype: header.kv_type.as_str().to_string(),
+        quantization: hybrid_quantization_label(header.kv_type.as_u8(), recurrent_quant),
+        position_contract: hybrid_position_contract(
+            &[],
+            decoded.envelope.n_pos,
+            decoded.envelope.tmax,
+        ),
+    })
+}
+
+/// Cross-check a manifest against an already-decoded `Qwen4StatePage` without re-decoding `.lat`.
+pub fn verify_manifest_and_decoded_qwen4(
+    manifest: &MemoryPageManifest,
+    decoded: &Qwen4StatePage,
+) -> Result<HybridPageSummary> {
+    manifest.validate_composite_schema()?;
+    let declared = manifest.hybrid_family().ok_or_else(|| {
+        MindfallError::Validation(format!(
+            "page {} carries qwen4 hybrid magic but manifest representation_kind is '{}'",
+            manifest.payload_reference, manifest.representation_kind
+        ))
+    })?;
+    let recurrent_quant = decoded.recurrent_quant()?;
+    let rows: Vec<_> = decoded.layers.iter().map(|l| l.row).collect();
+    let est = crate::qwen4_state_page::estimate_mhsp_page_sizes_with_version(
+        &decoded.header,
+        &rows,
+        decoded.envelope.n_pos,
+        recurrent_quant,
+        decoded.multimodal_ext.is_some(),
+    )?;
+    verify_manifest_matches_hybrid_envelope(
+        manifest,
+        &decoded.envelope,
+        declared,
+        HybridFamily::Qwen4,
+    )?;
+    verify_manifest_matches_mhsp_multimodal_ext(manifest, decoded.multimodal_ext.as_ref())?;
+    Ok(HybridPageSummary {
+        family: HybridFamily::Qwen4,
+        wire_version: decoded.envelope.version,
+        recurrent_quant,
+        n_pos: decoded.envelope.n_pos,
+        tmax: decoded.envelope.tmax,
+        expanded_fp32_bytes: est.expanded_total_bytes,
+        prefix_token_sha256_hex: decoded
+            .envelope
+            .prefix_token_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        ordered_memory_ids: manifest
+            .ordered_revisions
+            .iter()
+            .map(|r| r.memory_id)
+            .collect(),
+        multimodal_ext: decoded.multimodal_ext,
+    })
 }
 
 /// Decode the family header of a validated `CHSP` or `MHSP` page into canonical manifest geometry.
@@ -18052,12 +18180,34 @@ impl MemoryPageStore {
         Ok(marked)
     }
 
-    /// Decode and validate the hybrid `.lat` blob of one published page.
+    /// Decode and validate the `.raw`, combined checksum, and hybrid `.lat` blob of one published
+    /// page so `--inspect-pages` reclassification never masks tampered or missing `.raw` payloads.
     pub fn inspect_hybrid_page(&self, page_ref: &str) -> Result<HybridPageSummary> {
+        validate_safe_ref(page_ref)?;
         let manifest = self.read_manifest(page_ref)?;
+        if manifest.payload_reference != page_ref {
+            return Err(MindfallError::Validation(format!(
+                "manifest payload_reference '{}' != filename ref '{page_ref}'",
+                manifest.payload_reference
+            )));
+        }
+        let raw_path = self.root.join(format!("{page_ref}.raw"));
+        let raw = fs::read(&raw_path)
+            .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", raw_path.display())))?;
+        if sha256_bytes_hex(&raw) != manifest.content_hash {
+            return Err(MindfallError::Validation(format!(
+                "page {page_ref} raw payload SHA-256 mismatch"
+            )));
+        }
         let lat_path = self.root.join(format!("{page_ref}.lat"));
         let latent = fs::read(&lat_path)
             .map_err(|e| MindfallError::Runtime(format!("read {}: {e}", lat_path.display())))?;
+        let computed_checksum = compute_combined_checksum(&raw, Some(&latent));
+        if computed_checksum != manifest.checksum {
+            return Err(MindfallError::Validation(format!(
+                "page {page_ref} combined payload checksum mismatch"
+            )));
+        }
         verify_manifest_and_hybrid_blob(&manifest, &latent)
     }
 

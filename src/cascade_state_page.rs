@@ -588,6 +588,83 @@ impl CascadeStatePage {
         Ok(out)
     }
 
+    /// Validate the complete wire structure of a `CHSP` v1 or v2 page (envelope, family header,
+    /// exact wire payload length, and materialized FP32 byte ceiling) in `O(1)` without
+    /// allocating layer payload vectors.
+    pub fn validate_wire_structure(bytes: &[u8]) -> Result<(HybridEnvelope, u64)> {
+        let family = detect_hybrid_family(bytes)?;
+        if family != HybridFamily::Cascade {
+            return Err(MindfallError::Validation(format!(
+                "expected a CHSP page, got {} magic",
+                family.as_str()
+            )));
+        }
+        let envelope = HybridEnvelope::decode(bytes)?;
+        let recurrent_quant = envelope.recurrent_quant()?;
+        let (header_bytes, payload_bytes) = split_header_payload(bytes, &envelope)?;
+        let header = CascadeHeader::decode(header_bytes)?;
+
+        let conv_el = header.conv_elements()?;
+        let ssm_el = header.ssm_elements()?;
+        let tensor_bytes = header.attn_tensor_bytes(envelope.n_pos)?;
+        let conv_bytes = checked_byte_len(&[conv_el as u64, 4], "CHSP conv bytes")?;
+        let ssm_bytes = recurrent_quant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")?;
+        let mamba_layer_bytes = conv_bytes
+            .checked_add(ssm_bytes)
+            .ok_or_else(|| MindfallError::Validation("CHSP mamba layer byte overflow".into()))?;
+        let total_mamba_bytes = checked_byte_len(
+            &[header.n_mamba as u64, mamba_layer_bytes as u64],
+            "CHSP total mamba payload bytes",
+        )?;
+        let total_attn_bytes = checked_byte_len(
+            &[header.n_attn as u64, 2, tensor_bytes as u64],
+            "CHSP total attention payload bytes",
+        )?;
+        let last_hidden_bytes =
+            checked_byte_len(&[header.hidden as u64, 4], "CHSP last_hidden bytes")?;
+        let expected_payload_bytes = total_mamba_bytes
+            .checked_add(total_attn_bytes)
+            .and_then(|v| v.checked_add(last_hidden_bytes))
+            .ok_or_else(|| MindfallError::Validation("CHSP total payload size overflow".into()))?;
+        if expected_payload_bytes != payload_bytes.len() {
+            return Err(MindfallError::Validation(format!(
+                "CHSP payload length {} does not match header geometry ({expected_payload_bytes} bytes expected)",
+                payload_bytes.len()
+            )));
+        }
+        let expanded_mamba_layer = checked_byte_len(
+            &[
+                (conv_el as u64).checked_add(ssm_el as u64).ok_or_else(|| {
+                    MindfallError::Validation("CHSP expanded mamba element count overflow".into())
+                })?,
+                4,
+            ],
+            "CHSP expanded FP32 mamba layer",
+        )?;
+        let expanded_attn_bytes = checked_byte_len(
+            &[
+                header.n_attn as u64,
+                2,
+                header.attn_f32_tensor_bytes(envelope.n_pos)? as u64,
+            ],
+            "CHSP materialized FP32 attention payload",
+        )?;
+        let expanded_total = (envelope.header_bytes as usize)
+            .checked_add(checked_byte_len(
+                &[header.n_mamba as u64, expanded_mamba_layer as u64],
+                "CHSP expanded FP32 mamba payload",
+            )?)
+            .and_then(|v| v.checked_add(expanded_attn_bytes))
+            .and_then(|v| v.checked_add(last_hidden_bytes))
+            .ok_or_else(|| MindfallError::Validation("CHSP expanded FP32 size overflow".into()))?;
+        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+            return Err(MindfallError::Validation(format!(
+                "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
+        }
+        Ok((envelope, expanded_total as u64))
+    }
+
     /// Decode and validate a `CHSP` v1 or v2 page, restoring any v2 quantized `ssm_state` back
     /// to FP32 once on load. Any foreign magic fails closed.
     pub fn decode(bytes: &[u8]) -> Result<Self> {

@@ -2194,6 +2194,11 @@ where
                 .into(),
         );
     }
+    if cli.capture_hybrid_state && cli.multimodal_hybrid_turn {
+        return Err(
+            "--capture-hybrid-state cannot be combined with --multimodal-hybrid-turn".into(),
+        );
+    }
     let has_sculpt_overrides = kv_rank0_attn_bias_ovr.is_some()
         || kv_rank0_head_ramp_ovr.is_some()
         || kv_head_ramp_tokens_ovr.is_some()
@@ -2407,10 +2412,24 @@ fn inspect_hybrid_pages(
                 entry["codec_verified"] = serde_json::json!(true);
                 // Null when no --family-contract was supplied: fingerprints are unverifiable.
                 entry["fingerprint_match"] = match contract {
-                    Some(c) => serde_json::json!(
-                        manifest.model_fingerprint == c.model_fingerprint
-                            && manifest.tokenizer_fingerprint == c.tokenizer_fingerprint
-                    ),
+                    Some(c) => {
+                        let mmproj_ok = match c.mmproj_fingerprint.as_deref() {
+                            Some(exp_fp) if manifest.has_multimodal_fields() => {
+                                manifest.mmproj_fingerprint.as_deref().is_some_and(|got| {
+                                    mindfall::ledger::constant_time_eq(
+                                        got.to_ascii_lowercase().as_bytes(),
+                                        exp_fp.to_ascii_lowercase().as_bytes(),
+                                    )
+                                })
+                            }
+                            _ => true,
+                        };
+                        serde_json::json!(
+                            manifest.model_fingerprint == c.model_fingerprint
+                                && manifest.tokenizer_fingerprint == c.tokenizer_fingerprint
+                                && mmproj_ok
+                        )
+                    }
                     None => serde_json::Value::Null,
                 };
             }
@@ -5410,7 +5429,10 @@ fn resolve_cli_mmproj_fingerprint(cli: &CliArgs) -> mindfall::Result<Option<Stri
     };
     match (cli.mmproj_fingerprint.as_deref(), file_fp) {
         (Some(explicit), Some(computed)) => {
-            if !explicit.eq_ignore_ascii_case(&computed) {
+            if !mindfall::ledger::constant_time_eq(
+                explicit.to_ascii_lowercase().as_bytes(),
+                computed.as_bytes(),
+            ) {
                 return Err(mindfall::error::MindfallError::Validation(format!(
                     "--mmproj-fingerprint '{explicit}' disagrees with SHA-256 '{computed}' of --mmproj"
                 )));
@@ -5429,6 +5451,8 @@ fn run_multimodal_hybrid_capture<B: LlamaBackend + 'static>(
     kv_page_store: Option<Arc<MemoryPageStore>>,
 ) -> mindfall::Result<()> {
     const MAX_MM_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_MM_TOTAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+    let max_images = mindfall::qwen4_state_page::MHSP_MAX_NEXT_IMAGE_IDX as usize;
     let Some(path) = cli.family_contract.as_deref() else {
         return Err(mindfall::error::MindfallError::Validation(
             "--capture-multimodal-hybrid-state requires --family-contract".into(),
@@ -5446,16 +5470,25 @@ fn run_multimodal_hybrid_capture<B: LlamaBackend + 'static>(
             "--capture-multimodal-hybrid-state requires --kv-page-dir".into(),
         ));
     };
-    if cli.media_items.is_empty() {
-        return Err(mindfall::error::MindfallError::Validation(
-            "--capture-multimodal-hybrid-state requires at least one --media-item <MEM_ID>:<MIME>:<PATH>"
-                .into(),
-        ));
+    if cli.media_items.is_empty() || cli.media_items.len() > max_images {
+        return Err(mindfall::error::MindfallError::Validation(format!(
+            "--capture-multimodal-hybrid-state requires 1..={max_images} --media-item <MEM_ID>:<MIME>:<PATH> entries (got {})",
+            cli.media_items.len()
+        )));
     }
     let resolved_mmproj_fp = resolve_cli_mmproj_fingerprint(cli)?;
     let mut images = Vec::with_capacity(cli.media_items.len());
+    let mut total_image_bytes = 0u64;
     for (memory_id, mime_type, img_path) in &cli.media_items {
-        let media_bytes = read_bounded_bytes(img_path, MAX_MM_IMAGE_FILE_BYTES)?;
+        let remaining = MAX_MM_TOTAL_IMAGE_BYTES.saturating_sub(total_image_bytes);
+        if remaining == 0 {
+            return Err(mindfall::error::MindfallError::Validation(format!(
+                "aggregate --media-item payload exceeds {MAX_MM_TOTAL_IMAGE_BYTES}-byte cap before reading {}",
+                img_path.display()
+            )));
+        }
+        let media_bytes = read_bounded_bytes(img_path, MAX_MM_IMAGE_FILE_BYTES.min(remaining))?;
+        total_image_bytes = total_image_bytes.saturating_add(media_bytes.len() as u64);
         images.push(mindfall::runtime::HybridMultimodalImageInput {
             memory_id: *memory_id,
             mime_type: mime_type.clone(),
@@ -5532,6 +5565,8 @@ fn run_multimodal_hybrid_turn<B: LlamaBackend + 'static>(
     let report = match outcome {
         mindfall::runtime::MultimodalHybridTurnOutcome::Restored(out) => serde_json::json!({
             "restored": true,
+            "hybrid_state_restored": true,
+            "backend_injection_confirmation": format!("{:?}", out.backend_injection_confirmation),
             "answer": out.final_answer,
             "injected_page_ref": out.injected_page_ref,
             "injected_page_format": out.injected_page_format,
@@ -6235,7 +6270,13 @@ fn main() {
                 .collect();
             let mut reclassified = 0usize;
             for entry in report.pages.iter_mut() {
-                if !entry.ok && verified.contains(&entry.page_ref) {
+                let is_raw_or_checksum_err = entry.error.as_deref().is_some_and(|e| {
+                    e.contains("raw payload")
+                        || e.contains("combined payload checksum")
+                        || e.contains("read raw payload")
+                        || e.contains("manifest payload_reference")
+                });
+                if !entry.ok && !is_raw_or_checksum_err && verified.contains(&entry.page_ref) {
                     entry.ok = true;
                     entry.error = None;
                     reclassified += 1;
@@ -11195,5 +11236,30 @@ mod tests {
         assert!(att.session.is_none());
         assert!(att.page_store.is_none());
         assert!(att.page_ref.is_none());
+    }
+
+    #[test]
+    fn multimodal_cli_mode_conflicts_and_inspect_mmproj_match() {
+        assert!(
+            parse_args_from(
+                ["--capture-hybrid-state", "--multimodal-hybrid-turn"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .is_err(),
+            "--capture-hybrid-state cannot combine with --multimodal-hybrid-turn"
+        );
+        assert!(
+            parse_args_from(
+                [
+                    "--capture-multimodal-hybrid-state",
+                    "--multimodal-hybrid-turn"
+                ]
+                .into_iter()
+                .map(String::from),
+            )
+            .is_err(),
+            "--capture-multimodal-hybrid-state cannot combine with --multimodal-hybrid-turn"
+        );
     }
 }

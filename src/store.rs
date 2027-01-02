@@ -4300,6 +4300,201 @@ impl MindfallStore {
         Ok(())
     }
 
+    /// Atomically replace every active memory matching `(tenant_id, repo_id, memory_kind,
+    /// symbol_path)` under `mutation_lock` in a single MongrelDB transaction.
+    ///
+    /// Uses `find_by_symbol_path` (exact `BitmapEq` when indexed or exhaustively paginated
+    /// `FmContains` on a pinned snapshot) so prefix collisions can never hide an active
+    /// predecessor. Computes a strictly monotonic `effective_ts_ns` above every active
+    /// predecessor's `valid_from_ts`, supersedes the newest predecessor (`state = "superseded"`),
+    /// retires any extra active duplicates (`state = "retired"`), emits a
+    /// `kv_invalidation_outbox` receipt for every superseded/retired predecessor, and inserts
+    /// the replacement active record in one atomic transaction.
+    pub fn upsert_active_symbol_superseding<F>(
+        &self,
+        tenant_id: i64,
+        repo_id: i64,
+        memory_kind: &str,
+        symbol_path: &str,
+        requested_ts_ns: i64,
+        build_input: F,
+    ) -> Result<(i64, i64)>
+    where
+        F: FnOnce(i64, i64, i64) -> Result<MemoryInput>,
+    {
+        self.ensure_writable("upsert_active_symbol_superseding")?;
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| MindfallError::Runtime("mutation_lock poisoned".into()))?;
+
+        let mut prior_active: Vec<MemoryRecord> = self
+            .find_by_symbol_path(tenant_id, repo_id, symbol_path, None)?
+            .into_iter()
+            .filter(|r| {
+                r.tenant_id == tenant_id
+                    && r.repo_id == repo_id
+                    && r.state == "active"
+                    && r.memory_kind == memory_kind
+                    && r.symbol_path == symbol_path
+            })
+            .collect();
+        prior_active.sort_by(|a, b| {
+            b.valid_from_ts
+                .cmp(&a.valid_from_ts)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let mut effective_ts = requested_ts_ns;
+        for prev in &prior_active {
+            let min_next_ts = prev.valid_from_ts.checked_add(1).ok_or_else(|| {
+                MindfallError::Validation(format!(
+                    "timestamp overflow superseding memory {}",
+                    prev.id
+                ))
+            })?;
+            effective_ts = effective_ts.max(min_next_ts);
+        }
+
+        let new_id = self.try_next_memory_id()?;
+        let origin_lineage_id = prior_active
+            .first()
+            .map(|prev| prev.origin_lineage_id)
+            .unwrap_or(new_id);
+        let new_input = build_input(new_id, origin_lineage_id, effective_ts)?;
+
+        if new_input.id != new_id || new_input.id <= 0 {
+            return Err(MindfallError::Validation(format!(
+                "replacement memory id {} must match allocated positive id {new_id}",
+                new_input.id
+            )));
+        }
+        if new_input.tenant_id != tenant_id
+            || new_input.repo_id != repo_id
+            || new_input.memory_kind != memory_kind
+            || new_input.symbol_path != symbol_path
+        {
+            return Err(MindfallError::Validation(
+                "replacement memory scope, kind, or symbol_path does not match atomic upsert target"
+                    .into(),
+            ));
+        }
+        Self::validate_trust_ring_on_write(&new_input)?;
+        self.ensure_memory_ids_absent_locked(&[new_input.id])?;
+
+        let mut active_new = new_input;
+        active_new.state = "active".into();
+        active_new.valid_from_ts = effective_ts;
+        active_new.valid_to_ts = VALID_OPEN_END;
+        active_new.superseded_by = None;
+
+        if prior_active.is_empty() {
+            self.insert_memory_batch_locked_with_outbox(std::slice::from_ref(&active_new), None)?;
+            return Ok((new_id, effective_ts));
+        }
+
+        let old_valid_to = effective_ts.checked_sub(1).ok_or_else(|| {
+            MindfallError::Validation(format!("timestamp underflow superseding memory {new_id}"))
+        })?;
+        let prior_ids: Vec<i64> = prior_active.iter().map(|r| r.id).collect();
+        let resolved_map = self.get_memories_with_row_ids_locked(&prior_ids)?;
+
+        let primary_old_id = prior_active[0].id;
+        let mut updates: Vec<(RowId, Vec<(u16, Value)>)> = Vec::with_capacity(prior_active.len());
+        for prev in &prior_active {
+            if active_new.id == prev.id {
+                return Err(MindfallError::Validation(format!(
+                    "replacement id={} collides with superseded old_id={}",
+                    active_new.id, prev.id
+                )));
+            }
+            let (existing, old_row_id) = resolved_map
+                .get(&prev.id)
+                .ok_or(MindfallError::NotFound(prev.id))?;
+            if active_new.trust_ring < existing.trust_ring {
+                return Err(MindfallError::Authorization(format!(
+                    "trust ring '{}' (rank {}) cannot supersede memory {} with higher trust ring '{}' (rank {})",
+                    active_new.trust_ring.as_str(),
+                    active_new.trust_ring.rank(),
+                    prev.id,
+                    existing.trust_ring.as_str(),
+                    existing.trust_ring.rank(),
+                )));
+            }
+            if existing.state != "active" {
+                return Err(MindfallError::Validation(format!(
+                    "cannot supersede non-active memory {} (state='{}')",
+                    prev.id, existing.state
+                )));
+            }
+            if existing.tenant_id != tenant_id || existing.repo_id != repo_id {
+                return Err(MindfallError::Validation(format!(
+                    "atomic upsert scope mismatch for old_id={}",
+                    prev.id
+                )));
+            }
+            let mut cols = vec![
+                (
+                    mem_col::STATE,
+                    Value::Bytes(if prev.id == primary_old_id {
+                        b"superseded".to_vec()
+                    } else {
+                        b"retired".to_vec()
+                    }),
+                ),
+                (mem_col::VALID_TO_TS, Value::Int64(old_valid_to)),
+            ];
+            if prev.id == primary_old_id {
+                cols.push((mem_col::SUPERSEDED_BY, Value::Int64(active_new.id)));
+            }
+            updates.push((*old_row_id, cols));
+        }
+
+        let new_mem_cells = self.build_memory_cells(&active_new)?;
+        let new_stats_cells = vec![
+            (stats_col::MEMORY_ID, Value::Int64(active_new.id)),
+            (stats_col::ACCESS_COUNT, Value::Int64(0)),
+            (
+                stats_col::LAST_ACCESSED_AT,
+                Value::Int64(active_new.ingested_at),
+            ),
+            (stats_col::EPISODIC_UTILITY, Value::Float64(0.0)),
+            (stats_col::FEEDBACK_COUNT, Value::Int64(0)),
+        ];
+
+        self.ensure_kv_inv_outbox_table_locked()?;
+        let (first_kv_inv_id, next_kv_inv_id) =
+            self.peek_kv_inv_id_range_locked(prior_active.len())?;
+        let mut kv_inv_rows = Vec::with_capacity(prior_active.len());
+        for (idx, prev) in prior_active.iter().enumerate() {
+            kv_inv_rows.push(vec![
+                (
+                    kv_inv_col::OUTBOX_ID,
+                    Value::Int64(first_kv_inv_id + idx as i64),
+                ),
+                (kv_inv_col::TENANT_ID, Value::Int64(tenant_id)),
+                (kv_inv_col::REPO_ID, Value::Int64(repo_id)),
+                (kv_inv_col::MEMORY_ID, Value::Int64(prev.id)),
+                (kv_inv_col::RECORDED_AT_NS, Value::Int64(effective_ts)),
+                (kv_inv_col::FLUSHED, Value::Int64(0)),
+            ]);
+        }
+
+        let mut txn = self.db.begin();
+        txn.update_many(MEMORIES_TABLE, updates)?;
+        txn.put(MEMORIES_TABLE, new_mem_cells)?;
+        txn.put(MEMORY_STATS_TABLE, new_stats_cells)?;
+        txn.put_batch(KV_INVALIDATION_OUTBOX_TABLE, kv_inv_rows)?;
+        self.reserve_next_id_lease_for(active_new.id)?;
+        txn.commit()?;
+        self.next_kv_inv_id.store(next_kv_inv_id, Ordering::SeqCst);
+        for prev in &prior_active {
+            self.invalidate_row_id_mapping(prev.id);
+        }
+        self.advance_next_id_in_memory(active_new.id);
+        Ok((new_id, effective_ts))
+    }
+
     /// Resolve a batch of memory IDs to `(MemoryRecord, RowId)` using the in-memory `id_to_rowid`
     /// point-lookup cache first and falling back to `O(1)` primary-key index lookups
     /// (`Query::pk`) through `query_for_current_principal_at` (preserving full RLS, column
@@ -5273,9 +5468,28 @@ impl MindfallStore {
         weights: RetrieverWeights,
         snapshot: Option<Snapshot>,
     ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
+        self.search_with_records_weighted_at_kind(req, weights, snapshot, None)
+    }
+
+    /// Snapshot-pinned weighted search with an optional DB-side `memory_kind` hard filter
+    /// applied BEFORE top-k ranking so non-matching memory kinds cannot evict matching hits
+    /// from the bounded result window.
+    pub fn search_with_records_weighted_at_kind(
+        &self,
+        req: &MindfallSearch,
+        weights: RetrieverWeights,
+        snapshot: Option<Snapshot>,
+        memory_kind: Option<&str>,
+    ) -> Result<Vec<(MemoryRecord, RowId, f64)>> {
         let weights = weights.validate()?;
         let effective = self.effective_search_for_store(req, weights)?;
         let mut search_req = build_search_request_with_content_weighted(&effective, weights)?;
+        if let Some(kind) = memory_kind {
+            search_req.must.push(Condition::BitmapEq {
+                column_id: mem_col::MEMORY_KIND,
+                value: kind.as_bytes().to_vec(),
+            });
+        }
         if !self.has_trust_ring_column.load(Ordering::Acquire) {
             if let Some(proj) = search_req.projection.as_mut() {
                 proj.retain(|&cid| cid != mem_col::TRUST_RING);

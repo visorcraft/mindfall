@@ -181,6 +181,10 @@ pub struct AsyncPageCompileRequest {
     /// upfront by the caller (e.g. from local tokenizer pre-check or contract).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid_expected_prefix_sha256: Option<String>,
+    /// Optional 64-hex SHA-256 fingerprint of the active multimodal projector (`mmproj`)
+    /// propagated into schema-2 `MHSP v3` manifests when compiling multimodal pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_mmproj_fingerprint: Option<String>,
 }
 
 impl AsyncPageCompileRequest {
@@ -301,7 +305,31 @@ impl AsyncPageCompileRequest {
             hybrid_max_prefix_tokens: None,
             hybrid_max_page_bytes: None,
             hybrid_expected_prefix_sha256: None,
+            hybrid_mmproj_fingerprint: None,
         })
+    }
+
+    /// Bind an optional 64-char non-zero hex SHA-256 multimodal projector (`mmproj`) fingerprint
+    /// propagated into schema-2 `MHSP v3` manifests on `from_hybrid_state`.
+    pub fn with_hybrid_mmproj_fingerprint(
+        mut self,
+        mmproj_fingerprint: Option<String>,
+    ) -> Result<Self> {
+        if let Some(ref raw) = mmproj_fingerprint {
+            let trimmed = raw.trim();
+            let valid = trimmed.len() == 64
+                && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                && !trimmed.bytes().all(|b| b == b'0');
+            if !valid {
+                return Err(MindfallError::Validation(format!(
+                    "hybrid_mmproj_fingerprint must be a non-zero 64-character hex digest (got '{raw}')"
+                )));
+            }
+            self.hybrid_mmproj_fingerprint = Some(trimmed.to_ascii_lowercase());
+        } else {
+            self.hybrid_mmproj_fingerprint = None;
+        }
+        Ok(self)
     }
 
     /// Bind an explicit expected `HybridEnvelope::prefix_token_sha256` (64-char hex) to this
@@ -736,7 +764,7 @@ impl CompiledPageArtifact {
             }
         }
         let env = HybridEnvelope::decode(&hybrid_bytes)?;
-        let _quant = env.recurrent_quant()?;
+        let recurrent_quant = env.recurrent_quant()?;
         if env.n_pos == 0 || env.tmax == 0 {
             return Err(MindfallError::Validation(format!(
                 "compiled hybrid page has invalid zero envelope bounds (n_pos={}, tmax={})",
@@ -751,9 +779,35 @@ impl CompiledPageArtifact {
                 )));
             }
         }
+        if env.prefix_token_sha256 == [0u8; 32] {
+            return Err(MindfallError::Validation(
+                "compiled hybrid page carries an all-zero prefix_token_sha256".into(),
+            ));
+        }
+
+        // Decode `Qwen4StatePage` at most once (reusing it for expanded-byte cap enforcement,
+        // geometry, multimodal extension binding, and final manifest cross-check).
+        let decoded_qwen4 = if family == HybridFamily::Qwen4 {
+            Some(crate::qwen4_state_page::Qwen4StatePage::decode(
+                &hybrid_bytes,
+            )?)
+        } else {
+            None
+        };
         if let Some(max_page_bytes) = request.hybrid_max_page_bytes {
-            let expanded =
-                crate::memory_page::hybrid_page_expanded_fp32_bytes(family, &hybrid_bytes)?;
+            let expanded = if let Some(ref page) = decoded_qwen4 {
+                let rows: Vec<_> = page.layers.iter().map(|l| l.row).collect();
+                crate::qwen4_state_page::estimate_mhsp_page_sizes_with_version(
+                    &page.header,
+                    &rows,
+                    page.envelope.n_pos,
+                    recurrent_quant,
+                    page.multimodal_ext.is_some(),
+                )?
+                .expanded_total_bytes
+            } else {
+                crate::memory_page::hybrid_page_expanded_fp32_bytes(family, &hybrid_bytes)?
+            };
             if (hybrid_bytes.len() as u64) > max_page_bytes || expanded > max_page_bytes {
                 return Err(MindfallError::Validation(format!(
                     "compiled hybrid page size (wire={} B, expanded_fp32={expanded} B) exceeds requested hybrid_max_page_bytes ceiling {max_page_bytes}",
@@ -761,12 +815,11 @@ impl CompiledPageArtifact {
                 )));
             }
         }
-        if env.prefix_token_sha256 == [0u8; 32] {
-            return Err(MindfallError::Validation(
-                "compiled hybrid page carries an all-zero prefix_token_sha256".into(),
-            ));
-        }
-        let geometry = hybrid_manifest_geometry(family, &hybrid_bytes, env.n_pos)?;
+        let geometry = if let Some(ref page) = decoded_qwen4 {
+            crate::memory_page::hybrid_manifest_geometry_from_qwen4(page)?
+        } else {
+            hybrid_manifest_geometry(family, &hybrid_bytes, env.n_pos)?
+        };
 
         let hex32 = |bytes: &[u8; 32]| -> String {
             let mut s = String::with_capacity(64);
@@ -869,13 +922,38 @@ impl CompiledPageArtifact {
             .clone()
             .unwrap_or_else(|| "\n\n".to_string());
 
-        let mm_ext = if family == HybridFamily::Qwen4
-            && env.version == crate::hybrid_state_page::HYBRID_STATE_PAGE_VERSION_V3
-        {
-            crate::qwen4_state_page::Qwen4StatePage::decode(&hybrid_bytes)?.multimodal_ext
-        } else {
-            None
+        let mm_ext = decoded_qwen4.as_ref().and_then(|page| page.multimodal_ext);
+        let mmproj_fingerprint = match request.hybrid_mmproj_fingerprint.as_deref() {
+            Some(raw_fp) => {
+                let fp = raw_fp.trim();
+                let valid = fp.len() == 64
+                    && fp.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !fp.bytes().all(|b| b == b'0');
+                if !valid {
+                    return Err(MindfallError::Validation(
+                        "compiled hybrid page hybrid_mmproj_fingerprint must be a non-zero 64-character hex SHA-256"
+                            .into(),
+                    ));
+                }
+                if !mm_ext.is_some_and(|ext| ext.has_media()) {
+                    return Err(MindfallError::Validation(
+                        "compiled hybrid page carries hybrid_mmproj_fingerprint but payload is not an MHSP v3 HAS_MEDIA page"
+                            .into(),
+                    ));
+                }
+                Some(fp.to_ascii_lowercase())
+            }
+            None => None,
         };
+        if let Some(ext) = mm_ext {
+            if ext.has_media() && (ext.next_image_idx as usize) != ordered_revisions.len() {
+                return Err(MindfallError::Validation(format!(
+                    "compiled MHSP v3 page next_image_idx {} does not match ordered evidence item count {}",
+                    ext.next_image_idx,
+                    ordered_revisions.len()
+                )));
+            }
+        }
         let (media_digest, mrope_delta, mrope_sec, next_image_idx) = match mm_ext {
             Some(ext) => (
                 ext.has_media().then(|| ext.media_digest_hex()),
@@ -932,10 +1010,14 @@ impl CompiledPageArtifact {
             mrope_delta,
             mrope_sec,
             next_image_idx,
-            mmproj_fingerprint: None,
+            mmproj_fingerprint,
         };
         manifest.validate_composite_schema()?;
-        verify_manifest_and_hybrid_blob(&manifest, &hybrid_bytes)?;
+        if let Some(ref page) = decoded_qwen4 {
+            crate::memory_page::verify_manifest_and_decoded_qwen4(&manifest, page)?;
+        } else {
+            verify_manifest_and_hybrid_blob(&manifest, &hybrid_bytes)?;
+        }
         if let Some(key) = hmac_key {
             manifest.sign_hmac(key.as_bytes())?;
         }

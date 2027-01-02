@@ -120,113 +120,55 @@ pub fn archive_multimodal_evidence(
     let modality_str = input.modality.as_str();
     let symbol_path = format!("media/{modality_str}/{}", input.media_ref);
 
-    // Check for any existing active multimodal_evidence record with the same
-    // (tenant_id, repo_id, modality, media_ref). Replacing or updating an image
-    // supersedes the prior active memory_id atomically and records a kv_invalidation_outbox
-    // receipt so any MHSP v3 page bound to the prior revision deterministically misses.
-    let existing_rows = store.db().query_for_current_principal(
-        MEMORIES_TABLE,
-        &Query {
-            conditions: vec![
-                Condition::BitmapEq {
-                    column_id: mem_col::TENANT_ID,
-                    value: input.tenant_id.to_be_bytes().to_vec(),
-                },
-                Condition::BitmapEq {
-                    column_id: mem_col::REPO_ID,
-                    value: input.repo_id.to_be_bytes().to_vec(),
-                },
-                Condition::BitmapEq {
-                    column_id: mem_col::MEMORY_KIND,
-                    value: b"multimodal_evidence".to_vec(),
-                },
-                Condition::BitmapEq {
-                    column_id: mem_col::STATE,
-                    value: b"active".to_vec(),
-                },
-                Condition::FmContains {
-                    column_id: mem_col::SYMBOL_PATH,
-                    pattern: symbol_path.as_bytes().to_vec(),
-                },
-            ],
-            limit: Some(MAX_MULTIMODAL_SCAN_ROWS),
-            offset: 0,
+    // Atomically discover and supersede/retire every existing active multimodal_evidence record
+    // with the exact same (tenant_id, repo_id, modality, media_ref) under `store.mutation_lock`
+    // in a single MongrelDB transaction, emitting a `kv_invalidation_outbox` receipt for each
+    // replaced revision so no MHSP v3 page bound to a prior revision can ever be reused.
+    let (id, effective_captured_at_ns) = store.upsert_active_symbol_superseding(
+        input.tenant_id,
+        input.repo_id,
+        "multimodal_evidence",
+        &symbol_path,
+        input.captured_at_ns,
+        |new_id, origin_lineage_id, effective_ts| {
+            let header = format!(
+                "modality={modality_str} media_ref={} media_sha256={media_sha256} media_bytes={} captured_at_ns={} source_revision={} redactions={}",
+                input.media_ref,
+                input.media_bytes.len(),
+                effective_ts,
+                input.source_revision,
+                redaction.redactions_applied
+            );
+            let content = format!("{header}\n{}", redaction.redacted_text);
+            let control = ExecutionControl::new(None);
+            let vec = embedder
+                .embed(EmbeddingRequest {
+                    texts: &[content.as_str()],
+                    control: &control,
+                    trace_id: "mindfall-multimodal-archive",
+                })?
+                .vectors
+                .into_iter()
+                .next();
+            Ok(MemoryInput {
+                id: new_id,
+                tenant_id: input.tenant_id,
+                repo_id: input.repo_id,
+                state: "active".to_string(),
+                memory_kind: "multimodal_evidence".to_string(),
+                origin_lineage_id,
+                symbol_path: symbol_path.clone(),
+                sparse_terms: encode_boosted_sparse_terms(&content, 2.5),
+                content,
+                dense_vec: vec,
+                valid_from_ts: effective_ts,
+                valid_to_ts: VALID_OPEN_END,
+                ingested_at: effective_ts,
+                superseded_by: None,
+                trust_ring: Default::default(),
+            })
         },
-        None,
     )?;
-    let mut prior_active: Vec<MemoryRecord> = existing_rows
-        .iter()
-        .filter_map(MemoryRecord::from_row)
-        .filter(|r| r.symbol_path == symbol_path)
-        .collect();
-    prior_active.sort_by(|a, b| {
-        b.valid_from_ts
-            .cmp(&a.valid_from_ts)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-
-    let effective_captured_at_ns = match prior_active.first() {
-        Some(prev) => {
-            let min_next_ts = prev.valid_from_ts.checked_add(1).ok_or_else(|| {
-                MindfallError::Validation(format!(
-                    "timestamp overflow superseding multimodal evidence memory {}",
-                    prev.id
-                ))
-            })?;
-            input.captured_at_ns.max(min_next_ts)
-        }
-        None => input.captured_at_ns,
-    };
-
-    let header = format!(
-        "modality={modality_str} media_ref={} media_sha256={media_sha256} media_bytes={} captured_at_ns={} source_revision={} redactions={}",
-        input.media_ref,
-        input.media_bytes.len(),
-        effective_captured_at_ns,
-        input.source_revision,
-        redaction.redactions_applied
-    );
-    let content = format!("{header}\n{}", redaction.redacted_text);
-    let control = ExecutionControl::new(None);
-    let vec = embedder
-        .embed(EmbeddingRequest {
-            texts: &[content.as_str()],
-            control: &control,
-            trace_id: "mindfall-multimodal-archive",
-        })?
-        .vectors
-        .into_iter()
-        .next();
-    let id = store.try_next_memory_id()?;
-    let origin_lineage_id = prior_active
-        .first()
-        .map(|prev| prev.origin_lineage_id)
-        .unwrap_or(id);
-    let rec = MemoryInput {
-        id,
-        tenant_id: input.tenant_id,
-        repo_id: input.repo_id,
-        state: "active".to_string(),
-        memory_kind: "multimodal_evidence".to_string(),
-        origin_lineage_id,
-        symbol_path,
-        sparse_terms: encode_boosted_sparse_terms(&content, 2.5),
-        content,
-        dense_vec: vec,
-        valid_from_ts: effective_captured_at_ns,
-        valid_to_ts: VALID_OPEN_END,
-        ingested_at: effective_captured_at_ns,
-        superseded_by: None,
-        trust_ring: Default::default(),
-    };
-    if let Some(prev) = prior_active.first() {
-        store.supersede_memory(prev.id, &rec, effective_captured_at_ns)?;
-        for dup in prior_active.iter().skip(1) {
-            store.retire_memory(dup.id, effective_captured_at_ns)?;
-        }
-    } else {
-        store.insert_memory(&rec)?;
-    }
 
     Ok(MultimodalEvidenceRecord {
         memory_id: id,
