@@ -14,7 +14,7 @@ use crate::schema::VALID_OPEN_END;
 use crate::store::{MemoryInput, MemoryRecord, MindfallSearch, MindfallStore, RetrieverWeights};
 use crate::tokenizer::encode_query_sparse_terms;
 
-const MAX_QUERY_LIMIT: usize = 50;
+pub const MAX_QUERY_LIMIT: usize = 50;
 const MAX_COUNT_GROUPS: usize = 64;
 const MAX_LOAD_IDS: usize = 20;
 const CONTROL_TAG_PREFIXES: [&str; 8] = [

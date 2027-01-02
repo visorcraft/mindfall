@@ -99,7 +99,10 @@ fn attach_family_contract(backend: TriPiBackend, cli: &CliArgs) -> TriPiBackend 
 fn configure_tripi_hybrid_backend(backend: TriPiBackend, cli: &CliArgs) -> TriPiBackend {
     let backend =
         attach_family_contract(backend, cli).with_keep_hybrid_resident(cli.hybrid_keep_resident);
-    match cli.max_hybrid_page_bytes {
+    match cli
+        .max_hybrid_page_bytes
+        .or(cli.contract_max_hybrid_page_bytes)
+    {
         Some(cap) => backend.with_max_hybrid_page_bytes(cap),
         None => backend,
     }
@@ -283,6 +286,18 @@ fn print_usage() {
     );
     println!(
         "  --max-hybrid-page-bytes <BYTES>  Cap one hybrid-state page transport (1..=268435456; default: --family-contract max_hybrid_page_bytes)"
+    );
+    println!(
+        "  --query-limit <N>       Default query / auto-KV retrieval chunk limit (1..=50, default: 5)"
+    );
+    println!(
+        "  --hybrid-prefix-limit <N>  Explicit chunk limit for ordered hybrid prefix packing (1..=50; default: max(--query-limit, 15))"
+    );
+    println!(
+        "  --hybrid-prefix-max-tokens <N>  Explicit token budget for ordered hybrid prefix packing (default: auto-derived from --max-hybrid-page-bytes)"
+    );
+    println!(
+        "  --hybrid-prefix-max-bytes <N>   Explicit UTF-8 byte budget for ordered hybrid prefix raw payload"
     );
     println!(
         "  --capture-hybrid-state  Capture, verify, and publish one schema-2 hybrid-state page for --prompt (never generates an answer)"
@@ -676,6 +691,16 @@ struct CliArgs {
     family_contract: Option<PathBuf>,
     /// Explicit `--max-hybrid-page-bytes` cap (1..=256 MiB).
     max_hybrid_page_bytes: Option<usize>,
+    /// Fallback hybrid page cap loaded from `--family-contract` when `--max-hybrid-page-bytes` is omitted.
+    contract_max_hybrid_page_bytes: Option<usize>,
+    /// Explicit `--query-limit` override (`1..=MAX_QUERY_LIMIT`, default `5`).
+    query_limit: usize,
+    /// Explicit `--hybrid-prefix-limit` override (`1..=MAX_QUERY_LIMIT`).
+    hybrid_prefix_limit: Option<usize>,
+    /// Explicit `--hybrid-prefix-max-tokens` override (`>= 1`).
+    hybrid_prefix_max_tokens: Option<usize>,
+    /// Explicit `--hybrid-prefix-max-bytes` override (`>= 1`).
+    hybrid_prefix_max_bytes: Option<usize>,
     /// `--capture-hybrid-state`: capture + publish one page, never generate an answer.
     capture_hybrid_state: bool,
     /// `--hybrid-disk-quant`: disk-only recurrent-state storage format (`fp32` v1 default,
@@ -855,6 +880,11 @@ where
         lora_memory_scale: None,
         family_contract: None,
         max_hybrid_page_bytes: None,
+        contract_max_hybrid_page_bytes: None,
+        query_limit: 5,
+        hybrid_prefix_limit: None,
+        hybrid_prefix_max_tokens: None,
+        hybrid_prefix_max_bytes: None,
         capture_hybrid_state: false,
         hybrid_disk_recurrent_quant: HybridRecurrentQuant::Fp32,
         hybrid_keep_resident: false,
@@ -1104,6 +1134,62 @@ where
                     ));
                 }
                 cli.max_hybrid_page_bytes = Some(n);
+            }
+            "--query-limit" => {
+                let v = args
+                    .next()
+                    .ok_or("--query-limit requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --query-limit '{v}'"))?;
+                if n == 0 || n > mindfall::protocol::MAX_QUERY_LIMIT {
+                    return Err(format!(
+                        "--query-limit must be in 1..={}",
+                        mindfall::protocol::MAX_QUERY_LIMIT
+                    ));
+                }
+                cli.query_limit = n;
+            }
+            "--hybrid-prefix-limit" => {
+                let v = args
+                    .next()
+                    .ok_or("--hybrid-prefix-limit requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --hybrid-prefix-limit '{v}'"))?;
+                if n == 0 || n > mindfall::protocol::MAX_QUERY_LIMIT {
+                    return Err(format!(
+                        "--hybrid-prefix-limit must be in 1..={}",
+                        mindfall::protocol::MAX_QUERY_LIMIT
+                    ));
+                }
+                cli.hybrid_prefix_limit = Some(n);
+            }
+            "--hybrid-prefix-max-tokens" => {
+                let v = args
+                    .next()
+                    .ok_or("--hybrid-prefix-max-tokens requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --hybrid-prefix-max-tokens '{v}'"))?;
+                if n == 0 {
+                    return Err("--hybrid-prefix-max-tokens must be > 0".into());
+                }
+                cli.hybrid_prefix_max_tokens = Some(n);
+            }
+            "--hybrid-prefix-max-bytes" => {
+                let v = args
+                    .next()
+                    .ok_or("--hybrid-prefix-max-bytes requires a positive integer")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --hybrid-prefix-max-bytes '{v}'"))?;
+                if n == 0 || n > MAX_HYBRID_PAGE_BYTES {
+                    return Err(format!(
+                        "--hybrid-prefix-max-bytes must be in 1..={MAX_HYBRID_PAGE_BYTES}"
+                    ));
+                }
+                cli.hybrid_prefix_max_bytes = Some(n);
             }
             "--capture-hybrid-state" => {
                 cli.capture_hybrid_state = true;
@@ -2099,11 +2185,11 @@ where
         let family = contract
             .family()
             .map_err(|e| format!("invalid --family-contract '{}': {e}", path.display()))?;
-        if cli.max_hybrid_page_bytes.is_none() && contract.max_hybrid_page_bytes > 0 {
+        if contract.max_hybrid_page_bytes > 0 {
             let capped = contract
                 .max_hybrid_page_bytes
                 .min(MAX_CLI_HYBRID_PAGE_BYTES as u64);
-            cli.max_hybrid_page_bytes = Some(capped as usize);
+            cli.contract_max_hybrid_page_bytes = Some(capped as usize);
         }
         cli.hybrid_separator = Some(contract.separator.clone());
         if family.requires_family_contract() {
@@ -4913,7 +4999,12 @@ fn build_runtime_kv_attachments(
             .and_then(|path| FamilyContract::load(path).ok())
             .and_then(|contract| hybrid_family_for_contract(&contract)),
     ) {
-        return build_hybrid_kv_page_attachment(page_path, family, cli.max_hybrid_page_bytes);
+        return build_hybrid_kv_page_attachment(
+            page_path,
+            family,
+            cli.max_hybrid_page_bytes
+                .or(cli.contract_max_hybrid_page_bytes),
+        );
     }
 
     if cli.kv_page.is_none() && cli.kv_page_dir.is_none() {
@@ -7353,6 +7444,7 @@ fn main() {
         now_ns: cli.now_ns,
         use_wall_clock: cli.use_wall_clock,
         repo_map: store.repo_slug_map(cli.tenant_id).unwrap_or_default(),
+        default_query_limit: cli.query_limit,
         speculative_prefetch: cli.reranker_dir.is_some(),
         expand_parent_window: cli.parent_window,
         expand_graph_neighbors: cli.graph_expand,
@@ -7380,6 +7472,9 @@ fn main() {
         kv_max_superpage_pages: cli.kv_max_pages,
         kv_superpage_max_tokens: cli.kv_max_tokens,
         max_hybrid_page_bytes: cli.max_hybrid_page_bytes,
+        hybrid_prefix_limit: cli.hybrid_prefix_limit,
+        hybrid_prefix_max_tokens: cli.hybrid_prefix_max_tokens,
+        hybrid_prefix_max_bytes: cli.hybrid_prefix_max_bytes,
         hybrid_disk_recurrent_quant: cli.hybrid_disk_recurrent_quant,
         hybrid_separator: cli.hybrid_separator.clone(),
         hybrid_text_rag: cli.hybrid_text_rag,

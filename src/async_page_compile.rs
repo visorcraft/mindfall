@@ -169,6 +169,14 @@ pub struct AsyncPageCompileRequest {
     /// Optional served `tmax` ceiling forwarded to hybrid capture endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid_tmax: Option<u32>,
+    /// Optional effective prefix token ceiling enforced on compiled hybrid-state pages
+    /// (`n_pos <= ceiling`) so async compilation respects the same cap as synchronous capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_max_prefix_tokens: Option<u32>,
+    /// Optional effective hybrid page byte ceiling (`wire <= cap && expanded_fp32 <= cap`)
+    /// enforced on compiled hybrid-state pages so async compilation respects `eff_cap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hybrid_max_page_bytes: Option<u64>,
     /// Optional exact expected `HybridEnvelope::prefix_token_sha256` hex digest when known
     /// upfront by the caller (e.g. from local tokenizer pre-check or contract).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,6 +298,8 @@ impl AsyncPageCompileRequest {
             hybrid_question_sha256: None,
             hybrid_packed_evidence: None,
             hybrid_tmax: None,
+            hybrid_max_prefix_tokens: None,
+            hybrid_max_page_bytes: None,
             hybrid_expected_prefix_sha256: None,
         })
     }
@@ -335,6 +345,119 @@ impl AsyncPageCompileRequest {
         sha256_bytes_hex(&serde_json::to_vec(&payload).unwrap_or_default())
     }
 
+    fn recompute_hybrid_prefix_key(&mut self) -> Result<()> {
+        let reusable_prefix_sha256 = self.reusable_hybrid_prefix_sha256();
+        let mut key_payload = serde_json::json!({
+            "v": 2u32,
+            "tenant_id": self.tenant_id,
+            "repo_id": self.repo_id,
+            "policy_generation": self.policy_generation,
+            "evidence_sha256": &self.evidence_sha256,
+            "reusable_prefix_sha256": &reusable_prefix_sha256,
+            "revisions": self.evidence_items
+                .iter()
+                .map(|i| (i.memory_id, i.repo_id, i.revision_ts, i.valid_to_ts, &i.content_hash))
+                .collect::<Vec<_>>(),
+            "model_fingerprint": &self.model_fingerprint,
+            "tokenizer_fingerprint": &self.tokenizer_fingerprint,
+            "adapter_fingerprint": &self.adapter_fingerprint,
+            "hybrid_family": &self.hybrid_family,
+            "hybrid_system_prompt_sha256": &self.hybrid_system_prompt_sha256,
+            "hybrid_separator": &self.hybrid_separator,
+            "hybrid_tmax": self.hybrid_tmax,
+        });
+        if let Some(max_tok) = self.hybrid_max_prefix_tokens {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_max_prefix_tokens".to_string(),
+                    serde_json::json!(max_tok),
+                );
+            }
+        }
+        if let Some(max_bytes) = self.hybrid_max_page_bytes {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_max_page_bytes".to_string(),
+                    serde_json::json!(max_bytes),
+                );
+            }
+        }
+        self.prefix_key = sha256_bytes_hex(&serde_json::to_vec(&key_payload)?);
+        Ok(())
+    }
+
+    fn recompute_generic_prefix_key(&mut self) -> Result<()> {
+        let mut key_payload = serde_json::json!({
+            "v": 1u32,
+            "tenant_id": self.tenant_id,
+            "repo_id": self.repo_id,
+            "policy_generation": self.policy_generation,
+            "evidence_sha256": &self.evidence_sha256,
+            "revisions": self.evidence_items
+                .iter()
+                .map(|i| (i.memory_id, i.repo_id, i.revision_ts, &i.content_hash))
+                .collect::<Vec<_>>(),
+            "model_fingerprint": &self.model_fingerprint,
+            "tokenizer_fingerprint": &self.tokenizer_fingerprint,
+            "adapter_fingerprint": &self.adapter_fingerprint,
+        });
+        if let Some(max_tok) = self.hybrid_max_prefix_tokens {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_max_prefix_tokens".to_string(),
+                    serde_json::json!(max_tok),
+                );
+            }
+        }
+        if let Some(max_bytes) = self.hybrid_max_page_bytes {
+            if let Some(obj) = key_payload.as_object_mut() {
+                obj.insert(
+                    "hybrid_max_page_bytes".to_string(),
+                    serde_json::json!(max_bytes),
+                );
+            }
+        }
+        self.prefix_key = sha256_bytes_hex(&serde_json::to_vec(&key_payload)?);
+        Ok(())
+    }
+
+    fn recompute_prefix_key(&mut self) -> Result<()> {
+        if self.hybrid_family.is_some() {
+            self.recompute_hybrid_prefix_key()
+        } else {
+            self.recompute_generic_prefix_key()
+        }
+    }
+
+    /// Bind an optional effective prefix token ceiling (`n_pos <= max_prefix_tokens`) to a
+    /// compile request and fold it into `prefix_key` when set.
+    pub fn with_hybrid_max_prefix_tokens(mut self, max_prefix_tokens: Option<u32>) -> Result<Self> {
+        if max_prefix_tokens == Some(0) {
+            return Err(MindfallError::Validation(
+                "hybrid_max_prefix_tokens must be > 0".into(),
+            ));
+        }
+        self.hybrid_max_prefix_tokens = max_prefix_tokens;
+        self.recompute_prefix_key()?;
+        Ok(self)
+    }
+
+    /// Bind an optional effective page byte ceiling (`wire <= max_page_bytes && expanded_fp32 <=
+    /// max_page_bytes`) to a compile request and fold it into `prefix_key` when set.
+    pub fn with_hybrid_max_page_bytes(mut self, max_page_bytes: Option<u64>) -> Result<Self> {
+        if let Some(cap) = max_page_bytes {
+            if cap == 0 || cap > crate::hybrid_state_page::MAX_HYBRID_PAGE_BYTES as u64 {
+                return Err(MindfallError::Validation(format!(
+                    "hybrid_max_page_bytes {cap} out of range 1..={}",
+                    crate::hybrid_state_page::MAX_HYBRID_PAGE_BYTES
+                )));
+            }
+        }
+        self.hybrid_max_page_bytes = max_page_bytes;
+        self.recompute_prefix_key()?;
+        Ok(self)
+    }
+
     /// Attach Approach 2 hybrid-state (`MHSP`/`CHSP`) capture/manifest framing metadata and
     /// fold the hybrid contract fields into `prefix_key` so distinct families or system prompts
     /// never collide in scheduler deduplication.
@@ -358,27 +481,7 @@ impl AsyncPageCompileRequest {
         self.hybrid_question_sha256 = question_sha256;
         self.hybrid_packed_evidence = packed_evidence;
         self.hybrid_tmax = tmax;
-        let reusable_prefix_sha256 = self.reusable_hybrid_prefix_sha256();
-        let key_payload = serde_json::json!({
-            "v": 2u32,
-            "tenant_id": self.tenant_id,
-            "repo_id": self.repo_id,
-            "policy_generation": self.policy_generation,
-            "evidence_sha256": &self.evidence_sha256,
-            "reusable_prefix_sha256": &reusable_prefix_sha256,
-            "revisions": self.evidence_items
-                .iter()
-                .map(|i| (i.memory_id, i.repo_id, i.revision_ts, i.valid_to_ts, &i.content_hash))
-                .collect::<Vec<_>>(),
-            "model_fingerprint": &self.model_fingerprint,
-            "tokenizer_fingerprint": &self.tokenizer_fingerprint,
-            "adapter_fingerprint": &self.adapter_fingerprint,
-            "hybrid_family": &self.hybrid_family,
-            "hybrid_system_prompt_sha256": &self.hybrid_system_prompt_sha256,
-            "hybrid_separator": &self.hybrid_separator,
-            "hybrid_tmax": self.hybrid_tmax,
-        });
-        self.prefix_key = sha256_bytes_hex(&serde_json::to_vec(&key_payload)?);
+        self.recompute_hybrid_prefix_key()?;
         Ok(self)
     }
 
@@ -634,6 +737,24 @@ impl CompiledPageArtifact {
                 "compiled hybrid page has invalid zero envelope bounds (n_pos={}, tmax={})",
                 env.n_pos, env.tmax
             )));
+        }
+        if let Some(max_prefix_tokens) = request.hybrid_max_prefix_tokens {
+            if env.n_pos > max_prefix_tokens {
+                return Err(MindfallError::Validation(format!(
+                    "compiled hybrid page n_pos {} exceeds requested hybrid_max_prefix_tokens ceiling {max_prefix_tokens}",
+                    env.n_pos
+                )));
+            }
+        }
+        if let Some(max_page_bytes) = request.hybrid_max_page_bytes {
+            let expanded =
+                crate::memory_page::hybrid_page_expanded_fp32_bytes(family, &hybrid_bytes)?;
+            if (hybrid_bytes.len() as u64) > max_page_bytes || expanded > max_page_bytes {
+                return Err(MindfallError::Validation(format!(
+                    "compiled hybrid page size (wire={} B, expanded_fp32={expanded} B) exceeds requested hybrid_max_page_bytes ceiling {max_page_bytes}",
+                    hybrid_bytes.len()
+                )));
+            }
         }
         if env.prefix_token_sha256 == [0u8; 32] {
             return Err(MindfallError::Validation(
@@ -2609,8 +2730,27 @@ impl SchedulerInner {
                         "compiled hybrid-state artifact missing latent_blob".into(),
                     )
                 })?;
-                verify_manifest_and_hybrid_blob(&artifact.manifest, latent)
+                let summary = verify_manifest_and_hybrid_blob(&artifact.manifest, latent)
                     .map_err(|e| CompileRejectReason::Failed(e.to_string()))?;
+                if let Some(max_prefix_tokens) = req.hybrid_max_prefix_tokens {
+                    if summary.n_pos > max_prefix_tokens {
+                        return Err(CompileRejectReason::Failed(format!(
+                            "compiled hybrid page n_pos {} exceeds effective hybrid_max_prefix_tokens ceiling {max_prefix_tokens}",
+                            summary.n_pos
+                        )));
+                    }
+                }
+                if let Some(max_page_bytes) = req.hybrid_max_page_bytes {
+                    if (latent.len() as u64) > max_page_bytes
+                        || summary.expanded_fp32_bytes > max_page_bytes
+                    {
+                        return Err(CompileRejectReason::Failed(format!(
+                            "compiled hybrid page size (wire={} B, expanded_fp32={} B) exceeds effective hybrid_max_page_bytes ceiling {max_page_bytes}",
+                            latent.len(),
+                            summary.expanded_fp32_bytes
+                        )));
+                    }
+                }
             }
         }
 

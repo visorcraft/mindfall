@@ -143,6 +143,14 @@ pub struct FamilyContract {
     pub tripi_model_fp: String,
     /// Measured hybrid page size; stays `0` until the census records it.
     pub max_hybrid_page_bytes: u64,
+    /// Optional fixed expanded-FP32 state overhead in bytes (`n_pos = 0`) recorded by the
+    /// serving contract census for geometry-accurate hybrid prefix token budgeting.
+    #[serde(default)]
+    pub hybrid_fixed_expanded_bytes: Option<u64>,
+    /// Optional marginal expanded-FP32 bytes per prefix token recorded by the serving contract
+    /// census for geometry-accurate hybrid prefix token budgeting.
+    #[serde(default)]
+    pub hybrid_expanded_bytes_per_token: Option<u64>,
     /// Recorded live renderer digest.
     pub renderer_digest: String,
     /// Whether user content is copied verbatim by the live renderer.
@@ -282,7 +290,37 @@ impl FamilyContract {
             }
         }
 
+        if self.hybrid_fixed_expanded_bytes.is_some()
+            != self.hybrid_expanded_bytes_per_token.is_some()
+        {
+            return Err(MindfallError::Validation(
+                "family contract fields 'hybrid_fixed_expanded_bytes' and 'hybrid_expanded_bytes_per_token' must either both be set or both be omitted"
+                    .into(),
+            ));
+        }
+        if let Some(per_tok) = self.hybrid_expanded_bytes_per_token {
+            if per_tok == 0 {
+                return Err(MindfallError::Validation(
+                    "family contract field 'hybrid_expanded_bytes_per_token' must be > 0".into(),
+                ));
+            }
+        }
+
         Ok(())
+    }
+
+    /// Optional exact model-geometry budget parameters advertised by this contract.
+    /// Returns `None` unless both `hybrid_fixed_expanded_bytes` and a positive
+    /// `hybrid_expanded_bytes_per_token` are present.
+    pub fn hybrid_budget_geometry(
+        &self,
+    ) -> Option<crate::hybrid_state_page::HybridPageBudgetGeometry> {
+        let fixed = self.hybrid_fixed_expanded_bytes?;
+        let per_tok = self.hybrid_expanded_bytes_per_token.filter(|&v| v > 0)?;
+        Some(crate::hybrid_state_page::HybridPageBudgetGeometry {
+            fixed_expanded_bytes: fixed,
+            expanded_bytes_per_token: per_tok,
+        })
     }
 
     /// Family resolved from the contract `family` field.

@@ -13,9 +13,9 @@ use std::collections::BTreeSet;
 use crate::error::{MindfallError, Result};
 use crate::hybrid_state_page::{
     checked_byte_len, detect_hybrid_family, push_f32_slice, push_recurrent_state,
-    split_header_payload, HybridEnvelope, HybridFamily, HybridReader, HybridRecurrentQuant,
-    HYBRID_ENVELOPE_BYTES, HYBRID_FINGERPRINT_BYTES, HYBRID_RECURRENT_GROUP_SIZE,
-    MAX_HYBRID_PAGE_BYTES,
+    split_header_payload, HybridEnvelope, HybridFamily, HybridPageBudgetGeometry, HybridReader,
+    HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES, HYBRID_FINGERPRINT_BYTES,
+    HYBRID_RECURRENT_GROUP_SIZE, MAX_HYBRID_PAGE_BYTES,
 };
 
 /// `kv_type` 0: FP16 QSA/MTP KV.
@@ -846,6 +846,66 @@ pub fn estimate_mhsp_page_sizes(
         wire_total_bytes,
         expanded_total_bytes,
     })
+}
+
+/// Derive conservative linear expanded-FP32 budget geometry `(fixed_expanded_bytes,
+/// expanded_bytes_per_token)` from a `Qwen4Header` and its per-layer table so callers can
+/// bound hybrid prefix packing strictly inside `MAX_HYBRID_PAGE_BYTES` for any `n_kv_heads` /
+/// `head_dim` / `n_qsa` / `n_gdn` configuration.
+pub fn estimate_mhsp_budget_geometry(
+    header: &Qwen4Header,
+    rows: &[Qwen4LayerRow],
+) -> Result<HybridPageBudgetGeometry> {
+    let mut one_rows = rows.to_vec();
+    for r in &mut one_rows {
+        r.n_pool = 1u32.checked_div(r.pool_stride).unwrap_or(0);
+    }
+    let at_one = estimate_mhsp_page_sizes(header, &one_rows, 1, HybridRecurrentQuant::Fp32)?
+        .expanded_total_bytes;
+    let kv_f32_per_layer_per_tok = checked_u64_product(
+        &[2, header.n_kv_heads as u64, header.head_dim as u64, 4],
+        "MHSP per-token FP32 KV bytes",
+    )?;
+    let mut one_tok_var = 4u64; // tok_hist i32 at n_pos = 1
+    let mut per_tok = 4u64; // tok_hist i32 per token
+    for row in &one_rows {
+        if row.presence & MHSP_PRESENCE_KV != 0 {
+            one_tok_var = one_tok_var
+                .checked_add(kv_f32_per_layer_per_tok)
+                .ok_or_else(|| MindfallError::Validation("MHSP per-token size overflow".into()))?;
+            per_tok = per_tok
+                .checked_add(kv_f32_per_layer_per_tok)
+                .ok_or_else(|| MindfallError::Validation("MHSP per-token size overflow".into()))?;
+        }
+        if row.presence & MHSP_PRESENCE_INDEXER != 0 && row.pool_stride > 0 {
+            let pool_unit = checked_u64_product(
+                &[header.idx_hd as u64, 4],
+                "MHSP pooled indexer per-stride bytes",
+            )?;
+            if row.n_pool > 0 {
+                let at_one_pool = checked_u64_product(
+                    &[row.n_pool as u64, pool_unit],
+                    "MHSP pooled indexer bytes at n_pos = 1",
+                )?;
+                one_tok_var = one_tok_var.checked_add(at_one_pool).ok_or_else(|| {
+                    MindfallError::Validation("MHSP per-token size overflow".into())
+                })?;
+            }
+            let pool_per_tok = pool_unit.div_ceil(row.pool_stride as u64);
+            per_tok = per_tok
+                .checked_add(pool_per_tok)
+                .ok_or_else(|| MindfallError::Validation("MHSP per-token size overflow".into()))?;
+        }
+    }
+    let fixed = at_one
+        .checked_sub(one_tok_var)
+        .ok_or_else(|| MindfallError::Validation("MHSP fixed expanded byte underflow".into()))?;
+    let geom = HybridPageBudgetGeometry {
+        fixed_expanded_bytes: fixed,
+        expanded_bytes_per_token: per_tok,
+    };
+    geom.validate()?;
+    Ok(geom)
 }
 
 /// A complete, validated `MHSP` v1/v2 page (always materialized with FP32 recurrent state).

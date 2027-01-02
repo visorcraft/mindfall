@@ -18,6 +18,40 @@ pub const HYBRID_STATE_PAGE_VERSION_V2: u16 = 2;
 pub const HYBRID_STATE_PAGE_VERSION: u16 = HYBRID_STATE_PAGE_VERSION_V1;
 /// Hard ceiling on one hybrid-state page (256 MiB).
 pub const MAX_HYBRID_PAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Model-geometry parameters bounding a hybrid-state page's materialized FP32 byte footprint
+/// as `fixed_expanded_bytes + n_tokens * expanded_bytes_per_token`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HybridPageBudgetGeometry {
+    /// Fixed materialized FP32 bytes at `n_pos = 0` (envelope, headers, recurrent states,
+    /// indexer rings, tail buffers).
+    pub fixed_expanded_bytes: u64,
+    /// Marginal materialized FP32 bytes per prefix token (attention KV + pooled indexer + `tok_hist`).
+    pub expanded_bytes_per_token: u64,
+}
+
+impl HybridPageBudgetGeometry {
+    /// Validate that `expanded_bytes_per_token` is non-zero.
+    pub fn validate(self) -> Result<()> {
+        if self.expanded_bytes_per_token == 0 {
+            return Err(MindfallError::Validation(
+                "hybrid_page_budget_geometry.expanded_bytes_per_token must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Conservative maximum prefix token count whose materialized FP32 footprint fits within
+    /// `max_page_bytes` (clamped at `MAX_HYBRID_PAGE_BYTES`).
+    pub fn max_tokens_for_cap(self, max_page_bytes: usize) -> usize {
+        let cap = (max_page_bytes as u64).min(MAX_HYBRID_PAGE_BYTES as u64);
+        if self.expanded_bytes_per_token == 0 || cap <= self.fixed_expanded_bytes {
+            return 0;
+        }
+        ((cap - self.fixed_expanded_bytes) / self.expanded_bytes_per_token).min(usize::MAX as u64)
+            as usize
+    }
+}
 /// Fixed common-envelope size in bytes.
 pub const HYBRID_ENVELOPE_BYTES: usize = 152;
 /// Raw SHA-256 fingerprint width.
